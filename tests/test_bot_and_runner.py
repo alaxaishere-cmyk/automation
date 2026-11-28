@@ -194,6 +194,12 @@ class TestDiscordBotComponents(unittest.IsolatedAsyncioTestCase):
             self.assertIn("vps_panel:stop", custom_ids)
             self.assertIn("vps_panel:custom_input", custom_ids)
 
+            # Ensure no button passes an emoji object that Discord REST API could reject (e.g. U+23CE)
+            for action_row in view.to_components():
+                for component in action_row["components"]:
+                    self.assertNotIn("emoji", component)
+                    self.assertTrue(component.get("label"))
+
             embed = build_panel_embed(bot.manager)
             self.assertIn("Control Panel", embed.title)
             self.assertIn("neura_setup.py", embed.description)

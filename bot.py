@@ -143,15 +143,18 @@ class CustomInputModal(discord.ui.Modal, title="Send Input to VPS Terminal"):
 
 
 class ControlPanelView(discord.ui.View):
-    """Persistent Discord button panel for controlling the VPS command."""
+    """
+    Persistent Discord button panel for controlling the VPS command.
+    Icons are embedded directly in `label` rather than `emoji` so Discord's REST API
+    never rejects non-Twemoji symbols (e.g. U+23CE) with HTTP 400 Invalid emoji.
+    """
 
     def __init__(self, bot: "VPSControllerBot") -> None:
         super().__init__(timeout=None)
         self.bot = bot
 
     @discord.ui.button(
-        label="Start",
-        emoji="▶️",
+        label="▶ Start",
         style=discord.ButtonStyle.success,
         custom_id="vps_panel:start",
         row=0,
@@ -187,8 +190,7 @@ class ControlPanelView(discord.ui.View):
             self.bot.set_active_panel(msg)
 
     @discord.ui.button(
-        label="Stop",
-        emoji="⏹️",
+        label="⏹ Stop",
         style=discord.ButtonStyle.danger,
         custom_id="vps_panel:stop",
         row=0,
@@ -214,8 +216,7 @@ class ControlPanelView(discord.ui.View):
         await self.bot.update_active_panel_once()
 
     @discord.ui.button(
-        label="Restart",
-        emoji="🔄",
+        label="↻ Restart",
         style=discord.ButtonStyle.primary,
         custom_id="vps_panel:restart",
         row=0,
@@ -247,8 +248,7 @@ class ControlPanelView(discord.ui.View):
             self.bot.set_active_panel(msg)
 
     @discord.ui.button(
-        label="Refresh",
-        emoji="🔃",
+        label="⟳ Refresh",
         style=discord.ButtonStyle.secondary,
         custom_id="vps_panel:refresh",
         row=0,
@@ -267,8 +267,7 @@ class ControlPanelView(discord.ui.View):
             self.bot.set_active_panel(interaction.message)
 
     @discord.ui.button(
-        label="Send y",
-        emoji="✅",
+        label="✓ Send y",
         style=discord.ButtonStyle.secondary,
         custom_id="vps_panel:send_y",
         row=1,
@@ -293,8 +292,7 @@ class ControlPanelView(discord.ui.View):
         )
 
     @discord.ui.button(
-        label="Send Enter",
-        emoji="⏎",
+        label="↵ Send Enter",
         style=discord.ButtonStyle.secondary,
         custom_id="vps_panel:send_enter",
         row=1,
@@ -319,8 +317,7 @@ class ControlPanelView(discord.ui.View):
         )
 
     @discord.ui.button(
-        label="Custom Input",
-        emoji="⌨️",
+        label="⌨ Custom Input",
         style=discord.ButtonStyle.secondary,
         custom_id="vps_panel:custom_input",
         row=1,
@@ -334,8 +331,7 @@ class ControlPanelView(discord.ui.View):
         await interaction.response.send_modal(CustomInputModal(self.bot))
 
     @discord.ui.button(
-        label="Full Logs",
-        emoji="📄",
+        label="📄 Full Logs",
         style=discord.ButtonStyle.secondary,
         custom_id="vps_panel:full_logs",
         row=1,
@@ -378,15 +374,23 @@ class VPSControllerBot(commands.Bot):
         self.active_panel_message: Optional[discord.Message] = None
         self._ui_updater_task: Optional[asyncio.Task] = None
         self._synced_once: bool = False
+        self._cached_owner_ids: Set[int] = set()
 
     async def is_user_authorized(self, user: discord.abc.User) -> bool:
-        if user.id in self.allowed_user_ids:
+        if user.id in self.allowed_user_ids or user.id in self._cached_owner_ids:
             return True
+
         if not self.allowed_user_ids and isinstance(user, discord.Member):
-            if user.guild_permissions.administrator:
+            if (
+                user.guild.owner_id == user.id
+                or user.guild_permissions.administrator
+                or user.guild_permissions.manage_guild
+            ):
                 return True
+
         try:
             if await self.is_owner(user):
+                self._cached_owner_ids.add(user.id)
                 return True
         except Exception:
             pass
@@ -395,10 +399,16 @@ class VPSControllerBot(commands.Bot):
     async def ensure_authorized(self, interaction: discord.Interaction) -> bool:
         if await self.is_user_authorized(interaction.user):
             return True
-        await interaction.response.send_message(
-            "⛔ Aapko ye VPS bot control karne ki permission nahi hai.",
-            ephemeral=True,
-        )
+        if interaction.response.is_done():
+            await interaction.followup.send(
+                "⛔ Aapko ye VPS bot control karne ki permission nahi hai.",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                "⛔ Aapko ye VPS bot control karne ki permission nahi hai.",
+                ephemeral=True,
+            )
         return False
 
     async def setup_hook(self) -> None:
@@ -408,10 +418,22 @@ class VPSControllerBot(commands.Bot):
 
     async def on_ready(self) -> None:
         logger.info("Logged in as %s (ID: %s)", self.user, self.user.id if self.user else "?")
+
+        # Pre-cache application owner(s) so interaction checks take 0ms
+        try:
+            app_info = await self.application_info()
+            if app_info.owner:
+                self._cached_owner_ids.add(app_info.owner.id)
+            if app_info.team:
+                for member in app_info.team.members:
+                    self._cached_owner_ids.add(member.id)
+        except Exception as exc:
+            logger.debug("Could not pre-cache app owner info: %s", exc)
+
         if not self._synced_once:
             try:
                 synced = await self.tree.sync()
-                logger.info("Synced %d slash command(s).", len(synced))
+                logger.info("Synced %d global slash command(s).", len(synced))
                 self._synced_once = True
             except Exception as exc:
                 logger.warning("Slash command sync warning: %s", exc)
@@ -436,6 +458,25 @@ class VPSControllerBot(commands.Bot):
                 except Exception as exc:
                     logger.warning("Could not post panel to CHANNEL_ID %s: %s", self.auto_channel_id, exc)
 
+    async def on_message(self, message: discord.Message) -> None:
+        if message.author.bot:
+            return
+
+        # If user simply mentions @Bot alone, open the Control Panel directly
+        if self.user and message.content.strip() in (
+            f"<@{self.user.id}>",
+            f"<@!{self.user.id}>",
+        ):
+            if await self.is_user_authorized(message.author):
+                msg = await message.channel.send(
+                    embed=build_panel_embed(self.manager),
+                    view=ControlPanelView(self),
+                )
+                self.set_active_panel(msg)
+            return
+
+        await self.process_commands(message)
+
     def set_active_panel(self, message: discord.Message) -> None:
         self.active_panel_message = message
 
@@ -450,7 +491,7 @@ class VPSControllerBot(commands.Bot):
                 return interaction.message
             return await interaction.edit_original_response(embed=embed, view=view)
         except discord.HTTPException as exc:
-            logger.debug("Panel refresh HTTP exception: %s", exc)
+            logger.warning("Panel refresh HTTP exception: %s", exc)
             return interaction.message
 
     async def update_active_panel_once(self) -> None:
@@ -463,8 +504,8 @@ class VPSControllerBot(commands.Bot):
             )
         except discord.NotFound:
             self.active_panel_message = None
-        except discord.HTTPException:
-            pass
+        except discord.HTTPException as exc:
+            logger.debug("Panel auto-update HTTP exception: %s", exc)
 
     async def _live_panel_updater(self) -> None:
         """Continuously refreshes the active Discord panel embed while output streams."""
@@ -503,8 +544,10 @@ def register_commands(bot: VPSControllerBot) -> None:
 
     @bot.hybrid_command(name="panel", description="Open the VPS Start/Stop Control Panel")
     async def panel_cmd(ctx: commands.Context) -> None:
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await ctx.defer()
         if not await bot.is_user_authorized(ctx.author):
-            await ctx.reply("⛔ Aapko ye VPS bot use karne ki permission nahi hai.", ephemeral=True)
+            await ctx.send("⛔ Aapko ye VPS bot use karne ki permission nahi hai.", ephemeral=True)
             return
         msg = await ctx.send(
             embed=build_panel_embed(bot.manager),
@@ -514,11 +557,11 @@ def register_commands(bot: VPSControllerBot) -> None:
 
     @bot.hybrid_command(name="start", description="Start the NeuraSelf setup command on VPS")
     async def start_cmd(ctx: commands.Context) -> None:
-        if not await bot.is_user_authorized(ctx.author):
-            await ctx.reply("⛔ Aapko ye VPS bot use karne ki permission nahi hai.", ephemeral=True)
-            return
-        if ctx.interaction:
+        if ctx.interaction and not ctx.interaction.response.is_done():
             await ctx.defer()
+        if not await bot.is_user_authorized(ctx.author):
+            await ctx.send("⛔ Aapko ye VPS bot use karne ki permission nahi hai.", ephemeral=True)
+            return
         if not bot.manager.is_running:
             await bot.manager.start()
             await asyncio.sleep(0.25)
@@ -530,14 +573,18 @@ def register_commands(bot: VPSControllerBot) -> None:
 
     @bot.hybrid_command(name="stop", description="Immediately stop the running VPS command")
     async def stop_cmd(ctx: commands.Context) -> None:
-        if not await bot.is_user_authorized(ctx.author):
-            await ctx.reply("⛔ Aapko ye VPS bot use karne ki permission nahi hai.", ephemeral=True)
-            return
-        if ctx.interaction:
+        if ctx.interaction and not ctx.interaction.response.is_done():
             await ctx.defer()
+        if not await bot.is_user_authorized(ctx.author):
+            await ctx.send("⛔ Aapko ye VPS bot use karne ki permission nahi hai.", ephemeral=True)
+            return
         was_running = await bot.manager.stop()
         await bot.update_active_panel_once()
-        status_note = "⏹️ VPS process turant stop kar diya gaya!" if was_running else "ℹ️ Abhi koi process nahi chal raha tha."
+        status_note = (
+            "⏹ VPS process turant stop kar diya gaya!"
+            if was_running
+            else "ℹ️ Abhi koi process nahi chal raha tha."
+        )
         msg = await ctx.send(
             content=status_note,
             embed=build_panel_embed(bot.manager),
@@ -547,8 +594,10 @@ def register_commands(bot: VPSControllerBot) -> None:
 
     @bot.hybrid_command(name="status", description="Show current VPS process status and terminal logs")
     async def status_cmd(ctx: commands.Context) -> None:
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await ctx.defer()
         if not await bot.is_user_authorized(ctx.author):
-            await ctx.reply("⛔ Aapko ye VPS bot use karne ki permission nahi hai.", ephemeral=True)
+            await ctx.send("⛔ Aapko ye VPS bot use karne ki permission nahi hai.", ephemeral=True)
             return
         msg = await ctx.send(
             embed=build_panel_embed(bot.manager),
@@ -556,6 +605,29 @@ def register_commands(bot: VPSControllerBot) -> None:
         )
         if bot.manager.is_running:
             bot.set_active_panel(msg)
+
+    @bot.event
+    async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
+        if isinstance(error, commands.CommandNotFound):
+            return
+        logger.exception("Command error in %s: %s", getattr(ctx.command, "name", "?"), error)
+        try:
+            await ctx.send(f"❌ Command error: `{error}`", ephemeral=True)
+        except Exception:
+            pass
+
+    @bot.tree.error
+    async def on_app_command_error(
+        interaction: discord.Interaction, error: app_commands.AppCommandError
+    ) -> None:
+        logger.exception("Slash command error: %s", error)
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(f"❌ Error: `{error}`", ephemeral=True)
+            else:
+                await interaction.response.send_message(f"❌ Error: `{error}`", ephemeral=True)
+        except Exception:
+            pass
 
 
 def create_bot_from_env(enable_message_content: bool = True) -> VPSControllerBot:
