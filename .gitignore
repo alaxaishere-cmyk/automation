@@ -1,0 +1,17 @@
+# Environment & secrets
+.env
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Logs & runtime artifacts
+*.log
+*.pid
+logs/
