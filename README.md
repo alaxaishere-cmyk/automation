@@ -25,19 +25,19 @@ Ye Discord bot aapke **Ubuntu / Debian VPS** par install hota hai aur Discord ke
 
 ---
 
-## 💻 Step 2: VPS Par Install Karein (All-in-One 1 Command)
+## 💻 Step 2: VPS Par Install / Update Karein (All-in-One 1 Command)
 
 Apne VPS ke SSH terminal me ye **single all-in-one command** copy-paste karke Enter dabayein:
 
 ```bash
-([ "$(id -u)" -eq 0 ] && (apt-get update -y && apt-get install -y git) || (sudo apt-get update -y && sudo apt-get install -y git)) && rm -rf automation && git clone https://github.com/alaxaishere-cmyk/automation.git && cd automation && bash install.sh
+cd ~ && ([ -f automation/.env ] && cp automation/.env /tmp/.neuraself_bot_env.bak || true) && ([ "$(id -u)" -eq 0 ] && (apt-get update -y && apt-get install -y git) || (sudo apt-get update -y && sudo apt-get install -y git)) && rm -rf automation && git clone https://github.com/alaxaishere-cmyk/automation.git && cd automation && bash install.sh
 ```
 
-Ye command run hone ke baad sirf **1 prompt** aayega:
+Ye command run hone ke baad (agar pehle se token save nahi hai) sirf **1 prompt** aayega:
 ```text
 👉 Enter your Discord Bot Token:
 ```
-Apna **Bot Token** paste karke Enter dabate hi bot **apne aap 24/7 background me start ho jayega!** (SSH band karne ya VPS reboot hone ke baad bhi chalta rahega).
+Apna **Bot Token** paste karke Enter dabate hi bot **apne aap 24/7 background me start ho jayega!** (Aur agar aap update kar rahe hain to purana token automatically reuse ho jayega).
 
 ---
 
