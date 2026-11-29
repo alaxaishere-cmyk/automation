@@ -185,24 +185,33 @@ class TestDiscordBotComponents(unittest.IsolatedAsyncioTestCase):
 
             view = ControlPanelView(bot)
             self.assertIsNone(view.timeout)
-            custom_ids = {
+            custom_ids = [
                 child.custom_id
                 for child in view.children
                 if hasattr(child, "custom_id")
-            }
-            self.assertIn("vps_panel:start", custom_ids)
-            self.assertIn("vps_panel:stop", custom_ids)
-            self.assertIn("vps_panel:custom_input", custom_ids)
+            ]
+            # Strictly only Start, Stop, Restart buttons
+            self.assertEqual(
+                custom_ids,
+                ["vps_panel:start", "vps_panel:stop", "vps_panel:restart"],
+            )
 
-            # Ensure no button passes an emoji object that Discord REST API could reject (e.g. U+23CE)
+            # Ensure no button passes an emoji object that Discord REST API could reject
             for action_row in view.to_components():
                 for component in action_row["components"]:
                     self.assertNotIn("emoji", component)
                     self.assertTrue(component.get("label"))
 
+            # Ensure console logs and raw bash commands are hidden from the premium embed
+            bot.manager.buffer.feed("SECRET_RAW_TERMINAL_LOG_LINE\r\n")
             embed = build_panel_embed(bot.manager)
-            self.assertIn("Control Panel", embed.title)
-            self.assertIn("neura_setup.py", embed.description)
+            self.assertIn("VPS Instance Control Center", embed.title)
+            self.assertNotIn("neura_setup.py", embed.description)
+            self.assertNotIn("SECRET_RAW_TERMINAL_LOG_LINE", embed.description)
+            self.assertEqual(len(embed.fields), 6)
+
+            reboot_embed = build_panel_embed(bot.manager, restarting=True)
+            self.assertIn("REBOOTING", reboot_embed.description)
         finally:
             await bot.close()
 

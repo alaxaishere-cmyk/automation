@@ -1,14 +1,12 @@
-# 🖥️ VPS Discord Start / Stop Bot (`NeuraSelf` Runner)
+# 💎 NeuraSelf VIP Cloud • Discord VPS Controller
 
-Ye Discord bot aapke **Ubuntu / Debian VPS** par install hota hai aur Discord ke andar ek interactive **Start / Stop Control Panel** deta hai:
+Ye Discord bot aapke **Ubuntu / Debian VPS** par install hota hai aur Discord ke andar ek **Ultra-Premium Executive Dashboard** deta hai (bina kisi messy console logs ke):
 
-- **▶️ Start Button**: Click karte hi VPS par ye command run hota hai:
-  ```bash
-  apt update && apt install -y python3-venv python3-full && cd /home/noir/neuraself && python3 -m venv venv && source venv/bin/activate && pip install rich && python3 neura_setup.py
-  ```
-- **⏹️ Stop Button**: Click karte hi running script aur uske saare child processes turant stop ho jaate hain.
-- **🤖 Automatic `y/n` & `Enter` Responder**: Setup ke dauran jitni bhi baar (`5-6` baar ya usse zyada) `[y/n]`, `(Y/n)`, `yes/no`, `Press Enter`, ya default prompts aayenge, bot unhe **automatic enter (`y` + Enter / `Enter`)** kar dega — aapko terminal kholne ki zarurat nahi padegi.
-- **📺 Live VPS Logs on Discord**: Terminal ka live output seedha Discord Embed me update hota rehta hai, aur zarurat padne par **⌨️ Custom Input**, **✅ Send y**, **⏎ Send Enter**, aur **📄 Full Logs** buttons bhi diye gaye hain.
+- **▶ Start**: Click karte hi VPS ke background me aapka `neura_setup.py` command run hota hai.
+- **⏹ Stop**: Click karte hi running script aur uske saare child processes turant band ho jaate hain.
+- **↻ Restart**: Instance ko cleanly reboot karke fresh start karta hai.
+- **🤖 Silent Auto-Pilot (`y/n` & `Enter`)**: Setup ke dauran jitni bhi baar (`5-6+` baar) `[y/n]`, `(Y/n)`, `yes/no`, ya `Press Enter` prompts aayenge, bot background me unhe **automatic enter** kar dega.
+- **📊 Live Hardware Telemetry**: Panel par live **State**, **Session Uptime**, **CPU Load Bar**, **RAM Usage Bar**, aur **Engine PID** dikhta hai.
 
 ---
 
@@ -45,19 +43,18 @@ Apna **Bot Token** paste karke Enter dabate hi bot **apne aap 24/7 background me
 
 Apne Discord server ke kisi bhi channel me type karein:
 
-- `/panel` *(ya `!panel`)* — Interactive **Start / Stop Control Panel** khul jayega!
-- **▶️ Start** dabayein — VPS par setup command start ho jayega aur saare `y/n` prompts auto-enter ho jayenge.
-- **⏹️ Stop** dabayein — VPS par chal raha process turant band ho jayega.
-- **🔄 Restart** — Running process ko rok kar dubara fresh start karega.
-- **⌨️ Custom Input** — Agar kabhi koi custom value (jaise token/naam) type karni ho to Discord popup se seedha terminal me bhej sakte hain.
+- `/panel` *(ya `@YourBot` mention karein)* — **VIP Instance Control Center** khul jayega!
+- **▶ Start** — VPS par setup command start ho jayega aur saare `y/n` prompts background me auto-enter ho jayenge.
+- **⏹ Stop** — VPS par chal raha process turant band ho jayega.
+- **↻ Restart** — Running process ko rok kar dubara fresh start karega.
 
-### Extra Commands
+### Commands
 | Command | Kaam |
 |---|---|
-| `/panel` or `!panel` | Buttons wala Start / Stop Control Panel bhejta hai |
-| `/start` or `!start` | Seedha VPS command start karta hai |
-| `/stop` or `!stop` | Running VPS command turant stop karta hai |
-| `/status` or `!status` | Current status, PID, uptime aur terminal logs dikhata hai |
+| `/panel` or `!panel` | Premium Start / Stop / Restart Dashboard bhejta hai |
+| `/start` or `!start` | Seedha VPS instance start karta hai |
+| `/stop` or `!stop` | Running VPS instance turant stop karta hai |
+| `/status` or `!status` | Current live telemetry aur dashboard dikhata hai |
 
 ---
 
