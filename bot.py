@@ -1,12 +1,13 @@
 import asyncio
-import io
 import logging
 import os
 import sys
 import time
+from datetime import datetime, timezone
 from typing import Optional, Set
 
 import discord
+import psutil
 from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
@@ -15,11 +16,21 @@ from process_manager import DEFAULT_TARGET_COMMAND, VPSProcessManager
 
 load_dotenv()
 
+# Prime psutil CPU counter so subsequent non-blocking calls return instant readings
+psutil.cpu_percent(interval=None)
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("vps_bot")
+
+# Custom Luxury Dark-Mode Palette
+COLOR_ONLINE = 0x00F5A0      # Cyber Emerald Neon
+COLOR_RESTARTING = 0xFFB800  # Royal Amber Gold
+COLOR_STOPPED = 0xFF3B5C     # Crimson Velvet
+COLOR_STANDBY = 0x7C3AED     # Obsidian Royal Violet
+COLOR_COMPLETED = 0x38BDF8   # Crystal Sky Cyan
 
 
 def _parse_allowed_users(raw: str) -> Set[int]:
@@ -37,116 +48,138 @@ def _parse_bool(raw: Optional[str], default: bool = True) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "y", "on")
 
 
-def _sanitize_codeblock(text: str) -> str:
-    """Prevent triple backticks inside terminal logs from breaking Discord markdown."""
-    return text.replace("```", "`\u200b``")
+def _render_bar(percent: float, width: int = 8) -> str:
+    clamped = max(0.0, min(100.0, percent))
+    filled = int(round((clamped / 100.0) * width))
+    return ("▰" * filled) + ("▱" * (width - filled))
 
 
-def build_panel_embed(manager: VPSProcessManager) -> discord.Embed:
-    """Construct the live Discord Control Panel embed."""
-    if manager.is_running:
-        if manager.waiting_for_manual_input:
-            status_text = "🟠 Waiting for Custom Input"
-            color = discord.Color.orange()
-        else:
-            status_text = "🟢 Running"
-            color = discord.Color.green()
+def _format_clock_uptime(manager: VPSProcessManager) -> str:
+    if manager.started_at is None or not manager.is_running:
+        if manager.started_at is not None and manager.ended_at is not None:
+            elapsed = max(0, int(manager.ended_at - manager.started_at))
+            h, rem = divmod(elapsed, 3600)
+            m, s = divmod(rem, 60)
+            return f"{h:02d}h {m:02d}m {s:02d}s"
+        return "00h 00m 00s"
+
+    elapsed = max(0, int(time.time() - manager.started_at))
+    h, rem = divmod(elapsed, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}h {m:02d}m {s:02d}s"
+
+
+def _get_vps_telemetry() -> tuple[str, str]:
+    try:
+        cpu_pct = psutil.cpu_percent(interval=None)
+        cpu_str = f"`{_render_bar(cpu_pct)}` `{cpu_pct:.0f}%`"
+    except Exception:
+        cpu_str = "`▰▰▱▱▱▱▱▱` `—`"
+
+    try:
+        mem = psutil.virtual_memory()
+        used_gb = mem.used / (1024 ** 3)
+        total_gb = mem.total / (1024 ** 3)
+        mem_str = f"`{_render_bar(mem.percent)}` `{used_gb:.1f}/{total_gb:.1f}GB`"
+    except Exception:
+        mem_str = "`▰▰▰▱▱▱▱▱` `—`"
+
+    return cpu_str, mem_str
+
+
+def build_toast_embed(title: str, description: str, color: int) -> discord.Embed:
+    return discord.Embed(
+        title=title,
+        description=f"> {description}",
+        color=discord.Color(color),
+    )
+
+
+def build_panel_embed(
+    manager: VPSProcessManager,
+    bot_user: Optional[discord.ClientUser] = None,
+    restarting: bool = False,
+) -> discord.Embed:
+    """Construct the sleek, console-free Premium Control Dashboard embed."""
+    if restarting:
+        banner_headline = "🟡  REBOOTING  •  CYCLING INSTANCE"
+        banner_sub = "Cleanly restarting cloud engine & re-initializing environment..."
+        status_pill = "`⚡ REBOOTING`"
+        color = COLOR_RESTARTING
+    elif manager.is_running:
+        banner_headline = "🟢  SYSTEM ONLINE  •  INSTANCE ACTIVE"
+        banner_sub = "Cloud runtime is live with automated `y/n` smart-pilot engaged."
+        status_pill = "`🟢 ONLINE`"
+        color = COLOR_ONLINE
     elif manager.stopped_by_user:
-        status_text = "🔴 Stopped"
-        color = discord.Color.red()
+        banner_headline = "🔴  SYSTEM OFFLINE  •  INSTANCE STOPPED"
+        banner_sub = "All cloud processes halted cleanly. Ready for instant re-launch."
+        status_pill = "`🔴 STOPPED`"
+        color = COLOR_STOPPED
     elif manager.exit_code is not None:
         if manager.exit_code == 0:
-            status_text = "✅ Completed (Exit Code: 0)"
-            color = discord.Color.blurple()
+            banner_headline = "🔵  SESSION COMPLETE  •  STANDBY"
+            banner_sub = "Previous execution finished cleanly. Ready for next session."
+            status_pill = "`✅ COMPLETE`"
+            color = COLOR_COMPLETED
         else:
-            status_text = f"❌ Exited (Code: {manager.exit_code})"
-            color = discord.Color.dark_red()
+            banner_headline = f"🔴  PROCESS HALTED  •  CODE {manager.exit_code}"
+            banner_sub = "Instance exited unexpectedly. Press **Restart** or **Start** below."
+            status_pill = f"`⚠️ EXIT {manager.exit_code}`"
+            color = COLOR_STOPPED
     else:
-        status_text = "⚪ Idle / Ready"
-        color = discord.Color.light_grey()
-
-    cmd_preview = _sanitize_codeblock(manager.command)
-    if len(cmd_preview) > 500:
-        cmd_preview = cmd_preview[:497] + "..."
-
-    logs_tail = _sanitize_codeblock(manager.buffer.get_tail(max_lines=18, max_chars=1800))
+        banner_headline = "🟣  STANDBY MODE  •  READY TO DEPLOY"
+        banner_sub = "Cloud engine is armed. Press **Start** below for one-click launch."
+        status_pill = "`🟣 STANDBY`"
+        color = COLOR_STANDBY
 
     description = (
-        f"**Command:**\n```bash\n{cmd_preview}\n```\n"
-        f"**Live VPS Terminal Output:**\n```text\n{logs_tail}\n```"
+        f"> **{banner_headline}**\n"
+        f"> {banner_sub}\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     )
 
     embed = discord.Embed(
-        title="🖥️ VPS NeuraSelf Control Panel",
+        title="💎  VPS Instance Control Center",
         description=description,
-        color=color,
+        color=discord.Color(color),
+        timestamp=datetime.now(timezone.utc),
     )
-    embed.add_field(name="Status", value=status_text, inline=True)
-    pid_info = f"`{manager.pid}` • {manager.get_uptime_str()}" if manager.pid else "—"
-    embed.add_field(name="PID / Uptime", value=pid_info, inline=True)
 
-    auto_state = "ON" if manager.auto_confirm else "OFF"
-    embed.add_field(
-        name="Auto `y/n` & `Enter`",
-        value=f"`{auto_state}` (Auto-entered: **{manager.auto_answers_count}**)",
-        inline=True,
+    avatar_url = bot_user.display_avatar.url if bot_user and bot_user.display_avatar else None
+    embed.set_author(
+        name="✦  NEURASELF CLOUD  •  EXECUTIVE SUITE",
+        icon_url=avatar_url,
     )
+    if avatar_url:
+        embed.set_thumbnail(url=avatar_url)
+
+    cpu_str, mem_str = _get_vps_telemetry()
+    uptime_str = f"`{_format_clock_uptime(manager)}`"
+    autopilot_str = "`⚡ ACTIVE`" if manager.auto_confirm else "`⏸️ PAUSED`"
+    engine_str = f"`PID #{manager.pid}`" if (manager.is_running and manager.pid) else "`IDLE`"
+
+    # Row 1: Core Instance State
+    embed.add_field(name="📡  State", value=status_pill, inline=True)
+    embed.add_field(name="⏱️  Uptime", value=uptime_str, inline=True)
+    embed.add_field(name="🤖  Auto-Pilot", value=autopilot_str, inline=True)
+
+    # Row 2: Live VPS Hardware Telemetry
+    embed.add_field(name="🧠  CPU Load", value=cpu_str, inline=True)
+    embed.add_field(name="💾  Memory", value=mem_str, inline=True)
+    embed.add_field(name="🛡️  Engine Core", value=engine_str, inline=True)
+
     embed.set_footer(
-        text="Click Start to run on VPS • Stop to terminate immediately • y/n prompts auto-enter"
+        text="✦ NeuraSelf VIP Cloud  •  Instant One-Touch Control",
+        icon_url=avatar_url,
     )
     return embed
 
 
-class CustomInputModal(discord.ui.Modal, title="Send Input to VPS Terminal"):
-    user_input = discord.ui.TextInput(
-        label="Input text (leave blank to send bare Enter)",
-        placeholder="e.g. y, 1, or any text...",
-        required=False,
-        max_length=500,
-    )
-
-    def __init__(self, bot: "VPSControllerBot") -> None:
-        super().__init__()
-        self.bot = bot
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        if not await self.bot.ensure_authorized(interaction):
-            return
-
-        if not self.bot.manager.is_running:
-            await interaction.response.send_message(
-                "⚠️ Koi process abhi run nahi ho raha hai. Pehle **Start** dabayein.",
-                ephemeral=True,
-            )
-            return
-
-        value = self.user_input.value or ""
-        ok = self.bot.manager.send_input(value, add_newline=True)
-        if ok:
-            await asyncio.sleep(0.3)
-            if interaction.message:
-                try:
-                    await interaction.message.edit(
-                        embed=build_panel_embed(self.bot.manager),
-                        view=ControlPanelView(self.bot),
-                    )
-                except discord.HTTPException:
-                    pass
-            shown = f"`{value}` + Enter" if value else "`Enter`"
-            await interaction.response.send_message(
-                f"✅ Terminal me bhej diya gaya: {shown}", ephemeral=True
-            )
-        else:
-            await interaction.response.send_message(
-                "❌ Terminal me input bhejne me error aaya.", ephemeral=True
-            )
-
-
 class ControlPanelView(discord.ui.View):
     """
-    Persistent Discord button panel for controlling the VPS command.
-    Icons are embedded directly in `label` rather than `emoji` so Discord's REST API
-    never rejects non-Twemoji symbols (e.g. U+23CE) with HTTP 400 Invalid emoji.
+    Minimalist luxury 3-button control bar: Start, Stop, Restart.
+    Icons live directly inside `label` so Discord never rejects button emojis.
     """
 
     def __init__(self, bot: "VPSControllerBot") -> None:
@@ -154,7 +187,7 @@ class ControlPanelView(discord.ui.View):
         self.bot = bot
 
     @discord.ui.button(
-        label="▶ Start",
+        label="▶  Start",
         style=discord.ButtonStyle.success,
         custom_id="vps_panel:start",
         row=0,
@@ -170,7 +203,11 @@ class ControlPanelView(discord.ui.View):
         if self.bot.manager.is_running:
             await self.bot.refresh_interaction_panel(interaction)
             await interaction.followup.send(
-                "ℹ️ Command pehle se VPS par chal raha hai! Rokne ke liye **Stop** ya dubara chalane ke liye **Restart** dabayein.",
+                embed=build_toast_embed(
+                    "⚡ Instance Already Active",
+                    "Your VPS instance is already running. Press **↻ Restart** to reboot or **⏹ Stop** to halt.",
+                    COLOR_ONLINE,
+                ),
                 ephemeral=True,
             )
             return
@@ -180,17 +217,23 @@ class ControlPanelView(discord.ui.View):
         except Exception as exc:
             await self.bot.refresh_interaction_panel(interaction)
             await interaction.followup.send(
-                f"❌ Command start karne me error: `{exc}`", ephemeral=True
+                embed=build_toast_embed(
+                    "❌ Launch Failed",
+                    f"Could not start VPS instance: `{exc}`",
+                    COLOR_STOPPED,
+                ),
+                ephemeral=True,
             )
             return
 
-        await asyncio.sleep(0.25)
+        await self.bot.sync_presence()
+        await asyncio.sleep(0.2)
         msg = await self.bot.refresh_interaction_panel(interaction)
         if msg:
             self.bot.set_active_panel(msg)
 
     @discord.ui.button(
-        label="⏹ Stop",
+        label="⏹  Stop",
         style=discord.ButtonStyle.danger,
         custom_id="vps_panel:stop",
         row=0,
@@ -206,17 +249,22 @@ class ControlPanelView(discord.ui.View):
         if not self.bot.manager.is_running:
             await self.bot.refresh_interaction_panel(interaction)
             await interaction.followup.send(
-                "ℹ️ Abhi koi process nahi chal raha hai (already stopped).",
+                embed=build_toast_embed(
+                    "🟣 Instance Already Offline",
+                    "No active process is currently running. Press **▶ Start** to launch.",
+                    COLOR_STANDBY,
+                ),
                 ephemeral=True,
             )
             return
 
         await self.bot.manager.stop()
+        await self.bot.sync_presence()
         await self.bot.refresh_interaction_panel(interaction)
         await self.bot.update_active_panel_once()
 
     @discord.ui.button(
-        label="↻ Restart",
+        label="↻  Restart",
         style=discord.ButtonStyle.primary,
         custom_id="vps_panel:restart",
         row=0,
@@ -229,6 +277,9 @@ class ControlPanelView(discord.ui.View):
 
         await interaction.response.defer()
 
+        # Show sleek Amber Rebooting state immediately
+        await self.bot.refresh_interaction_panel(interaction, restarting=True)
+
         if self.bot.manager.is_running:
             await self.bot.manager.stop()
             await asyncio.sleep(0.3)
@@ -238,116 +289,20 @@ class ControlPanelView(discord.ui.View):
         except Exception as exc:
             await self.bot.refresh_interaction_panel(interaction)
             await interaction.followup.send(
-                f"❌ Restart karne me error: `{exc}`", ephemeral=True
+                embed=build_toast_embed(
+                    "❌ Restart Failed",
+                    f"Could not restart VPS instance: `{exc}`",
+                    COLOR_STOPPED,
+                ),
+                ephemeral=True,
             )
             return
 
-        await asyncio.sleep(0.25)
+        await self.bot.sync_presence()
+        await asyncio.sleep(0.2)
         msg = await self.bot.refresh_interaction_panel(interaction)
         if msg:
             self.bot.set_active_panel(msg)
-
-    @discord.ui.button(
-        label="⟳ Refresh",
-        style=discord.ButtonStyle.secondary,
-        custom_id="vps_panel:refresh",
-        row=0,
-    )
-    async def refresh_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        if not await self.bot.ensure_authorized(interaction):
-            return
-
-        await interaction.response.edit_message(
-            embed=build_panel_embed(self.bot.manager),
-            view=ControlPanelView(self.bot),
-        )
-        if interaction.message and self.bot.manager.is_running:
-            self.bot.set_active_panel(interaction.message)
-
-    @discord.ui.button(
-        label="✓ Send y",
-        style=discord.ButtonStyle.secondary,
-        custom_id="vps_panel:send_y",
-        row=1,
-    )
-    async def send_y_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        if not await self.bot.ensure_authorized(interaction):
-            return
-
-        if not self.bot.manager.is_running:
-            await interaction.response.send_message(
-                "⚠️ Process abhi nahi chal raha hai.", ephemeral=True
-            )
-            return
-
-        self.bot.manager.send_input("y", add_newline=True)
-        await asyncio.sleep(0.25)
-        await interaction.response.edit_message(
-            embed=build_panel_embed(self.bot.manager),
-            view=ControlPanelView(self.bot),
-        )
-
-    @discord.ui.button(
-        label="↵ Send Enter",
-        style=discord.ButtonStyle.secondary,
-        custom_id="vps_panel:send_enter",
-        row=1,
-    )
-    async def send_enter_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        if not await self.bot.ensure_authorized(interaction):
-            return
-
-        if not self.bot.manager.is_running:
-            await interaction.response.send_message(
-                "⚠️ Process abhi nahi chal raha hai.", ephemeral=True
-            )
-            return
-
-        self.bot.manager.send_input("", add_newline=True)
-        await asyncio.sleep(0.25)
-        await interaction.response.edit_message(
-            embed=build_panel_embed(self.bot.manager),
-            view=ControlPanelView(self.bot),
-        )
-
-    @discord.ui.button(
-        label="⌨ Custom Input",
-        style=discord.ButtonStyle.secondary,
-        custom_id="vps_panel:custom_input",
-        row=1,
-    )
-    async def custom_input_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        if not await self.bot.ensure_authorized(interaction):
-            return
-
-        await interaction.response.send_modal(CustomInputModal(self.bot))
-
-    @discord.ui.button(
-        label="📄 Full Logs",
-        style=discord.ButtonStyle.secondary,
-        custom_id="vps_panel:full_logs",
-        row=1,
-    )
-    async def full_logs_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        if not await self.bot.ensure_authorized(interaction):
-            return
-
-        log_content = self.bot.manager.buffer.get_full_log()
-        buf = io.BytesIO(log_content.encode("utf-8", errors="replace"))
-        file = discord.File(buf, filename="vps_terminal_log.txt")
-        await interaction.response.send_message(
-            "📄 Latest VPS terminal output:", file=file, ephemeral=True
-        )
 
 
 class VPSControllerBot(commands.Bot):
@@ -376,6 +331,36 @@ class VPSControllerBot(commands.Bot):
         self._synced_once: bool = False
         self._cached_owner_ids: Set[int] = set()
 
+    def render_embed(self, restarting: bool = False) -> discord.Embed:
+        return build_panel_embed(
+            self.manager,
+            bot_user=self.user,
+            restarting=restarting,
+        )
+
+    async def sync_presence(self) -> None:
+        if not self.is_ready():
+            return
+        try:
+            if self.manager.is_running:
+                activity = discord.Activity(
+                    type=discord.ActivityType.playing,
+                    name="🟢 NeuraSelf Active",
+                )
+            elif self.manager.stopped_by_user:
+                activity = discord.Activity(
+                    type=discord.ActivityType.watching,
+                    name="🔴 Instance Offline",
+                )
+            else:
+                activity = discord.Activity(
+                    type=discord.ActivityType.watching,
+                    name="⚡ VPS Standby • /panel",
+                )
+            await self.change_presence(status=discord.Status.online, activity=activity)
+        except Exception as exc:
+            logger.debug("Presence update skipped: %s", exc)
+
     async def is_user_authorized(self, user: discord.abc.User) -> bool:
         if user.id in self.allowed_user_ids or user.id in self._cached_owner_ids:
             return True
@@ -399,27 +384,24 @@ class VPSControllerBot(commands.Bot):
     async def ensure_authorized(self, interaction: discord.Interaction) -> bool:
         if await self.is_user_authorized(interaction.user):
             return True
+        denied = build_toast_embed(
+            "🔒 Access Restricted",
+            "You do not have permission to control this cloud instance.",
+            COLOR_STOPPED,
+        )
         if interaction.response.is_done():
-            await interaction.followup.send(
-                "⛔ Aapko ye VPS bot control karne ki permission nahi hai.",
-                ephemeral=True,
-            )
+            await interaction.followup.send(embed=denied, ephemeral=True)
         else:
-            await interaction.response.send_message(
-                "⛔ Aapko ye VPS bot control karne ki permission nahi hai.",
-                ephemeral=True,
-            )
+            await interaction.response.send_message(embed=denied, ephemeral=True)
         return False
 
     async def setup_hook(self) -> None:
-        # Register persistent view so buttons keep working across bot restarts
         self.add_view(ControlPanelView(self))
         self._ui_updater_task = asyncio.create_task(self._live_panel_updater())
 
     async def on_ready(self) -> None:
         logger.info("Logged in as %s (ID: %s)", self.user, self.user.id if self.user else "?")
 
-        # Pre-cache application owner(s) so interaction checks take 0ms
         try:
             app_info = await self.application_info()
             if app_info.owner:
@@ -429,6 +411,8 @@ class VPSControllerBot(commands.Bot):
                     self._cached_owner_ids.add(member.id)
         except Exception as exc:
             logger.debug("Could not pre-cache app owner info: %s", exc)
+
+        await self.sync_presence()
 
         if not self._synced_once:
             try:
@@ -450,7 +434,7 @@ class VPSControllerBot(commands.Bot):
             if isinstance(channel, discord.abc.Messageable):
                 try:
                     msg = await channel.send(
-                        embed=build_panel_embed(self.manager),
+                        embed=self.render_embed(),
                         view=ControlPanelView(self),
                     )
                     self.set_active_panel(msg)
@@ -462,14 +446,14 @@ class VPSControllerBot(commands.Bot):
         if message.author.bot:
             return
 
-        # If user simply mentions @Bot alone, open the Control Panel directly
+        # Mentioning @Bot alone opens the Premium Dashboard directly
         if self.user and message.content.strip() in (
             f"<@{self.user.id}>",
             f"<@!{self.user.id}>",
         ):
             if await self.is_user_authorized(message.author):
                 msg = await message.channel.send(
-                    embed=build_panel_embed(self.manager),
+                    embed=self.render_embed(),
                     view=ControlPanelView(self),
                 )
                 self.set_active_panel(msg)
@@ -481,9 +465,9 @@ class VPSControllerBot(commands.Bot):
         self.active_panel_message = message
 
     async def refresh_interaction_panel(
-        self, interaction: discord.Interaction
+        self, interaction: discord.Interaction, restarting: bool = False
     ) -> Optional[discord.Message]:
-        embed = build_panel_embed(self.manager)
+        embed = self.render_embed(restarting=restarting)
         view = ControlPanelView(self)
         try:
             if interaction.message:
@@ -499,7 +483,7 @@ class VPSControllerBot(commands.Bot):
             return
         try:
             await self.active_panel_message.edit(
-                embed=build_panel_embed(self.manager),
+                embed=self.render_embed(),
                 view=ControlPanelView(self),
             )
         except discord.NotFound:
@@ -508,25 +492,30 @@ class VPSControllerBot(commands.Bot):
             logger.debug("Panel auto-update HTTP exception: %s", exc)
 
     async def _live_panel_updater(self) -> None:
-        """Continuously refreshes the active Discord panel embed while output streams."""
-        last_version = -1
-        last_uptime_push = 0.0
+        """Smoothly updates telemetry & running state on the active dashboard."""
+        last_running: Optional[bool] = None
+        last_refresh = 0.0
 
         try:
             while not self.is_closed():
                 await asyncio.sleep(2.0)
+                currently_running = self.manager.is_running
+                state_changed = last_running is not None and currently_running != last_running
+                last_running = currently_running
+
+                if state_changed:
+                    await self.sync_presence()
+
                 if self.active_panel_message is None:
                     continue
 
                 now = time.time()
-                version_changed = self.manager.version != last_version
-                uptime_tick = self.manager.is_running and (now - last_uptime_push >= 6.0)
+                periodic_tick = currently_running and (now - last_refresh >= 10.0)
 
-                if not version_changed and not uptime_tick:
+                if not state_changed and not periodic_tick:
                     continue
 
-                last_version = self.manager.version
-                last_uptime_push = now
+                last_refresh = now
                 await self.update_active_panel_once()
         except asyncio.CancelledError:
             pass
@@ -540,67 +529,91 @@ class VPSControllerBot(commands.Bot):
 
 
 def register_commands(bot: VPSControllerBot) -> None:
-    """Register both Slash (/panel, /start, /stop, /status) and Prefix (!panel, !start, !stop) commands."""
+    """Register Slash (/panel, /start, /stop, /status) and Prefix (!panel, !start, !stop) commands."""
 
-    @bot.hybrid_command(name="panel", description="Open the VPS Start/Stop Control Panel")
+    @bot.hybrid_command(name="panel", description="Open the NeuraSelf VIP Control Dashboard")
     async def panel_cmd(ctx: commands.Context) -> None:
         if ctx.interaction and not ctx.interaction.response.is_done():
             await ctx.defer()
         if not await bot.is_user_authorized(ctx.author):
-            await ctx.send("⛔ Aapko ye VPS bot use karne ki permission nahi hai.", ephemeral=True)
+            await ctx.send(
+                embed=build_toast_embed(
+                    "🔒 Access Restricted",
+                    "You do not have permission to access this control center.",
+                    COLOR_STOPPED,
+                ),
+                ephemeral=True,
+            )
             return
         msg = await ctx.send(
-            embed=build_panel_embed(bot.manager),
+            embed=bot.render_embed(),
             view=ControlPanelView(bot),
         )
         bot.set_active_panel(msg)
 
-    @bot.hybrid_command(name="start", description="Start the NeuraSelf setup command on VPS")
+    @bot.hybrid_command(name="start", description="Launch the NeuraSelf instance on VPS")
     async def start_cmd(ctx: commands.Context) -> None:
         if ctx.interaction and not ctx.interaction.response.is_done():
             await ctx.defer()
         if not await bot.is_user_authorized(ctx.author):
-            await ctx.send("⛔ Aapko ye VPS bot use karne ki permission nahi hai.", ephemeral=True)
+            await ctx.send(
+                embed=build_toast_embed(
+                    "🔒 Access Restricted",
+                    "You do not have permission to launch this instance.",
+                    COLOR_STOPPED,
+                ),
+                ephemeral=True,
+            )
             return
         if not bot.manager.is_running:
             await bot.manager.start()
-            await asyncio.sleep(0.25)
+            await bot.sync_presence()
+            await asyncio.sleep(0.2)
         msg = await ctx.send(
-            embed=build_panel_embed(bot.manager),
+            embed=bot.render_embed(),
             view=ControlPanelView(bot),
         )
         bot.set_active_panel(msg)
 
-    @bot.hybrid_command(name="stop", description="Immediately stop the running VPS command")
+    @bot.hybrid_command(name="stop", description="Immediately halt the running VPS instance")
     async def stop_cmd(ctx: commands.Context) -> None:
         if ctx.interaction and not ctx.interaction.response.is_done():
             await ctx.defer()
         if not await bot.is_user_authorized(ctx.author):
-            await ctx.send("⛔ Aapko ye VPS bot use karne ki permission nahi hai.", ephemeral=True)
+            await ctx.send(
+                embed=build_toast_embed(
+                    "🔒 Access Restricted",
+                    "You do not have permission to halt this instance.",
+                    COLOR_STOPPED,
+                ),
+                ephemeral=True,
+            )
             return
-        was_running = await bot.manager.stop()
+        await bot.manager.stop()
+        await bot.sync_presence()
         await bot.update_active_panel_once()
-        status_note = (
-            "⏹ VPS process turant stop kar diya gaya!"
-            if was_running
-            else "ℹ️ Abhi koi process nahi chal raha tha."
-        )
         msg = await ctx.send(
-            content=status_note,
-            embed=build_panel_embed(bot.manager),
+            embed=bot.render_embed(),
             view=ControlPanelView(bot),
         )
         bot.set_active_panel(msg)
 
-    @bot.hybrid_command(name="status", description="Show current VPS process status and terminal logs")
+    @bot.hybrid_command(name="status", description="View live VPS instance status & telemetry")
     async def status_cmd(ctx: commands.Context) -> None:
         if ctx.interaction and not ctx.interaction.response.is_done():
             await ctx.defer()
         if not await bot.is_user_authorized(ctx.author):
-            await ctx.send("⛔ Aapko ye VPS bot use karne ki permission nahi hai.", ephemeral=True)
+            await ctx.send(
+                embed=build_toast_embed(
+                    "🔒 Access Restricted",
+                    "You do not have permission to view this dashboard.",
+                    COLOR_STOPPED,
+                ),
+                ephemeral=True,
+            )
             return
         msg = await ctx.send(
-            embed=build_panel_embed(bot.manager),
+            embed=bot.render_embed(),
             view=ControlPanelView(bot),
         )
         if bot.manager.is_running:
@@ -612,7 +625,10 @@ def register_commands(bot: VPSControllerBot) -> None:
             return
         logger.exception("Command error in %s: %s", getattr(ctx.command, "name", "?"), error)
         try:
-            await ctx.send(f"❌ Command error: `{error}`", ephemeral=True)
+            await ctx.send(
+                embed=build_toast_embed("⚠️ Command Error", f"`{error}`", COLOR_STOPPED),
+                ephemeral=True,
+            )
         except Exception:
             pass
 
@@ -621,11 +637,12 @@ def register_commands(bot: VPSControllerBot) -> None:
         interaction: discord.Interaction, error: app_commands.AppCommandError
     ) -> None:
         logger.exception("Slash command error: %s", error)
+        err_embed = build_toast_embed("⚠️ Interaction Error", f"`{error}`", COLOR_STOPPED)
         try:
             if interaction.response.is_done():
-                await interaction.followup.send(f"❌ Error: `{error}`", ephemeral=True)
+                await interaction.followup.send(embed=err_embed, ephemeral=True)
             else:
-                await interaction.response.send_message(f"❌ Error: `{error}`", ephemeral=True)
+                await interaction.response.send_message(embed=err_embed, ephemeral=True)
         except Exception:
             pass
 
@@ -664,9 +681,6 @@ async def run_bot() -> None:
         )
         sys.exit(1)
 
-    # First attempt with message_content=True so prefix commands (!panel) work everywhere.
-    # If Message Content Intent is not enabled in Discord Developer Portal, gracefully fall back
-    # to default intents so Slash commands (/panel, /start, /stop), @Mentions, and Buttons still work!
     bot = create_bot_from_env(enable_message_content=True)
     try:
         async with bot:
