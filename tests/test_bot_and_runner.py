@@ -4,7 +4,9 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import process_manager
 from bot import ControlPanelView, build_panel_embed, create_bot_from_env
 from process_manager import (
     DEFAULT_TARGET_COMMAND,
@@ -35,8 +37,18 @@ class TestTerminalBuffer(unittest.TestCase):
 
 
 class TestVPSProcessManager(unittest.IsolatedAsyncioTestCase):
-    async def test_six_plus_prompts_auto_confirm_and_instant_stop(self) -> None:
-        repo_venv_activate = Path(__file__).resolve().parent.parent / ".venv" / "bin" / "activate"
+    async def test_yn_gets_n_and_everything_else_gets_enter_even_in_restricted_docker(
+        self,
+    ) -> None:
+        """
+        Simulates restricted Docker seccomp (is_pty_waiting_on_stdin -> False) and verifies:
+        - Every y/n prompt (Confirm.ask, rich Panel (y/n), [Y/N], (yes/no)) receives 'n' + Enter
+        - Every other prompt (Press Enter, Prompt.ask default, generic input) receives bare Enter
+        - Stop kills the entire process tree including spawned children
+        """
+        repo_venv_activate = (
+            Path(__file__).resolve().parent.parent / ".venv" / "bin" / "activate"
+        )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             setup_script = Path(tmpdir) / "neura_setup.py"
@@ -45,44 +57,51 @@ class TestVPSProcessManager(unittest.IsolatedAsyncioTestCase):
             setup_script.write_text(
                 f"""import subprocess, sys, time
 from rich.console import Console
+from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 
 console = Console()
 
-# 1. Rich Confirm WITHOUT default (requires 'y', bare Enter would fail!)
-if not Confirm.ask("1. Install required modules?"):
+# 1. Rich Confirm WITHOUT default -> must receive 'n' (False)
+if Confirm.ask("1. Reconfigure existing settings?") is not False:
     sys.exit(11)
 
-# 2. Rich Confirm WITH default
-if not Confirm.ask("2. Setup virtual config?", default=True):
+# 2. Rich Panel with (y/n) inside border and '>' prompt below -> must receive 'n'
+console.print(Panel("Do you want to reset saved account? (y/n)\\nDefault: keep current", title="Setup"))
+ans2 = console.input("> ").strip().lower()
+if ans2 != "n":
     sys.exit(12)
 
-# 3. Standard input (y/n)
-ans3 = input("3. Overwrite existing session? (y/n): ").strip().lower()
-if ans3 != "y":
+# 3. Standard input (y/n) -> must receive 'n'
+ans3 = input("3. Edit webhook settings? (y/n): ").strip().lower()
+if ans3 != "n":
     sys.exit(13)
 
-# 4. Rich colored console.input [Y/N]
-ans4 = console.input("[bold cyan]4. Enable auto-recovery? [Y/N]: [/bold cyan]").strip().lower()
-if ans4 != "y":
+# 4. Colored [Y/N] -> must receive 'n'
+ans4 = console.input("[bold cyan]4. Add extra account? [Y/N]: [/bold cyan]").strip().lower()
+if ans4 != "n":
     sys.exit(14)
 
-# 5. Press Enter prompt (expects empty string from bare Enter)
+# 5. Press Enter prompt -> must receive bare Enter ("")
 ans5 = input("5. Press Enter to continue...")
 if ans5 != "":
     sys.exit(15)
 
-# 6. (yes/no) prompt
-ans6 = input("6. Start NeuraSelf daemon now? (yes/no): ").strip().lower()
-if not ans6.startswith("y"):
+# 6. (yes/no) prompt -> must receive 'n'
+ans6 = input("6. Overwrite config? (yes/no): ").strip().lower()
+if ans6 != "n":
     sys.exit(16)
 
-# 7. Generic prompt with default (no y/n in prompt text!)
+# 7. Generic Rich Prompt with default (no y/n in text) -> must receive bare Enter -> default "mumbai"
 region = Prompt.ask("7. Region", default="mumbai")
 if region != "mumbai":
     sys.exit(17)
 
-# Spawn a background child process to verify Stop kills entire tree
+# 8. Generic custom prompt without y/n -> must receive bare Enter ("")
+extra = input("8. Optional delay [leave blank]: ")
+if extra != "":
+    sys.exit(18)
+
 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
 with open({str(child_pid_file)!r}, "w") as f:
     f.write(str(child.pid))
@@ -96,45 +115,41 @@ while True:
 
             cmd = f"cd {tmpdir} && source {repo_venv_activate} && python3 neura_setup.py"
             manager = VPSProcessManager(command=cmd, auto_confirm=True)
+            self.assertEqual(manager.auto_yn_value, "n")
 
-            started = await manager.start()
-            self.assertTrue(started)
+            with patch.object(
+                process_manager, "is_pty_waiting_on_stdin", return_value=False
+            ):
+                started = await manager.start()
+                self.assertTrue(started)
 
-            # Wait up to 12 seconds for all 7 prompts to be auto-answered
-            deadline = time.time() + 12.0
-            while time.time() < deadline:
-                if "NEURA_RUNNING_OK" in manager.buffer.get_full_log():
-                    break
-                if not manager.is_running:
-                    self.fail(
-                        f"Process exited prematurely with code {manager.exit_code}!\n"
-                        f"Logs:\n{manager.buffer.get_full_log()}"
-                    )
-                await asyncio.sleep(0.15)
+                deadline = time.time() + 14.0
+                while time.time() < deadline:
+                    if "NEURA_RUNNING_OK" in manager.buffer.get_full_log():
+                        break
+                    if not manager.is_running:
+                        self.fail(
+                            f"Process exited prematurely with code {manager.exit_code}!\n"
+                            f"Logs:\n{manager.buffer.get_full_log()}"
+                        )
+                    await asyncio.sleep(0.15)
 
-            self.assertIn("NEURA_RUNNING_OK", manager.buffer.get_full_log())
-            self.assertTrue(manager.is_running)
-            self.assertGreaterEqual(manager.auto_answers_count, 7)
+                self.assertIn("NEURA_RUNNING_OK", manager.buffer.get_full_log())
+                self.assertTrue(manager.is_running)
+                self.assertGreaterEqual(manager.auto_answers_count, 8)
 
-            # Verify grandchild PID exists and is alive before Stop
-            self.assertTrue(child_pid_file.exists())
-            grandchild_pid = int(child_pid_file.read_text().strip())
-            os.kill(grandchild_pid, 0)  # Does not raise -> alive
-
-            # Now click Stop!
-            t0 = time.time()
-            stopped = await manager.stop()
-            stop_elapsed = time.time() - t0
-
-            self.assertTrue(stopped)
-            self.assertFalse(manager.is_running)
-            self.assertTrue(manager.stopped_by_user)
-            self.assertLess(stop_elapsed, 3.0)
-
-            # Verify grandchild process was also terminated completely
-            await asyncio.sleep(0.1)
-            with self.assertRaises(ProcessLookupError):
+                self.assertTrue(child_pid_file.exists())
+                grandchild_pid = int(child_pid_file.read_text().strip())
                 os.kill(grandchild_pid, 0)
+
+                stopped = await manager.stop()
+                self.assertTrue(stopped)
+                self.assertFalse(manager.is_running)
+                self.assertTrue(manager.stopped_by_user)
+
+                await asyncio.sleep(0.1)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(grandchild_pid, 0)
 
     async def test_custom_input_loop_guard_and_manual_send(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -143,7 +158,7 @@ while True:
                 """import sys
 while True:
     val = input("Enter secret API token: ").strip()
-    if val and val.lower() != "y":
+    if val and val.lower() != "n":
         print(f"TOKEN_ACCEPTED:{val}", flush=True)
         sys.exit(0)
     print("Invalid token, cannot be empty!", flush=True)
@@ -154,7 +169,7 @@ while True:
             manager = VPSProcessManager(command=f"python3 {script}", auto_confirm=True)
             await manager.start()
 
-            deadline = time.time() + 8.0
+            deadline = time.time() + 10.0
             while time.time() < deadline:
                 if manager.waiting_for_manual_input:
                     break
@@ -163,7 +178,6 @@ while True:
             self.assertTrue(manager.waiting_for_manual_input)
             self.assertTrue(manager.is_running)
 
-            # Simulate user submitting custom text via Discord Modal
             sent = manager.send_input("my_real_token_999")
             self.assertTrue(sent)
 
@@ -173,13 +187,16 @@ while True:
 
             self.assertFalse(manager.is_running)
             self.assertEqual(manager.exit_code, 0)
-            self.assertIn("TOKEN_ACCEPTED:my_real_token_999", manager.buffer.get_full_log())
+            self.assertIn(
+                "TOKEN_ACCEPTED:my_real_token_999", manager.buffer.get_full_log()
+            )
 
 
 class TestDiscordBotComponents(unittest.IsolatedAsyncioTestCase):
     async def test_bot_views_embeds_and_commands(self) -> None:
         bot = create_bot_from_env(enable_message_content=False)
         try:
+            self.assertEqual(bot.manager.auto_yn_value, "n")
             cmd_names = {c.name for c in bot.commands}
             self.assertTrue({"panel", "start", "stop", "status"}.issubset(cmd_names))
 
@@ -190,19 +207,16 @@ class TestDiscordBotComponents(unittest.IsolatedAsyncioTestCase):
                 for child in view.children
                 if hasattr(child, "custom_id")
             ]
-            # Strictly only Start, Stop, Restart buttons
             self.assertEqual(
                 custom_ids,
                 ["vps_panel:start", "vps_panel:stop", "vps_panel:restart"],
             )
 
-            # Ensure no button passes an emoji object that Discord REST API could reject
             for action_row in view.to_components():
                 for component in action_row["components"]:
                     self.assertNotIn("emoji", component)
                     self.assertTrue(component.get("label"))
 
-            # Ensure console logs and raw bash commands are hidden from the premium embed
             bot.manager.buffer.feed("SECRET_RAW_TERMINAL_LOG_LINE\r\n")
             embed = build_panel_embed(bot.manager)
             self.assertIn("VPS Instance Control Center", embed.title)

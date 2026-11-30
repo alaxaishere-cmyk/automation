@@ -5,7 +5,7 @@ Ye Discord bot aapke **Ubuntu / Debian VPS** par install hota hai aur Discord ke
 - **▶ Start**: Click karte hi VPS ke background me aapka `neura_setup.py` command run hota hai.
 - **⏹ Stop**: Click karte hi running script aur uske saare child processes turant band ho jaate hain.
 - **↻ Restart**: Instance ko cleanly reboot karke fresh start karta hai.
-- **🤖 Silent Auto-Pilot (`y/n` & `Enter`)**: Setup ke dauran jitni bhi baar (`5-6+` baar) `[y/n]`, `(Y/n)`, `yes/no`, ya `Press Enter` prompts aayenge, bot background me unhe **automatic enter** kar dega.
+- **🤖 Silent Auto-Pilot (`n` + `Enter`)**: Setup ke dauran jitni bhi baar `[y/n]` ya `yes/no` aayega bot **`n` + Enter** dabayega, aur baaki har prompt par **direct `Enter`** dabayega.
 - **📊 Live Hardware Telemetry**: Panel par live **State**, **Session Uptime**, **CPU Load Bar**, **RAM Usage Bar**, aur **Engine PID** dikhta hai.
 
 ---

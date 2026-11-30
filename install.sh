@@ -104,11 +104,11 @@ ALLOWED_USER_IDS=
 CHANNEL_ID=
 COMMAND_PREFIX=!
 AUTO_CONFIRM=true
-AUTO_YES_VALUE=y
+AUTO_YN_VALUE=n
 TARGET_COMMAND=apt update && apt install -y python3-venv python3-full && cd /home/noir/neuraself && python3 -m venv venv && source venv/bin/activate && pip install rich && python3 neura_setup.py
 EOF
 else
-    # Update token in existing .env while preserving custom settings
+    # Update token and migrate AUTO_YN_VALUE=n in existing .env
     "${VENV_DIR}/bin/python" - "${ENV_FILE}" "${FINAL_TOKEN}" <<'PYEOF'
 import pathlib, re, sys
 p = pathlib.Path(sys.argv[1])
@@ -118,6 +118,11 @@ if re.search(r"^DISCORD_BOT_TOKEN=", txt, flags=re.M):
     txt = re.sub(r"^DISCORD_BOT_TOKEN=.*$", f"DISCORD_BOT_TOKEN={tok}", txt, flags=re.M)
 else:
     txt = f"DISCORD_BOT_TOKEN={tok}\n" + txt
+txt = re.sub(r"^AUTO_YES_VALUE=.*\n?", "", txt, flags=re.M)
+if re.search(r"^AUTO_YN_VALUE=", txt, flags=re.M):
+    txt = re.sub(r"^AUTO_YN_VALUE=.*$", "AUTO_YN_VALUE=n", txt, flags=re.M)
+else:
+    txt = txt.rstrip("\n") + "\nAUTO_YN_VALUE=n\n"
 p.write_text(txt, encoding="utf-8")
 PYEOF
 fi
@@ -132,6 +137,7 @@ if [[ -f "${APP_DIR}/bot.pid" ]]; then
     fi
 fi
 ${SUDO} pkill -9 -f "python.*/bot\.py" >/dev/null 2>&1 || true
+${SUDO} pkill -9 -f "neura_setup\.py" >/dev/null 2>&1 || true
 
 if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
     SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
