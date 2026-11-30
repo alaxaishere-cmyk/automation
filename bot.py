@@ -650,7 +650,7 @@ def register_commands(bot: VPSControllerBot) -> None:
 def create_bot_from_env(enable_message_content: bool = True) -> VPSControllerBot:
     target_cmd = os.getenv("TARGET_COMMAND", "").strip() or DEFAULT_TARGET_COMMAND
     auto_confirm = _parse_bool(os.getenv("AUTO_CONFIRM"), default=True)
-    auto_yes_value = os.getenv("AUTO_YES_VALUE", "y")
+    auto_yn_value = os.getenv("AUTO_YN_VALUE", "n").strip() or "n"
     allowed_users = _parse_allowed_users(os.getenv("ALLOWED_USER_IDS", ""))
     prefix = os.getenv("COMMAND_PREFIX", "!").strip() or "!"
 
@@ -660,7 +660,7 @@ def create_bot_from_env(enable_message_content: bool = True) -> VPSControllerBot
     manager = VPSProcessManager(
         command=target_cmd,
         auto_confirm=auto_confirm,
-        auto_yes_value=auto_yes_value,
+        auto_yn_value=auto_yn_value,
     )
     bot = VPSControllerBot(
         manager=manager,

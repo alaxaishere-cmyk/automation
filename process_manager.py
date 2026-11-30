@@ -31,29 +31,25 @@ ANSI_ESCAPE_RE = re.compile(
     r"|\x1b[@-_]"  # 2-byte escapes
 )
 
-# Prompt detection patterns (evaluated on ANSI-stripped text)
+# Matches any y/n or yes/no prompt, including inside `rich` Panel borders (│ ... (y/n) ... │)
 EXPLICIT_YN_RE = re.compile(
     r"(?:"
     r"[\[\(\{<]\s*(?:y\s*/\s*n|yes\s*/\s*no|y\s*\|\s*n)\s*[\]\)\}>]"
-    r"|\b(?:y/n|yes/no)\b\s*[:\?>\]]*\s*$"
+    r"|\b(?:y\s*/\s*n|yes\s*/\s*no)\b"
     r"|please\s+enter\s+y\s+or\s+n"
     r")",
     re.IGNORECASE | re.MULTILINE,
 )
 
-PRESS_ENTER_RE = re.compile(
+# Matches "Press Enter", "[Enter]", or newline-terminated interactive prompt headers
+PRESS_ENTER_OR_PROMPT_RE = re.compile(
     r"(?:"
     r"(?:press|hit|tap)\s+(?:\[?enter\]?|\[?return\]?|any\s+key)"
-    r"|enter\s+to\s+(?:continue|proceed|start|finish|confirm|exit)"
+    r"|enter\s+to\s+(?:continue|proceed|start|finish|confirm|exit|skip)"
     r"|[\[\(]enter[\]\)]\s*[:>]?\s*$"
+    r"|^\s*(?:enter|input|select|choose|type|choice|option)\b[^\n]{0,100}[:\?>]\s*$"
     r")",
     re.IGNORECASE | re.MULTILINE,
-)
-
-CONFIRM_QUESTION_RE = re.compile(
-    r"(?:continue|proceed|install|confirm|agree|overwrite|start|enable|setup|sure|want|allow|accept|update|run|kya)"
-    r"[^\n]{0,120}\?\s*(?:[\[\(][yYnN][\]\)])?\s*[:>]?\s*$",
-    re.IGNORECASE,
 )
 
 
@@ -79,7 +75,6 @@ class TerminalBuffer:
         if not raw_text:
             return
 
-        # Convert ANSI erase-line sequences after \r into clean line resets
         text = ANSI_ERASE_LINE_RE.sub("", raw_text)
         text = strip_ansi(text)
 
@@ -88,14 +83,12 @@ class TerminalBuffer:
         while i < n:
             ch = text[i]
             if ch == "\r":
-                # \r\n is a standard PTY newline
                 if i + 1 < n and text[i + 1] == "\n":
                     self.lines.append(self.current_line.rstrip())
                     self.current_line = ""
                     self._overwrite_next = False
                     i += 2
                     continue
-                # Standalone \r resets cursor to start of current line
                 self._overwrite_next = True
                 i += 1
             elif ch == "\n":
@@ -104,12 +97,10 @@ class TerminalBuffer:
                 self._overwrite_next = False
                 i += 1
             elif ch == "\x08":
-                # Backspace
                 if self.current_line:
                     self.current_line = self.current_line[:-1]
                 i += 1
             elif ch == "\x07":
-                # Bell character
                 i += 1
             elif ch >= " " or ch == "\t":
                 if self._overwrite_next:
@@ -166,8 +157,7 @@ def _can_passwordless_sudo() -> bool:
 def prepare_vps_command(command: str) -> str:
     """
     If running as non-root with passwordless sudo available, transparently prefix
-    `apt` / `apt-get` commands with `sudo -n DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a`
-    so `apt update && apt install -y ...` works whether the bot runs as root or a sudo user.
+    `apt` / `apt-get` commands with `sudo -n DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a`.
     """
     if os.geteuid() == 0:
         return command
@@ -181,10 +171,63 @@ def prepare_vps_command(command: str) -> str:
     )
 
 
+def is_package_installer_foreground(master_fd: Optional[int]) -> bool:
+    """
+    Uses world-readable /proc/<pid>/stat and /proc/<pid>/cmdline (works in all Docker
+    containers without ptrace caps) to check if apt/dpkg/pip/venv is currently running.
+    """
+    if master_fd is None:
+        return False
+    try:
+        fg_pgrp = os.tcgetpgrp(master_fd)
+    except OSError:
+        return False
+    if fg_pgrp <= 0:
+        return False
+
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return False
+
+    installer_comms = {"apt", "apt-get", "dpkg", "http", "https", "gpgv", "pip", "pip3"}
+
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", "r", encoding="utf-8", errors="ignore") as sf:
+                stat = sf.read()
+            rparen = stat.rfind(")")
+            if rparen == -1:
+                continue
+            comm = stat[stat.find("(") + 1 : rparen].lower()
+            fields = stat[rparen + 2 :].split()
+            pgrp = int(fields[2])
+            if pgrp != fg_pgrp:
+                continue
+
+            if comm in installer_comms:
+                return True
+
+            with open(f"/proc/{entry}/cmdline", "r", encoding="utf-8", errors="ignore") as cf:
+                cmdline = cf.read().replace("\x00", " ").lower()
+            if any(
+                token in cmdline
+                for token in ("/pip ", " -m pip ", " -m venv ", "ensurepip", "apt-get", "/apt ")
+            ):
+                return True
+        except Exception:
+            continue
+
+    return False
+
+
 def is_pty_waiting_on_stdin(master_fd: Optional[int]) -> bool:
     """
-    Inspect Linux /proc for foreground processes in the PTY to determine if an
-    interactive process (e.g. python3 / bash) is actively blocked reading stdin (fd 0).
+    Best-effort /proc inspection for foreground processes blocked on stdin (fd 0).
+    Note: Container seccomp may restrict /proc/<pid>/syscall, so callers also use
+    PTY line-state heuristics alongside this check.
     """
     if master_fd is None:
         return False
@@ -216,11 +259,9 @@ def is_pty_waiting_on_stdin(master_fd: Optional[int]) -> bool:
             if pgrp != fg_pgrp or state != "S":
                 continue
 
-            # Ignore package managers doing their own internal pipes/downloads
             if comm in ("apt", "apt-get", "dpkg", "http", "https", "gpgv"):
                 continue
 
-            # Check /proc/<pid>/syscall when accessible
             try:
                 with open(f"/proc/{entry}/syscall", "r", encoding="utf-8") as scf:
                     sc_text = scf.read().strip()
@@ -228,16 +269,13 @@ def is_pty_waiting_on_stdin(master_fd: Optional[int]) -> bool:
                     parts = sc_text.split()
                     sc_num = int(parts[0])
                     arg0 = int(parts[1], 16) if len(parts) > 1 else -1
-                    # SYS_read (0 on x86_64, 63 on aarch64) reading from fd 0 (stdin)
                     if sc_num in (0, 63) and arg0 == 0:
                         return True
-                    # select/pselect6 waiting solely on nfds=1 (stdin fd 0, e.g. Python readline)
                     if sc_num in (23, 270, 72) and arg0 == 1:
                         return True
             except OSError:
                 pass
 
-            # Fallback to wchan check
             try:
                 with open(f"/proc/{entry}/wchan", "r", encoding="utf-8") as wf:
                     wchan = wf.read().strip()
@@ -252,18 +290,23 @@ def is_pty_waiting_on_stdin(master_fd: Optional[int]) -> bool:
 
 
 class VPSProcessManager:
-    """Manages starting, auto-answering prompts, streaming logs, and stopping the VPS command."""
+    """
+    Manages starting, auto-answering prompts, and stopping the VPS command.
+    Auto-responder rule:
+      - Any y/n or yes/no prompt -> sends `auto_yn_value` (default 'n') + Enter
+      - Any other prompt / pause waiting for input -> sends bare Enter ('\\n')
+    """
 
     def __init__(
         self,
         command: str = DEFAULT_TARGET_COMMAND,
         auto_confirm: bool = True,
-        auto_yes_value: str = "y",
+        auto_yn_value: str = "n",
         on_update: Optional[Callable[[], None]] = None,
     ) -> None:
         self.command: str = command
         self.auto_confirm: bool = auto_confirm
-        self.auto_yes_value: str = auto_yes_value
+        self.auto_yn_value: str = auto_yn_value
         self.on_update: Optional[Callable[[], None]] = on_update
 
         self.buffer: TerminalBuffer = TerminalBuffer()
@@ -279,7 +322,7 @@ class VPSProcessManager:
         self.auto_answers_count: int = 0
         self.waiting_for_manual_input: bool = False
         self.last_output_at: float = 0.0
-        self.version: int = 0  # Increments whenever logs or status change
+        self.version: int = 0
 
         self._unresponded_chunk: str = ""
         self._last_prompt_sig: str = ""
@@ -322,7 +365,6 @@ class VPSProcessManager:
             if self.is_running:
                 return False
 
-            # Clean up any leftover fd
             self._close_master_fd()
 
             self.buffer.clear()
@@ -338,10 +380,9 @@ class VPSProcessManager:
             self.last_output_at = time.time()
 
             effective_cmd = prepare_vps_command(self.command)
-            self.buffer.append_system_line(f"[SYSTEM] Starting command on VPS...")
+            self.buffer.append_system_line("[SYSTEM] Starting command on VPS...")
 
             master_fd, slave_fd = pty.openpty()
-            # Set generous 40x120 terminal size so `rich` panels/tables render cleanly
             winsize = struct.pack("HHHH", 40, 120, 0, 0)
             try:
                 fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsize)
@@ -408,7 +449,6 @@ class VPSProcessManager:
             self.stopped_by_user = True
             self.waiting_for_manual_input = False
 
-            # Gather all descendant processes before signaling so nothing escapes
             descendants: List[psutil.Process] = []
             try:
                 parent_ps = psutil.Process(proc.pid)
@@ -418,7 +458,6 @@ class VPSProcessManager:
             except Exception as exc:
                 logger.debug("psutil children lookup error: %s", exc)
 
-            # 1. Send SIGTERM to process group and all descendants
             if self.pgid:
                 try:
                     os.killpg(self.pgid, signal.SIGTERM)
@@ -440,14 +479,12 @@ class VPSProcessManager:
             except Exception:
                 pass
 
-            # Wait up to 1.5s for graceful exit
             deadline = time.time() + 1.5
             while time.time() < deadline:
                 if proc.poll() is not None:
                     break
                 await asyncio.sleep(0.08)
 
-            # 2. Force SIGKILL anything still alive in the group or descendant list
             if proc.poll() is None and self.pgid:
                 try:
                     os.killpg(self.pgid, signal.SIGKILL)
@@ -471,7 +508,6 @@ class VPSProcessManager:
                 except Exception:
                     pass
 
-            # Reap child process without blocking event loop indefinitely
             for _ in range(15):
                 if proc.poll() is not None:
                     break
@@ -483,7 +519,6 @@ class VPSProcessManager:
             self.buffer.append_system_line("[SYSTEM] Process stopped by user.")
             self._bump_version()
 
-        # Let monitor task finish cleanly if still winding down
         if self._monitor_task and not self._monitor_task.done():
             try:
                 await asyncio.wait_for(self._monitor_task, timeout=1.0)
@@ -540,7 +575,6 @@ class VPSProcessManager:
                 break
             except OSError as exc:
                 if exc.errno in (errno.EIO, errno.EBADF):
-                    # Child closed slave PTY
                     break
                 break
 
@@ -549,7 +583,7 @@ class VPSProcessManager:
 
         decoded = b"".join(chunks).decode("utf-8", errors="replace")
         self.buffer.feed(decoded)
-        self._unresponded_chunk = (self._unresponded_chunk + decoded)[-2500:]
+        self._unresponded_chunk = (self._unresponded_chunk + decoded)[-4000:]
         self.last_output_at = time.time()
         self.waiting_for_manual_input = False
         self._bump_version()
@@ -557,109 +591,113 @@ class VPSProcessManager:
 
     def _maybe_auto_respond(self) -> None:
         """
-        Inspect recent unresponded terminal output and stdin state to automatically
-        answer y/n, Press Enter, or interactive setup prompts.
+        Auto-responder behavior:
+        1. If recent prompt block contains y/n or yes/no -> press 'n' + Enter.
+        2. If anything else is waiting for input -> press bare Enter.
+        Works inside restricted Docker containers even when /proc/<pid>/syscall is blocked.
         """
         if not self.auto_confirm or not self.is_running or self.master_fd is None:
             return
 
+        if not self._unresponded_chunk:
+            # Check if an empty-prompt `input()` is waiting on stdin
+            if (
+                time.time() - self.last_output_at >= 0.65
+                and not self.waiting_for_manual_input
+                and is_pty_waiting_on_stdin(self.master_fd)
+            ):
+                if self._same_prompt_retries < 3:
+                    self._same_prompt_retries += 1
+                    if self.send_input("", add_newline=True, reset_retry_counter=False):
+                        self.auto_answers_count += 1
+                        logger.info("Auto-answered empty stdin wait #%d with Enter", self.auto_answers_count)
+                        self._bump_version()
+                else:
+                    self.waiting_for_manual_input = True
+            return
+
         now = time.time()
         idle_for = now - self.last_output_at
-        # Wait briefly so prompt text finishes printing before sending input
         if idle_for < 0.35:
             return
 
         clean_chunk = strip_ansi(ANSI_ERASE_LINE_RE.sub("", self._unresponded_chunk))
-        # Normalize \r overwrites inside the recent chunk
+        clean_lf = clean_chunk.replace("\r\n", "\n")
+
         normalized_lines: List[str] = []
-        for raw_line in clean_chunk.replace("\r\n", "\n").split("\n"):
+        for raw_line in clean_lf.split("\n"):
             if "\r" in raw_line:
                 parts = [p for p in raw_line.split("\r") if p]
                 raw_line = parts[-1] if parts else ""
             if raw_line.strip():
                 normalized_lines.append(raw_line.strip())
 
-        tail_context = "\n".join(normalized_lines[-3:])
+        # Inspect last 12 lines so multi-line `rich` Panel boxes are captured completely
+        recent_block = "\n".join(normalized_lines[-12:])
         last_line = normalized_lines[-1] if normalized_lines else ""
 
         response_to_send: Optional[str] = None
-        is_explicit_prompt = False
+        is_yn_prompt = False
 
-        # 1. Explicit [y/n], (Y/n), yes/no, or "Please enter Y or N"
-        if tail_context and EXPLICIT_YN_RE.search(tail_context):
-            response_to_send = self.auto_yes_value
-            is_explicit_prompt = True
+        # Rule 1: Any y/n or yes/no prompt -> ALWAYS send `self.auto_yn_value` ('n') + Enter
+        if recent_block and EXPLICIT_YN_RE.search(recent_block):
+            response_to_send = self.auto_yn_value
+            is_yn_prompt = True
 
-        # 2. Explicit "Press Enter to continue..." / "[Enter]"
-        elif tail_context and PRESS_ENTER_RE.search(tail_context):
+        # Rule 2: Explicit "Press Enter" / interactive prompt line -> send bare Enter
+        elif recent_block and PRESS_ENTER_OR_PROMPT_RE.search(recent_block):
             response_to_send = ""
-            is_explicit_prompt = True
 
-        # 3. Confirmation question ending in '?' (when prompt did not end with newline or stdin is waiting)
-        elif last_line and CONFIRM_QUESTION_RE.search(last_line):
-            waiting_stdin = is_pty_waiting_on_stdin(self.master_fd)
-            ends_without_nl = not clean_chunk.endswith("\n")
-            if waiting_stdin or ends_without_nl:
-                response_to_send = self.auto_yes_value
-                is_explicit_prompt = True
+        # Rule 3: Container-safe incomplete prompt detection (e.g. `input("...: ")`, `>>> `)
+        # When python/bash (NOT apt/pip/venv) printed text WITHOUT a trailing newline and paused
+        elif (
+            idle_for >= 0.45
+            and not clean_lf.endswith("\n")
+            and last_line
+            and not is_package_installer_foreground(self.master_fd)
+        ):
+            response_to_send = ""
 
-        # 4. Generic interactive stdin wait (e.g. input("...: ") without y/n in text)
+        # Rule 4: Kernel stdin-wait detection (for newline-terminated prompts + `input()`)
         elif idle_for >= 0.55 and is_pty_waiting_on_stdin(self.master_fd):
-            if self.waiting_for_manual_input:
-                return
-            prompt_sig = last_line[-120:] if last_line else "<empty_prompt>"
-            if prompt_sig == self._last_prompt_sig:
-                self._same_prompt_retries += 1
-            else:
-                self._last_prompt_sig = prompt_sig
-                self._same_prompt_retries = 0
-
-            if self._same_prompt_retries == 0:
-                # First try: if it's a question '?', send y + Enter; otherwise direct Enter
-                response_to_send = self.auto_yes_value if "?" in last_line else ""
-            elif self._same_prompt_retries == 1:
-                # Second try if bare Enter wasn't accepted: try sending 'y' + Enter
-                response_to_send = self.auto_yes_value
-            else:
-                # Prompt rejected both Enter and 'y' (likely asking for custom text like a token)
-                self.waiting_for_manual_input = True
-                self.buffer.append_system_line(
-                    "[AUTO] Custom input required — click 'Custom Input' on Discord to type a value."
-                )
-                self._bump_version()
-                return
+            response_to_send = ""
 
         if response_to_send is None:
             return
 
-        # Safety cap for explicit prompts in case a broken script loops infinitely
-        if is_explicit_prompt:
-            prompt_sig = f"explicit:{last_line[-100:]}"
-            if prompt_sig == self._last_prompt_sig:
-                self._same_prompt_retries += 1
-            else:
-                self._last_prompt_sig = prompt_sig
-                self._same_prompt_retries = 0
+        # Loop guard so a prompt demanding non-empty custom text doesn't loop forever
+        prompt_sig = f"{'yn' if is_yn_prompt else 'enter'}:{last_line[-100:]}"
+        if prompt_sig == self._last_prompt_sig:
+            self._same_prompt_retries += 1
+        else:
+            self._last_prompt_sig = prompt_sig
+            self._same_prompt_retries = 0
 
-            if self._same_prompt_retries >= 25 or self.auto_answers_count >= 60:
-                if not self.waiting_for_manual_input:
-                    self.waiting_for_manual_input = True
-                    self.buffer.append_system_line(
-                        "[AUTO] Paused auto-confirm after repeated identical prompts."
-                    )
-                    self._bump_version()
-                return
+        max_identical = 25 if is_yn_prompt else 4
+        if self._same_prompt_retries >= max_identical or self.auto_answers_count >= 80:
+            if not self.waiting_for_manual_input:
+                self.waiting_for_manual_input = True
+                self.buffer.append_system_line(
+                    "[AUTO] Paused auto-pilot after repeated identical prompts."
+                )
+                self._bump_version()
+            return
 
         if self.send_input(
             response_to_send, add_newline=True, reset_retry_counter=False
         ):
             self.auto_answers_count += 1
             label = f"'{response_to_send}' + Enter" if response_to_send else "Enter"
-            logger.info("Auto-answered prompt #%d with %s (prompt: %r)", self.auto_answers_count, label, last_line)
+            logger.info(
+                "Auto-answered prompt #%d with %s (prompt: %r)",
+                self.auto_answers_count,
+                label,
+                last_line,
+            )
             self._bump_version()
 
     async def _monitor_loop(self) -> None:
-        """Background task reading PTY output, triggering auto-confirm, and detecting exit."""
+        """Background task reading PTY output, triggering auto-pilot, and detecting exit."""
         try:
             while True:
                 self._read_available_pty()
@@ -669,7 +707,6 @@ class VPSProcessManager:
 
                 ret = self.process.poll()
                 if ret is not None:
-                    # Drain any remaining bytes from PTY buffer
                     self._read_available_pty()
                     self.exit_code = ret
                     if self.ended_at is None:
