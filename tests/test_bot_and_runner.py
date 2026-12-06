@@ -232,17 +232,21 @@ class TestDiscordBotComponents(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(
                 (LOCAL_LOGO_PATH.parent / "nexcord_banner.png").is_file()
             )
-            self.assertIn("Nexcord", embed.title)
-            self.assertIn("NEXCORD DIGITAL SERVICE", embed.author.name)
+            self.assertEqual(embed.title, "Cloud Control Suite")
+            self.assertEqual(embed.author.name, "NEXCORD DIGITAL SERVICE")
             self.assertIn("Nexcord Digital Service", embed.footer.text)
-            self.assertEqual(embed.thumbnail.url, NEXCORD_LOGO_URL)
+            self.assertIsNone(embed.thumbnail.url)
             self.assertEqual(embed.image.url, NEXCORD_BANNER_URL)
+            self.assertEqual(embed.author.icon_url, NEXCORD_LOGO_URL)
             self.assertNotIn("neura_setup.py", embed.description)
             self.assertNotIn("SECRET_RAW_TERMINAL_LOG_LINE", embed.description)
             self.assertEqual(len(embed.fields), 6)
+            for field in embed.fields:
+                self.assertLessEqual(len(field.name), 12)
+                self.assertNotIn("\n", field.value)
 
             reboot_embed = build_panel_embed(bot.manager, restarting=True)
-            self.assertIn("REBOOTING", reboot_embed.description)
+            self.assertIn("Rebooting", reboot_embed.description)
         finally:
             await bot.close()
 
