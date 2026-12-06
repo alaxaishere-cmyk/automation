@@ -7,7 +7,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 import process_manager
-from bot import ControlPanelView, build_panel_embed, create_bot_from_env
+from bot import (
+    BRAND_NAME,
+    LOCAL_LOGO_PATH,
+    NEXCORD_BANNER_URL,
+    NEXCORD_LOGO_URL,
+    ControlPanelView,
+    build_panel_embed,
+    create_bot_from_env,
+)
 from process_manager import (
     DEFAULT_TARGET_COMMAND,
     TerminalBuffer,
@@ -219,7 +227,16 @@ class TestDiscordBotComponents(unittest.IsolatedAsyncioTestCase):
 
             bot.manager.buffer.feed("SECRET_RAW_TERMINAL_LOG_LINE\r\n")
             embed = build_panel_embed(bot.manager)
-            self.assertIn("VPS Instance Control Center", embed.title)
+            self.assertEqual(BRAND_NAME, "Nexcord Digital Service")
+            self.assertTrue(LOCAL_LOGO_PATH.is_file())
+            self.assertTrue(
+                (LOCAL_LOGO_PATH.parent / "nexcord_banner.png").is_file()
+            )
+            self.assertIn("Nexcord", embed.title)
+            self.assertIn("NEXCORD DIGITAL SERVICE", embed.author.name)
+            self.assertIn("Nexcord Digital Service", embed.footer.text)
+            self.assertEqual(embed.thumbnail.url, NEXCORD_LOGO_URL)
+            self.assertEqual(embed.image.url, NEXCORD_BANNER_URL)
             self.assertNotIn("neura_setup.py", embed.description)
             self.assertNotIn("SECRET_RAW_TERMINAL_LOG_LINE", embed.description)
             self.assertEqual(len(embed.fields), 6)

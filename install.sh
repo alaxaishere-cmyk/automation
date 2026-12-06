@@ -19,7 +19,7 @@ else
 fi
 
 echo "============================================================"
-echo "   VPS Discord Bot All-in-One Installer (Start / Stop)      "
+echo "   ✦  NEXCORD DIGITAL SERVICE  •  CLOUD BOT INSTALLER  ✦   "
 echo "============================================================"
 
 # Restore backed-up .env from update one-liner if present
@@ -168,10 +168,10 @@ EOF
 
     echo ""
     echo "============================================================"
-    echo " ✅ Bot Successfully Installed & Auto-Started (24/7)!"
+    echo " ✦ Nexcord Digital Service — Live & Running (24/7)!        "
     echo "============================================================"
     echo " Discord Commands : /panel  |  /start  |  /stop  |  /status"
-    echo " Mention Shortcut : @YourBot   (seedha panel khul jayega!)"
+    echo " Mention Shortcut : @Nexcord Digital Service               "
     echo " Check Bot Logs   : ${SUDO:+$SUDO }journalctl -u ${SERVICE_NAME} -f"
     echo "============================================================"
 else
@@ -182,15 +182,15 @@ else
 
     echo ""
     if [[ -f "${APP_DIR}/bot.log" ]]; then
-        echo "--- Bot Startup Log ---"
+        echo "--- Nexcord Startup Log ---"
         cat "${APP_DIR}/bot.log" || true
-        echo "-----------------------"
+        echo "---------------------------"
     fi
     echo "============================================================"
-    echo " ✅ Bot Successfully Installed & Auto-Started in Background!"
+    echo " ✦ Nexcord Digital Service — Live & Running in Background! "
     echo "============================================================"
     echo " Discord Commands : /panel  |  /start  |  /stop  |  /status"
-    echo " Mention Shortcut : @YourBot   (seedha panel khul jayega!)"
+    echo " Mention Shortcut : @Nexcord Digital Service               "
     echo " Check Bot Logs   : tail -f ${APP_DIR}/bot.log"
     echo "============================================================"
 fi

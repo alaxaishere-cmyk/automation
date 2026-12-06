@@ -4,6 +4,7 @@ import os
 import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional, Set
 
 import discord
@@ -23,14 +24,26 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-logger = logging.getLogger("vps_bot")
+logger = logging.getLogger("nexcord_bot")
 
-# Custom Luxury Dark-Mode Palette
+# Brand Identity — Nexcord Digital Service
+BRAND_NAME = "Nexcord Digital Service"
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+LOCAL_LOGO_PATH = ASSETS_DIR / "nexcord_logo.png"
+
+NEXCORD_LOGO_URL = (
+    "https://raw.githubusercontent.com/alaxaishere-cmyk/automation/main/assets/nexcord_logo.png"
+)
+NEXCORD_BANNER_URL = (
+    "https://raw.githubusercontent.com/alaxaishere-cmyk/automation/main/assets/nexcord_banner.png"
+)
+
+# Luxury Dark-Mode Accent Palette
 COLOR_ONLINE = 0x00F5A0      # Cyber Emerald Neon
-COLOR_RESTARTING = 0xFFB800  # Royal Amber Gold
-COLOR_STOPPED = 0xFF3B5C     # Crimson Velvet
-COLOR_STANDBY = 0x7C3AED     # Obsidian Royal Violet
-COLOR_COMPLETED = 0x38BDF8   # Crystal Sky Cyan
+COLOR_RESTARTING = 0xFFB800  # Royal Champagne Gold
+COLOR_STOPPED = 0xFF3366     # Velvet Crimson
+COLOR_STANDBY = 0x8B5CF6     # Royal Amethyst
+COLOR_COMPLETED = 0x00D2FF   # Electric Crystal Cyan
 
 
 def _parse_allowed_users(raw: str) -> Set[int]:
@@ -43,14 +56,16 @@ def _parse_allowed_users(raw: str) -> Set[int]:
 
 
 def _parse_bool(raw: Optional[str], default: bool = True) -> bool:
-    if raw is None or raw.strip() == "":
+    if raw is None or raw.strip().lower() == "":
         return default
     return raw.strip().lower() in ("1", "true", "yes", "y", "on")
 
 
-def _render_bar(percent: float, width: int = 8) -> str:
+def _render_bar(percent: float, width: int = 6) -> str:
     clamped = max(0.0, min(100.0, percent))
     filled = int(round((clamped / 100.0) * width))
+    if clamped >= 1.0 and filled == 0:
+        filled = 1
     return ("▰" * filled) + ("▱" * (width - filled))
 
 
@@ -69,30 +84,51 @@ def _format_clock_uptime(manager: VPSProcessManager) -> str:
     return f"{h:02d}h {m:02d}m {s:02d}s"
 
 
+def _resolve_brand_icon(bot_user: Optional[discord.ClientUser] = None) -> str:
+    if bot_user is not None and bot_user.avatar is not None:
+        return bot_user.avatar.url
+    return NEXCORD_LOGO_URL
+
+
 def _get_vps_telemetry() -> tuple[str, str]:
     try:
         cpu_pct = psutil.cpu_percent(interval=None)
-        cpu_str = f"`{_render_bar(cpu_pct)}` `{cpu_pct:.0f}%`"
+        cores = psutil.cpu_count(logical=True) or 1
+        core_label = f"{cores} vCPU Core" if cores == 1 else f"{cores} vCPU Cores"
+        cpu_str = f"`{_render_bar(cpu_pct, 6)} {cpu_pct:.0f}%`\n╰ *{core_label}*"
     except Exception:
-        cpu_str = "`▰▰▱▱▱▱▱▱` `—`"
+        cpu_str = "`▰▱▱▱▱▱ —`\n╰ *Cloud vCPU*"
 
     try:
         mem = psutil.virtual_memory()
         used_gb = mem.used / (1024 ** 3)
         total_gb = mem.total / (1024 ** 3)
-        mem_str = f"`{_render_bar(mem.percent)}` `{used_gb:.1f}/{total_gb:.1f}GB`"
+        mem_str = (
+            f"`{_render_bar(mem.percent, 6)} {mem.percent:.0f}%`\n"
+            f"╰ *{used_gb:.1f} / {total_gb:.1f} GB*"
+        )
     except Exception:
-        mem_str = "`▰▰▰▱▱▱▱▱` `—`"
+        mem_str = "`▰▰▱▱▱▱ —`\n╰ *Allocated RAM*"
 
     return cpu_str, mem_str
 
 
-def build_toast_embed(title: str, description: str, color: int) -> discord.Embed:
-    return discord.Embed(
+def build_toast_embed(
+    title: str,
+    description: str,
+    color: int,
+    bot_user: Optional[discord.ClientUser] = None,
+) -> discord.Embed:
+    embed = discord.Embed(
         title=title,
         description=f"> {description}",
         color=discord.Color(color),
     )
+    embed.set_author(
+        name="✦  NEXCORD DIGITAL SERVICE",
+        icon_url=_resolve_brand_icon(bot_user),
+    )
+    return embed
 
 
 def build_panel_embed(
@@ -100,78 +136,121 @@ def build_panel_embed(
     bot_user: Optional[discord.ClientUser] = None,
     restarting: bool = False,
 ) -> discord.Embed:
-    """Construct the sleek, console-free Premium Control Dashboard embed."""
+    """Construct the console-free Nexcord Digital Service Luxury Control Suite embed."""
     if restarting:
-        banner_headline = "🟡  REBOOTING  •  CYCLING INSTANCE"
-        banner_sub = "Cleanly restarting cloud engine & re-initializing environment..."
+        banner_headline = "🟡  REBOOTING NODE  •  CYCLING ENGINE"
+        banner_sub = "Performing clean instance restart and re-initializing cloud runtime..."
         status_pill = "`⚡ REBOOTING`"
+        status_sub = "Cycling Engine"
+        uptime_sub = "Resetting Clock"
         color = COLOR_RESTARTING
     elif manager.is_running:
-        banner_headline = "🟢  SYSTEM ONLINE  •  INSTANCE ACTIVE"
-        banner_sub = "Cloud runtime is live with automated `y/n` smart-pilot engaged."
+        banner_headline = "🟢  SYSTEM ONLINE  •  PRODUCTION LIVE"
+        banner_sub = "Dedicated cloud node is live with **Nexcord Smart-Pilot** protection."
         status_pill = "`🟢 ONLINE`"
+        status_sub = "Live Production"
+        uptime_sub = "Active Session"
         color = COLOR_ONLINE
     elif manager.stopped_by_user:
-        banner_headline = "🔴  SYSTEM OFFLINE  •  INSTANCE STOPPED"
-        banner_sub = "All cloud processes halted cleanly. Ready for instant re-launch."
-        status_pill = "`🔴 STOPPED`"
+        banner_headline = "🔴  SYSTEM OFFLINE  •  NODE HALTED"
+        banner_sub = "All cloud processes terminated cleanly. Ready for instant re-launch."
+        status_pill = "`🔴 OFFLINE`"
+        status_sub = "Halted Cleanly"
+        uptime_sub = "Last Session"
         color = COLOR_STOPPED
     elif manager.exit_code is not None:
         if manager.exit_code == 0:
             banner_headline = "🔵  SESSION COMPLETE  •  STANDBY"
-            banner_sub = "Previous execution finished cleanly. Ready for next session."
+            banner_sub = "Previous cloud workload finished cleanly. Ready for next launch."
             status_pill = "`✅ COMPLETE`"
+            status_sub = "Clean Exit"
+            uptime_sub = "Last Session"
             color = COLOR_COMPLETED
         else:
-            banner_headline = f"🔴  PROCESS HALTED  •  CODE {manager.exit_code}"
-            banner_sub = "Instance exited unexpectedly. Press **Restart** or **Start** below."
+            banner_headline = f"🔴  RUNTIME EXITED  •  CODE {manager.exit_code}"
+            banner_sub = "Cloud process stopped unexpectedly. Press **↻ Restart** or **▶ Start**."
             status_pill = f"`⚠️ EXIT {manager.exit_code}`"
+            status_sub = "Needs Restart"
+            uptime_sub = "Last Session"
             color = COLOR_STOPPED
     else:
-        banner_headline = "🟣  STANDBY MODE  •  READY TO DEPLOY"
-        banner_sub = "Cloud engine is armed. Press **Start** below for one-click launch."
+        banner_headline = "🟣  STANDBY MODE  •  READY TO LAUNCH"
+        banner_sub = "Nexcord cloud engine is armed. Press **▶ Start** below for instant deploy."
         status_pill = "`🟣 STANDBY`"
+        status_sub = "Ready to Deploy"
+        uptime_sub = "Awaiting Start"
         color = COLOR_STANDBY
 
-    description = (
-        f"> **{banner_headline}**\n"
-        f"> {banner_sub}\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    )
+    description = f"> **{banner_headline}**\n> {banner_sub}"
 
     embed = discord.Embed(
-        title="💎  VPS Instance Control Center",
+        title="⚡  Nexcord Cloud  —  Instance Control Suite",
         description=description,
         color=discord.Color(color),
         timestamp=datetime.now(timezone.utc),
     )
 
-    avatar_url = bot_user.display_avatar.url if bot_user and bot_user.display_avatar else None
+    brand_icon = _resolve_brand_icon(bot_user)
     embed.set_author(
-        name="✦  NEURASELF CLOUD  •  EXECUTIVE SUITE",
-        icon_url=avatar_url,
+        name="✦  NEXCORD DIGITAL SERVICE  •  VIP CLOUD",
+        icon_url=brand_icon,
     )
-    if avatar_url:
-        embed.set_thumbnail(url=avatar_url)
+    embed.set_thumbnail(url=brand_icon)
+    embed.set_image(url=NEXCORD_BANNER_URL)
 
     cpu_str, mem_str = _get_vps_telemetry()
-    uptime_str = f"`{_format_clock_uptime(manager)}`"
-    autopilot_str = "`⚡ ACTIVE`" if manager.auto_confirm else "`⏸️ PAUSED`"
-    engine_str = f"`PID #{manager.pid}`" if (manager.is_running and manager.pid) else "`IDLE`"
 
-    # Row 1: Core Instance State
-    embed.add_field(name="📡  State", value=status_pill, inline=True)
-    embed.add_field(name="⏱️  Uptime", value=uptime_str, inline=True)
-    embed.add_field(name="🤖  Auto-Pilot", value=autopilot_str, inline=True)
+    if manager.auto_confirm:
+        autopilot_pill = "`⚡ ENGAGED`"
+        autopilot_sub = "Auto-Guard ON"
+    else:
+        autopilot_pill = "`⏸️ PAUSED`"
+        autopilot_sub = "Manual Mode"
 
-    # Row 2: Live VPS Hardware Telemetry
-    embed.add_field(name="🧠  CPU Load", value=cpu_str, inline=True)
-    embed.add_field(name="💾  Memory", value=mem_str, inline=True)
-    embed.add_field(name="🛡️  Engine Core", value=engine_str, inline=True)
+    if manager.is_running and manager.pid:
+        engine_pill = f"`PID #{manager.pid}`"
+        engine_sub = "Protected Core"
+    else:
+        engine_pill = "`IDLE • READY`"
+        engine_sub = "Standby Node"
+
+    # Row 1: Core Instance Status
+    embed.add_field(
+        name="◈  STATUS",
+        value=f"{status_pill}\n╰ *{status_sub}*",
+        inline=True,
+    )
+    embed.add_field(
+        name="◈  UPTIME",
+        value=f"`{_format_clock_uptime(manager)}`\n╰ *{uptime_sub}*",
+        inline=True,
+    )
+    embed.add_field(
+        name="◈  SMART-PILOT",
+        value=f"{autopilot_pill}\n╰ *{autopilot_sub}*",
+        inline=True,
+    )
+
+    # Row 2: Live Hardware Telemetry
+    embed.add_field(
+        name="◈  CPU ENGINE",
+        value=cpu_str,
+        inline=True,
+    )
+    embed.add_field(
+        name="◈  MEMORY",
+        value=mem_str,
+        inline=True,
+    )
+    embed.add_field(
+        name="◈  CLOUD NODE",
+        value=f"{engine_pill}\n╰ *{engine_sub}*",
+        inline=True,
+    )
 
     embed.set_footer(
-        text="✦ NeuraSelf VIP Cloud  •  Instant One-Touch Control",
-        icon_url=avatar_url,
+        text="✦ Nexcord Digital Service  •  Enterprise Cloud Suite",
+        icon_url=brand_icon,
     )
     return embed
 
@@ -179,7 +258,7 @@ def build_panel_embed(
 class ControlPanelView(discord.ui.View):
     """
     Minimalist luxury 3-button control bar: Start, Stop, Restart.
-    Icons live directly inside `label` so Discord never rejects button emojis.
+    Icons stay inside `label` so Discord never rejects button emojis.
     """
 
     def __init__(self, bot: "VPSControllerBot") -> None:
@@ -204,9 +283,10 @@ class ControlPanelView(discord.ui.View):
             await self.bot.refresh_interaction_panel(interaction)
             await interaction.followup.send(
                 embed=build_toast_embed(
-                    "⚡ Instance Already Active",
-                    "Your VPS instance is already running. Press **↻ Restart** to reboot or **⏹ Stop** to halt.",
+                    "⚡ Node Already Active",
+                    "Your cloud node is already running. Press **↻ Restart** to cycle or **⏹ Stop** to halt.",
                     COLOR_ONLINE,
+                    bot_user=self.bot.user,
                 ),
                 ephemeral=True,
             )
@@ -218,9 +298,10 @@ class ControlPanelView(discord.ui.View):
             await self.bot.refresh_interaction_panel(interaction)
             await interaction.followup.send(
                 embed=build_toast_embed(
-                    "❌ Launch Failed",
-                    f"Could not start VPS instance: `{exc}`",
+                    "❌ Deployment Failed",
+                    f"Could not launch cloud instance: `{exc}`",
                     COLOR_STOPPED,
+                    bot_user=self.bot.user,
                 ),
                 ephemeral=True,
             )
@@ -250,9 +331,10 @@ class ControlPanelView(discord.ui.View):
             await self.bot.refresh_interaction_panel(interaction)
             await interaction.followup.send(
                 embed=build_toast_embed(
-                    "🟣 Instance Already Offline",
-                    "No active process is currently running. Press **▶ Start** to launch.",
+                    "🟣 Node Already Offline",
+                    "No active cloud runtime is running. Press **▶ Start** to launch immediately.",
                     COLOR_STANDBY,
+                    bot_user=self.bot.user,
                 ),
                 ephemeral=True,
             )
@@ -277,7 +359,6 @@ class ControlPanelView(discord.ui.View):
 
         await interaction.response.defer()
 
-        # Show sleek Amber Rebooting state immediately
         await self.bot.refresh_interaction_panel(interaction, restarting=True)
 
         if self.bot.manager.is_running:
@@ -290,9 +371,10 @@ class ControlPanelView(discord.ui.View):
             await self.bot.refresh_interaction_panel(interaction)
             await interaction.followup.send(
                 embed=build_toast_embed(
-                    "❌ Restart Failed",
-                    f"Could not restart VPS instance: `{exc}`",
+                    "❌ Reboot Failed",
+                    f"Could not restart cloud instance: `{exc}`",
                     COLOR_STOPPED,
+                    bot_user=self.bot.user,
                 ),
                 ephemeral=True,
             )
@@ -329,6 +411,7 @@ class VPSControllerBot(commands.Bot):
         self.active_panel_message: Optional[discord.Message] = None
         self._ui_updater_task: Optional[asyncio.Task] = None
         self._synced_once: bool = False
+        self._branding_checked: bool = False
         self._cached_owner_ids: Set[int] = set()
 
     def render_embed(self, restarting: bool = False) -> discord.Embed:
@@ -338,24 +421,66 @@ class VPSControllerBot(commands.Bot):
             restarting=restarting,
         )
 
+    async def _sync_bot_branding(self) -> None:
+        """Automatically brand the bot's Discord avatar, username, and guild nickname."""
+        if self._branding_checked or self.user is None:
+            return
+        self._branding_checked = True
+
+        edit_kwargs = {}
+        if self.user.avatar is None and LOCAL_LOGO_PATH.is_file():
+            edit_kwargs["avatar"] = LOCAL_LOGO_PATH.read_bytes()
+        if self.user.name != BRAND_NAME:
+            edit_kwargs["username"] = BRAND_NAME
+
+        if edit_kwargs:
+            try:
+                await self.user.edit(**edit_kwargs)
+                logger.info(
+                    "Applied Nexcord Digital Service profile branding (%s).",
+                    ", ".join(edit_kwargs.keys()),
+                )
+            except Exception as exc:
+                logger.debug("Combined profile update skipped: %s", exc)
+                if "avatar" in edit_kwargs and "username" in edit_kwargs:
+                    try:
+                        await self.user.edit(avatar=edit_kwargs["avatar"])
+                    except Exception:
+                        pass
+
+        # 3. Ensure server display nickname is Nexcord Digital Service in all guilds
+        for guild in self.guilds:
+            try:
+                if guild.me and guild.me.display_name != BRAND_NAME:
+                    await guild.me.edit(nick=BRAND_NAME)
+            except Exception:
+                pass
+
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        try:
+            if guild.me and guild.me.display_name != BRAND_NAME:
+                await guild.me.edit(nick=BRAND_NAME)
+        except Exception:
+            pass
+
     async def sync_presence(self) -> None:
         if not self.is_ready():
             return
         try:
             if self.manager.is_running:
                 activity = discord.Activity(
-                    type=discord.ActivityType.playing,
-                    name="🟢 NeuraSelf Active",
+                    type=discord.ActivityType.watching,
+                    name="🟢 Nexcord Cloud • Live",
                 )
             elif self.manager.stopped_by_user:
                 activity = discord.Activity(
                     type=discord.ActivityType.watching,
-                    name="🔴 Instance Offline",
+                    name="🔴 Nexcord Node • Offline",
                 )
             else:
                 activity = discord.Activity(
                     type=discord.ActivityType.watching,
-                    name="⚡ VPS Standby • /panel",
+                    name="⚡ Nexcord Digital Service",
                 )
             await self.change_presence(status=discord.Status.online, activity=activity)
         except Exception as exc:
@@ -386,8 +511,9 @@ class VPSControllerBot(commands.Bot):
             return True
         denied = build_toast_embed(
             "🔒 Access Restricted",
-            "You do not have permission to control this cloud instance.",
+            "You do not have permission to control this **Nexcord Digital Service** node.",
             COLOR_STOPPED,
+            bot_user=self.user,
         )
         if interaction.response.is_done():
             await interaction.followup.send(embed=denied, ephemeral=True)
@@ -401,6 +527,11 @@ class VPSControllerBot(commands.Bot):
 
     async def on_ready(self) -> None:
         logger.info("Logged in as %s (ID: %s)", self.user, self.user.id if self.user else "?")
+
+        try:
+            await asyncio.wait_for(self._sync_bot_branding(), timeout=8.0)
+        except Exception as exc:
+            logger.debug("Branding sync finished/skipped: %s", exc)
 
         try:
             app_info = await self.application_info()
@@ -438,7 +569,7 @@ class VPSControllerBot(commands.Bot):
                         view=ControlPanelView(self),
                     )
                     self.set_active_panel(msg)
-                    logger.info("Auto-posted control panel to channel %s", self.auto_channel_id)
+                    logger.info("Auto-posted Nexcord control suite to channel %s", self.auto_channel_id)
                 except Exception as exc:
                     logger.warning("Could not post panel to CHANNEL_ID %s: %s", self.auto_channel_id, exc)
 
@@ -446,7 +577,7 @@ class VPSControllerBot(commands.Bot):
         if message.author.bot:
             return
 
-        # Mentioning @Bot alone opens the Premium Dashboard directly
+        # Mentioning @Bot alone opens the Nexcord Control Suite directly
         if self.user and message.content.strip() in (
             f"<@{self.user.id}>",
             f"<@!{self.user.id}>",
@@ -492,7 +623,7 @@ class VPSControllerBot(commands.Bot):
             logger.debug("Panel auto-update HTTP exception: %s", exc)
 
     async def _live_panel_updater(self) -> None:
-        """Smoothly updates telemetry & running state on the active dashboard."""
+        """Smoothly updates telemetry & running state on the active Nexcord dashboard."""
         last_running: Optional[bool] = None
         last_refresh = 0.0
 
@@ -531,7 +662,10 @@ class VPSControllerBot(commands.Bot):
 def register_commands(bot: VPSControllerBot) -> None:
     """Register Slash (/panel, /start, /stop, /status) and Prefix (!panel, !start, !stop) commands."""
 
-    @bot.hybrid_command(name="panel", description="Open the NeuraSelf VIP Control Dashboard")
+    @bot.hybrid_command(
+        name="panel",
+        description="Open the Nexcord Digital Service VIP Cloud Control Suite",
+    )
     async def panel_cmd(ctx: commands.Context) -> None:
         if ctx.interaction and not ctx.interaction.response.is_done():
             await ctx.defer()
@@ -539,8 +673,9 @@ def register_commands(bot: VPSControllerBot) -> None:
             await ctx.send(
                 embed=build_toast_embed(
                     "🔒 Access Restricted",
-                    "You do not have permission to access this control center.",
+                    "You do not have permission to access this **Nexcord Digital Service** suite.",
                     COLOR_STOPPED,
+                    bot_user=bot.user,
                 ),
                 ephemeral=True,
             )
@@ -551,7 +686,10 @@ def register_commands(bot: VPSControllerBot) -> None:
         )
         bot.set_active_panel(msg)
 
-    @bot.hybrid_command(name="start", description="Launch the NeuraSelf instance on VPS")
+    @bot.hybrid_command(
+        name="start",
+        description="Launch your Nexcord Digital Service cloud instance",
+    )
     async def start_cmd(ctx: commands.Context) -> None:
         if ctx.interaction and not ctx.interaction.response.is_done():
             await ctx.defer()
@@ -559,8 +697,9 @@ def register_commands(bot: VPSControllerBot) -> None:
             await ctx.send(
                 embed=build_toast_embed(
                     "🔒 Access Restricted",
-                    "You do not have permission to launch this instance.",
+                    "You do not have permission to launch this cloud node.",
                     COLOR_STOPPED,
+                    bot_user=bot.user,
                 ),
                 ephemeral=True,
             )
@@ -575,7 +714,10 @@ def register_commands(bot: VPSControllerBot) -> None:
         )
         bot.set_active_panel(msg)
 
-    @bot.hybrid_command(name="stop", description="Immediately halt the running VPS instance")
+    @bot.hybrid_command(
+        name="stop",
+        description="Immediately halt your Nexcord Digital Service cloud instance",
+    )
     async def stop_cmd(ctx: commands.Context) -> None:
         if ctx.interaction and not ctx.interaction.response.is_done():
             await ctx.defer()
@@ -583,8 +725,9 @@ def register_commands(bot: VPSControllerBot) -> None:
             await ctx.send(
                 embed=build_toast_embed(
                     "🔒 Access Restricted",
-                    "You do not have permission to halt this instance.",
+                    "You do not have permission to halt this cloud node.",
                     COLOR_STOPPED,
+                    bot_user=bot.user,
                 ),
                 ephemeral=True,
             )
@@ -598,7 +741,10 @@ def register_commands(bot: VPSControllerBot) -> None:
         )
         bot.set_active_panel(msg)
 
-    @bot.hybrid_command(name="status", description="View live VPS instance status & telemetry")
+    @bot.hybrid_command(
+        name="status",
+        description="View live Nexcord Digital Service telemetry & cloud status",
+    )
     async def status_cmd(ctx: commands.Context) -> None:
         if ctx.interaction and not ctx.interaction.response.is_done():
             await ctx.defer()
@@ -608,6 +754,7 @@ def register_commands(bot: VPSControllerBot) -> None:
                     "🔒 Access Restricted",
                     "You do not have permission to view this dashboard.",
                     COLOR_STOPPED,
+                    bot_user=bot.user,
                 ),
                 ephemeral=True,
             )
@@ -626,7 +773,12 @@ def register_commands(bot: VPSControllerBot) -> None:
         logger.exception("Command error in %s: %s", getattr(ctx.command, "name", "?"), error)
         try:
             await ctx.send(
-                embed=build_toast_embed("⚠️ Command Error", f"`{error}`", COLOR_STOPPED),
+                embed=build_toast_embed(
+                    "⚠️ Command Error",
+                    f"`{error}`",
+                    COLOR_STOPPED,
+                    bot_user=bot.user,
+                ),
                 ephemeral=True,
             )
         except Exception:
@@ -637,7 +789,12 @@ def register_commands(bot: VPSControllerBot) -> None:
         interaction: discord.Interaction, error: app_commands.AppCommandError
     ) -> None:
         logger.exception("Slash command error: %s", error)
-        err_embed = build_toast_embed("⚠️ Interaction Error", f"`{error}`", COLOR_STOPPED)
+        err_embed = build_toast_embed(
+            "⚠️ Interaction Error",
+            f"`{error}`",
+            COLOR_STOPPED,
+            bot_user=bot.user,
+        )
         try:
             if interaction.response.is_done():
                 await interaction.followup.send(embed=err_embed, ephemeral=True)
@@ -699,4 +856,4 @@ if __name__ == "__main__":
     try:
         asyncio.run(run_bot())
     except KeyboardInterrupt:
-        logger.info("Bot shut down cleanly.")
+        logger.info("Nexcord Digital Service bot shut down cleanly.")
