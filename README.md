@@ -1,24 +1,26 @@
-# 💎 NeuraSelf VIP Cloud • Discord VPS Controller
+# ✦ Nexcord Digital Service • Enterprise Cloud Control Suite
 
-Ye Discord bot aapke **Ubuntu / Debian VPS** par install hota hai aur Discord ke andar ek **Ultra-Premium Executive Dashboard** deta hai (bina kisi messy console logs ke):
+![Nexcord Digital Service](assets/nexcord_banner.png)
 
-- **▶ Start**: Click karte hi VPS ke background me aapka `neura_setup.py` command run hota hai.
-- **⏹ Stop**: Click karte hi running script aur uske saare child processes turant band ho jaate hain.
-- **↻ Restart**: Instance ko cleanly reboot karke fresh start karta hai.
-- **🤖 Silent Auto-Pilot (`n` + `Enter`)**: Setup ke dauran jitni bhi baar `[y/n]` ya `yes/no` aayega bot **`n` + Enter** dabayega, aur baaki har prompt par **direct `Enter`** dabayega.
-- **📊 Live Hardware Telemetry**: Panel par live **State**, **Session Uptime**, **CPU Load Bar**, **RAM Usage Bar**, aur **Engine PID** dikhta hai.
+**Nexcord Digital Service** aapke **Ubuntu / Debian / Docker VPS** par install hota hai aur Discord ke andar ek **Ultra-Luxury Cloud Control Suite** deta hai (bina kisi messy console logs ke):
+
+- **▶ Start**: Click karte hi VPS ke background me aapka runtime instant deploy hota hai.
+- **⏹ Stop**: Click karte hi running script aur uske saare child processes turant halt ho jaate hain.
+- **↻ Restart**: Cloud node ko cleanly cycle karke fresh start karta hai.
+- **⚡ Nexcord Smart-Pilot (`n` + `Enter`)**: Setup ke dauran jitni bhi baar `[y/n]` ya `yes/no` aayega bot **`n` + Enter** dabayega, aur baaki har prompt par **direct `Enter`** dabayega.
+- **◈ Symmetrical Live Telemetry**: Panel par live **Status**, **Session Uptime**, **Smart-Pilot**, **CPU Engine**, **Memory Allocation**, aur **Cloud Node PID** dikhta hai — custom **Nexcord Digital Service** 3D emblem & panoramic HUD banner ke saath.
 
 ---
 
 ## 🚀 Step 1: Discord Bot Token Kaise Banayein (1 Minute)
 
-1. [Discord Developer Portal](https://discord.com/developers/applications) kholiye aur **New Application** banayein.
+1. [Discord Developer Portal](https://discord.com/developers/applications) kholiye aur **New Application** (`Nexcord Digital Service`) banayein.
 2. Left menu me **Bot** tab par jaayein:
    - **Reset Token** click karke apna **Bot Token** copy kar lein.
    - *(Optional)* Niche scroll karke **Message Content Intent** ON kar dein (taaki `!panel` bhi kaam kare; `/panel` slash command iske bina bhi kaam karta hai).
 3. Left menu me **OAuth2 -> URL Generator** par jaayein:
    - **Scopes**: `bot` aur `applications.commands` tick karein.
-   - **Bot Permissions**: `Send Messages`, `Embed Links`, `Attach Files`, `Read Message History` tick karein.
+   - **Bot Permissions**: `Send Messages`, `Embed Links`, `Attach Files`, `Read Message History`, `Change Nickname` tick karein.
    - Generated URL open karke bot ko apne Discord Server me add kar lein.
 
 ---
@@ -35,7 +37,7 @@ Ye command run hone ke baad (agar pehle se token save nahi hai) sirf **1 prompt*
 ```text
 👉 Enter your Discord Bot Token:
 ```
-Apna **Bot Token** paste karke Enter dabate hi bot **apne aap 24/7 background me start ho jayega!** (Aur agar aap update kar rahe hain to purana token automatically reuse ho jayega).
+Apna **Bot Token** paste karke Enter dabate hi bot **apna naam & logo automatically `Nexcord Digital Service` set karke 24/7 background me start ho jayega!** (Aur agar aap update kar rahe hain to purana token automatically reuse ho jayega).
 
 ---
 
@@ -43,17 +45,17 @@ Apna **Bot Token** paste karke Enter dabate hi bot **apne aap 24/7 background me
 
 Apne Discord server ke kisi bhi channel me type karein:
 
-- `/panel` *(ya `@YourBot` mention karein)* — **VIP Instance Control Center** khul jayega!
-- **▶ Start** — VPS par setup command start ho jayega aur saare `y/n` prompts background me auto-enter ho jayenge.
-- **⏹ Stop** — VPS par chal raha process turant band ho jayega.
-- **↻ Restart** — Running process ko rok kar dubara fresh start karega.
+- `/panel` *(ya `@Nexcord Digital Service` mention karein)* — **Nexcord Cloud Control Suite** khul jayega!
+- **▶ Start** — Cloud node deploy ho jayega aur saare prompts background me auto-handle ho jayenge.
+- **⏹ Stop** — Running cloud node turant halt ho jayega.
+- **↻ Restart** — Running node ko cleanly reboot karke fresh start karega.
 
 ### Commands
 | Command | Kaam |
 |---|---|
-| `/panel` or `!panel` | Premium Start / Stop / Restart Dashboard bhejta hai |
-| `/start` or `!start` | Seedha VPS instance start karta hai |
-| `/stop` or `!stop` | Running VPS instance turant stop karta hai |
+| `/panel` or `!panel` | **Nexcord Digital Service** Start / Stop / Restart Suite kholta hai |
+| `/start` or `!start` | Seedha cloud instance start karta hai |
+| `/stop` or `!stop` | Running cloud instance turant stop karta hai |
 | `/status` or `!status` | Current live telemetry aur dashboard dikhata hai |
 
 ---
@@ -63,14 +65,12 @@ Apne Discord server ke kisi bhi channel me type karein:
 Agar aapko VPS par bot service check ya restart karni ho:
 
 ```bash
-# Bot ka status check karein
+# Systemd VPS par status / logs
 sudo systemctl status neuraself-bot
-
-# Bot ke live logs dekhein
 sudo journalctl -u neuraself-bot -f
 
-# Config (.env) edit karne ke baad bot restart karein
-sudo systemctl restart neuraself-bot
+# Container / Docker VPS par live logs
+tail -f ~/automation/bot.log
 ```
 
-> **Security Note:** Sirf **Discord Bot Owner** (jisne bot banaya hai) aur `.env` ke `ALLOWED_USER_IDS` me diye gaye users hi Start/Stop buttons use kar sakte hain — server ka koi random member aapke VPS ko control nahi kar sakta.
+> **Security Note:** Sirf **Discord Bot Owner** (jisne bot banaya hai) aur `.env` ke `ALLOWED_USER_IDS` me diye gaye users hi Start/Stop/Restart buttons use kar sakte hain.
