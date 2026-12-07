@@ -7,7 +7,8 @@
 - **▶ Start**: Click karte hi VPS ke background me aapka runtime instant deploy hota hai.
 - **⏹ Stop**: Click karte hi running script aur uske saare child processes turant halt ho jaate hain.
 - **↻ Restart**: Cloud node ko cleanly cycle karke fresh start karta hai.
-- **🔑 10-Key Bulk API Pool + 1m Auto-Switch**: `/panel` ke **`🔑 API Keys`** button (ya `/apikey`) se ek saath **1 se 10 Captchaly API keys** (`$0.10` free keys) save karein! Bot **har 1 minute me** active API ke credits check karta hai — jaise hi credits khatam (`$0.00`), bot **apne aap agli funded API key saare `settings*.json` files me laga kar running accounts reload kar deta hai** (24/7 non-stop!).
+- **🖤 Retina Bento-Glass App Dashboard**: Normal Discord text box ki jagah live **1280×720 Graphical Bento-Glass Dashboard** (`CLOUD RUNTIME`, `CAPTCHALY VAULT`, circular `CPU` & `MEMORY` gauges, aur champagne-gold glass finish)!
+- **♾️ Unlimited Captchaly API Vault + Auto-Remove `$0.00` Keys**: `/panel` ke **`🔑 API Keys`** button (ya `/apikey`) se **jitni marzi (Unlimited — 10, 50, 100+) API keys** save karein! Bot **har 1 minute me** active API ke credits check karta hai — jaise hi kisi API ka balance khatam (`$0.00`) hota hai, woh key **apne aap remove ho jati hai** aur agli funded API key saare `settings*.json` files + running accounts me lag jati hai! *(No accidental `Clear All` button, aur bot update karne par bhi saari saved APIs 100% safe rehti hain!)*
 - **⚡ Nexcord Smart-Pilot (`n` + `Enter`)**: Setup ke dauran jitni bhi baar `[y/n]` ya `yes/no` aayega bot **`n` + Enter** dabayega, aur baaki har prompt par **direct `Enter`** dabayega.
 - **◈ Symmetrical Live Telemetry**: Panel par live **Status**, **Session Uptime**, **Captchaly Balance**, **Processor**, **Memory**, aur **Runtime PID** dikhta hai.
 
@@ -55,7 +56,7 @@ Apne Discord server ke kisi bhi channel me type karein:
 | Command | Kaam |
 |---|---|
 | `/panel` or `!panel` | **Nexcord Digital Service** Start / Stop / Restart / API Key Suite kholta hai |
-| `/apikey` or `!apikey` | **10-Slot Captchaly API Pool** dikhata hai, bulk keys save karta hai & har 1 min auto-switch karta hai |
+| `/apikey` or `!apikey` | **Unlimited Captchaly API Vault** dikhata hai, unlimited keys add karta hai & `$0.00` keys auto-remove karta hai |
 | `/start` or `!start` | Seedha cloud instance start karta hai |
 | `/stop` or `!stop` | Running cloud instance turant stop karta hai |
 | `/status` or `!status` | Current live telemetry aur dashboard dikhata hai |

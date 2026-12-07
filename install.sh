@@ -32,7 +32,7 @@ fi
 echo "[1/3] Installing Python & required packages..."
 ${SUDO} env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -y
 ${SUDO} env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y \
-    python3 python3-venv python3-pip python3-full procps
+    python3 python3-venv python3-pip python3-full procps fonts-dejavu-core
 
 echo "[2/3] Setting up virtual environment & Discord dependencies..."
 python3 -m venv "${VENV_DIR}"

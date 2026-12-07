@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import io
 import logging
 import os
 import sys
@@ -15,13 +16,13 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 from captchaly_manager import (
-    MAX_POOL_KEYS,
     CaptchalyConfigManager,
     RotationResult,
     detect_neuraself_dir,
     mask_api_key,
     parse_bulk_keys,
 )
+from dashboard_renderer import render_dashboard_png_bytes
 from process_manager import DEFAULT_TARGET_COMMAND, VPSProcessManager
 
 load_dotenv()
@@ -40,6 +41,7 @@ BRAND_NAME = "Nexcord Digital Service"
 APP_ROOT = Path(__file__).resolve().parent
 LOCAL_LOGO_PATH = APP_ROOT / "assets" / "nexcord_logo.png"
 AVATAR_HASH_FILE = APP_ROOT / ".nexcord_avatar.sha256"
+DASHBOARD_FILENAME = "nexcord_suite.png"
 
 NEXCORD_LOGO_URL = (
     "https://raw.githubusercontent.com/alaxaishere-cmyk/automation/main/assets/nexcord_logo.png?v=2"
@@ -50,6 +52,8 @@ NEXCORD_BANNER_URL = (
 
 # Check active Captchaly API key balance every 60 seconds (1 minute)
 POOL_CHECK_INTERVAL_SEC = 60.0
+# Refresh graphical dashboard image smoothly every 45s while running (instant on state/key change)
+PANEL_IMAGE_REFRESH_SEC = 45.0
 
 # Minimalist Black-Card Luxury Palette (Brushed Champagne Gold, Platinum, Velvet Ruby)
 COLOR_ONLINE = 0xD4AF37      # Brushed Champagne Gold
@@ -127,10 +131,7 @@ def build_pool_status_embed(
 ) -> discord.Embed:
     entries = captchaly.pool
     total = len(entries)
-    funded = captchaly.funded_keys_count()
-    total_usd = sum(
-        e.balance for e in entries if e.balance is not None and e.balance > 0
-    )
+    total_usd = captchaly.total_pool_credits()
     est_solves = int(round(total_usd / 0.001))
 
     if total == 0:
@@ -138,35 +139,32 @@ def build_pool_status_embed(
         if headline_note:
             desc_parts.append(headline_note)
         desc_parts.append(
-            "No Captchaly API keys are currently saved in the pool.\n"
-            "Click **➕ Add Keys** below to paste **1 to 10 API keys** (checked every 1 minute)."
+            "No active Captchaly API keys are currently queued in the vault.\n"
+            "Click **➕ Add Unlimited Keys** below to paste as many `$0.10` API keys as you want "
+            "(checked every 1m — `$0.00` keys auto-remove themselves automatically)."
         )
-        embed = build_toast_embed(
-            f"Captchaly API Pool  •  0/{captchaly.max_keys} Slots",
+        return build_toast_embed(
+            "Captchaly Unlimited Vault  •  0 Keys Queued",
             "\n\n".join(desc_parts),
             COLOR_STANDBY,
         )
-        return embed
 
+    preview_limit = 20
     rows = []
-    for idx, entry in enumerate(entries, start=1):
+    for idx, entry in enumerate(entries[:preview_limit], start=1):
         masked = mask_api_key(entry.key)
         bal_txt = f"${entry.balance:.2f}" if entry.balance is not None else "  —  "
-        if entry.status == "active":
-            badge = "● ACTIVE"
-        elif entry.status == "exhausted":
-            badge = "✕ EMPTY "
-        elif entry.status == "invalid":
-            badge = "✕ BAD   "
-        else:
-            badge = "○ READY "
+        badge = "● ACTIVE" if entry.status == "active" else "○ QUEUED"
         rows.append(f"#{idx:02d}  {masked:<10}  {bal_txt:>6}   {badge}")
+
+    if total > preview_limit:
+        rows.append(f"...  +{total - preview_limit} more funded key(s) queued")
 
     table_block = "```text\n" + "\n".join(rows) + "\n```"
     summary_line = (
-        f"Funded Keys: **`{funded}/{total}`**  ·  "
-        f"Pool Credits: **`${total_usd:.2f}`** *(~{est_solves} solves)*  ·  "
-        f"Watchdog: **`Every 1m`**"
+        f"Active Queue: **`{total} Key(s)`** *(Unlimited)*  ·  "
+        f"Total Credits: **`${total_usd:.2f}`** *(~{est_solves:,} solves)*\n"
+        f"Auto-Check: **`Every 1m`**  ·  Empty (`$0.00`) Keys: **`Auto-Removed`**"
     )
 
     desc_sections = []
@@ -175,13 +173,11 @@ def build_pool_status_embed(
     desc_sections.append(summary_line)
     desc_sections.append(table_block)
 
-    color = COLOR_ONLINE if funded > 0 else COLOR_STOPPED
-    embed = build_toast_embed(
-        f"Captchaly API Pool  •  {total}/{captchaly.max_keys} Slots",
-        "\n".join(desc_sections),
-        color,
+    return build_toast_embed(
+        f"Captchaly Unlimited Vault  •  {total} Active Key(s)",
+        "\n\n".join(desc_sections),
+        COLOR_ONLINE,
     )
-    return embed
 
 
 def build_panel_embed(
@@ -190,31 +186,23 @@ def build_panel_embed(
     bot_user: Optional[discord.ClientUser] = None,
     restarting: bool = False,
 ) -> discord.Embed:
-    """
-    Construct the ultra-clean, zero-wrapping Nexcord Digital Service Control Suite.
-    Intentionally omits right-hand `thumbnail` so all 3 columns span full card width cleanly.
-    """
+    """Fallback clean embed if graphical renderer is ever bypassed."""
     if restarting:
         status_line = "🟡 **Rebooting**  ·  Cycling Cloud Runtime"
         status_pill = "`REBOOTING`"
         color = COLOR_RESTARTING
     elif manager.is_running:
-        status_line = "🟢 **Operational**  ·  1m API Auto-Switch Active"
+        status_line = "🟢 **Operational**  ·  1m Balance Watchdog Active"
         status_pill = "`ONLINE`"
         color = COLOR_ONLINE
     elif manager.stopped_by_user:
         status_line = "🔴 **Offline**  ·  Instance Halted Cleanly"
         status_pill = "`OFFLINE`"
         color = COLOR_STOPPED
-    elif manager.exit_code is not None:
-        if manager.exit_code == 0:
-            status_line = "🟢 **Completed**  ·  Ready for Next Session"
-            status_pill = "`COMPLETE`"
-            color = COLOR_COMPLETED
-        else:
-            status_line = f"🔴 **Halted (Code {manager.exit_code})**  ·  Press Restart Below"
-            status_pill = f"`EXIT {manager.exit_code}`"
-            color = COLOR_STOPPED
+    elif manager.exit_code is not None and manager.exit_code != 0:
+        status_line = f"🔴 **Halted (Code {manager.exit_code})**  ·  Press Restart Below"
+        status_pill = f"`EXIT {manager.exit_code}`"
+        color = COLOR_STOPPED
     else:
         status_line = "⚪ **Standby**  ·  Ready for Instant Launch"
         status_pill = "`STANDBY`"
@@ -226,36 +214,21 @@ def build_panel_embed(
         color=discord.Color(color),
         timestamp=datetime.now(timezone.utc),
     )
-
-    embed.set_author(
-        name="NEXCORD DIGITAL SERVICE",
-        icon_url=NEXCORD_LOGO_URL,
-    )
+    embed.set_author(name="NEXCORD DIGITAL SERVICE", icon_url=NEXCORD_LOGO_URL)
     embed.set_image(url=NEXCORD_BANNER_URL)
 
     cpu_str, mem_str = _get_vps_telemetry()
     uptime_str = f"`{_format_clock_uptime(manager)}`"
-    captchaly_str = (
-        captchaly.format_panel_pill()
-        if captchaly is not None
-        else ("`ACTIVE`" if manager.auto_confirm else "`PAUSED`")
-    )
+    captchaly_str = captchaly.format_panel_pill() if captchaly is not None else "`ACTIVE`"
     runtime_str = f"`PID #{manager.pid}`" if (manager.is_running and manager.pid) else "`READY`"
 
-    # Row 1: Core State & Captchaly Pool Live Status
     embed.add_field(name="Status", value=status_pill, inline=True)
     embed.add_field(name="Uptime", value=uptime_str, inline=True)
     embed.add_field(name="Captchaly", value=captchaly_str, inline=True)
-
-    # Row 2: Hardware Telemetry
     embed.add_field(name="Processor", value=cpu_str, inline=True)
     embed.add_field(name="Memory", value=mem_str, inline=True)
     embed.add_field(name="Runtime", value=runtime_str, inline=True)
-
-    embed.set_footer(
-        text="Nexcord Digital Service  •  VIP Cloud",
-        icon_url=NEXCORD_LOGO_URL,
-    )
+    embed.set_footer(text="Nexcord Digital Service  •  VIP Cloud", icon_url=NEXCORD_LOGO_URL)
     return embed
 
 
@@ -265,7 +238,7 @@ async def _process_bulk_keys_submission(
     if not raw_keys:
         return build_toast_embed(
             "No API Keys Detected",
-            "Please paste between **1 and 10** Captchaly API keys (one per line).",
+            "Please paste one or more Captchaly API keys (one per line — unlimited keys supported).",
             COLOR_STOPPED,
         )
 
@@ -276,23 +249,17 @@ async def _process_bulk_keys_submission(
     notes = []
     if res.added_or_updated > 0:
         notes.append(
-            f"✅ Saved **{res.added_or_updated}** key(s) into pool (`{res.total_pool_size}/{bot.captchaly.max_keys}` slots used)."
+            f"✅ Added/updated **{res.added_or_updated}** funded key(s) (`{res.total_pool_size}` total active in vault)."
         )
-    if res.invalid_keys:
+    if res.removed_empty_or_invalid > 0:
         notes.append(
-            f"⚠️ Ignored **{len(res.invalid_keys)}** invalid key(s) rejected by Captchaly."
-        )
-    if res.skipped_over_limit > 0:
-        notes.append(
-            f"ℹ️ Skipped **{res.skipped_over_limit}** extra key(s) (maximum pool limit is **{bot.captchaly.max_keys}**)."
+            f"⚡ Auto-discarded **{res.removed_empty_or_invalid}** empty (`$0.00`) or invalid key(s)."
         )
 
-    # If the active key changed while the cloud node is running, automatically reload node
-    # so all 20 running accounts pick up the new funded key in RAM right away!
     if res.switched_active and bot.manager.is_running:
         await bot.reload_running_node_for_new_key()
         notes.append(
-            "🔄 **Live Applied**: Cloud node automatically reloaded with the new active key."
+            "🔄 **Live Applied**: Cloud node automatically reloaded with the active funded key."
         )
     elif res.switched_active and res.updated_settings_files > 0:
         notes.append(
@@ -304,14 +271,18 @@ async def _process_bulk_keys_submission(
 
 
 class PoolManageView(discord.ui.View):
-    """Ephemeral controls for managing the 10-key Captchaly pool."""
+    """
+    Ephemeral controls for the Unlimited Captchaly Vault.
+    Intentionally has NO 'Clear All' button so saved APIs are never wiped by mistake;
+    empty ($0.00) keys remove themselves automatically!
+    """
 
     def __init__(self, bot: "VPSControllerBot") -> None:
         super().__init__(timeout=300)
         self.bot = bot
 
     @discord.ui.button(
-        label="➕  Add Keys",
+        label="➕  Add Unlimited Keys",
         style=discord.ButtonStyle.success,
     )
     async def add_keys_btn(
@@ -322,7 +293,7 @@ class PoolManageView(discord.ui.View):
         await interaction.response.send_modal(CaptchalyKeyModal(self.bot))
 
     @discord.ui.button(
-        label="🔄  Refresh All",
+        label="🔄  Refresh Balances",
         style=discord.ButtonStyle.secondary,
     )
     async def refresh_all_btn(
@@ -332,38 +303,21 @@ class PoolManageView(discord.ui.View):
             return
         await interaction.response.defer(ephemeral=True)
         rot = await self.bot.captchaly.refresh_all_balances()
-        note = "🔄 Live balances refreshed for all keys."
+        notes = ["🔄 Live balances refreshed."]
+        if rot.removed_count > 0:
+            notes.append(f"⚡ Auto-removed **{rot.removed_count}** empty (`$0.00`) key(s).")
         if rot.rotated:
             if self.bot.manager.is_running:
                 await self.bot.reload_running_node_for_new_key()
-            note = (
-                f"🔄 Active key had no credits — switched to **Slot #{rot.new_slot}** "
-                f"(`{mask_api_key(rot.new_key)}`)."
+            notes.append(
+                f"✅ Switched active key to `{mask_api_key(rot.new_key)}`."
             )
         await self.bot.update_active_panel_once()
-        embed = build_pool_status_embed(self.bot.captchaly, headline_note=note)
-        await interaction.edit_original_response(embed=embed, view=self)
-
-    @discord.ui.button(
-        label="🗑️  Clear All",
-        style=discord.ButtonStyle.danger,
-    )
-    async def clear_all_btn(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        if not await self.bot.ensure_authorized(interaction):
-            return
-        await interaction.response.defer(ephemeral=True)
-        removed = await self.bot.captchaly.clear_pool()
-        await self.bot.update_active_panel_once()
-        embed = build_pool_status_embed(
-            self.bot.captchaly,
-            headline_note=f"🗑️ Cleared **{removed}** key(s) from the API pool.",
-        )
+        embed = build_pool_status_embed(self.bot.captchaly, headline_note=" ".join(notes))
         await interaction.edit_original_response(embed=embed, view=self)
 
 
-class CaptchalyKeyModal(discord.ui.Modal, title="Captchaly API Pool (Max 10)"):
+class CaptchalyKeyModal(discord.ui.Modal, title="Captchaly Unlimited API Vault"):
     def __init__(
         self,
         bot: "VPSControllerBot",
@@ -373,21 +327,20 @@ class CaptchalyKeyModal(discord.ui.Modal, title="Captchaly API Pool (Max 10)"):
         self.bot = bot
         self.panel_message = panel_message
 
-        used = len(bot.captchaly.pool)
-        funded = bot.captchaly.funded_keys_count()
+        queued = len(bot.captchaly.pool)
         placeholder = (
-            f"Pool: {used}/{MAX_POOL_KEYS} slots ({funded} funded)\n"
-            "Paste 1 to 10 Captchaly API keys here (one per line).\n"
-            "Bot checks every 1 min & auto-switches when credits hit $0!"
+            f"Currently Queued: {queued} Key(s) (Unlimited)\n"
+            "Paste as many $0.10 API keys as you want (1 per line).\n"
+            "Empty ($0.00) keys auto-remove themselves!"
         )
 
         self.api_keys_input = discord.ui.TextInput(
-            label=f"Paste 1–{MAX_POOL_KEYS} Captchaly API Keys (1 per line)",
+            label="Paste Unlimited API Keys (1 per line)",
             placeholder=placeholder[:100],
             style=discord.TextStyle.paragraph,
             required=True,
             min_length=4,
-            max_length=1500,
+            max_length=4000,
         )
         self.add_item(self.api_keys_input)
 
@@ -400,14 +353,8 @@ class CaptchalyKeyModal(discord.ui.Modal, title="Captchaly API Pool (Max 10)"):
         embed = await _process_bulk_keys_submission(self.bot, parsed_keys)
 
         if self.panel_message is not None:
-            try:
-                await self.panel_message.edit(
-                    embed=self.bot.render_embed(),
-                    view=ControlPanelView(self.bot),
-                )
-                self.bot.set_active_panel(self.panel_message)
-            except discord.HTTPException:
-                pass
+            await self.bot.edit_message_with_dashboard(self.panel_message)
+            self.bot.set_active_panel(self.panel_message)
 
         await interaction.followup.send(
             embed=embed,
@@ -418,7 +365,8 @@ class CaptchalyKeyModal(discord.ui.Modal, title="Captchaly API Pool (Max 10)"):
 
 class ControlPanelView(discord.ui.View):
     """
-    Minimalist luxury 4-button control bar: Start, Stop, Restart, API Keys.
+    Minimalist luxury 4-button control bar beneath the Graphical Bento Dashboard:
+    Start, Stop, Restart, API Keys.
     Icons stay inside `label` so Discord never rejects button emojis.
     """
 
@@ -452,7 +400,6 @@ class ControlPanelView(discord.ui.View):
             )
             return
 
-        # Before starting, ensure an unexhausted key from the pool is active on disk
         if self.bot.captchaly.pool:
             await self.bot.captchaly.check_and_rotate(force=True)
 
@@ -606,11 +553,50 @@ class VPSControllerBot(commands.Bot):
             restarting=restarting,
         )
 
+    async def render_dashboard_file(self, restarting: bool = False) -> discord.File:
+        png_bytes = await asyncio.to_thread(
+            render_dashboard_png_bytes,
+            self.manager,
+            self.captchaly,
+            restarting,
+        )
+        return discord.File(io.BytesIO(png_bytes), filename=DASHBOARD_FILENAME)
+
+    async def send_dashboard_panel(
+        self, destination: discord.abc.Messageable, restarting: bool = False
+    ) -> discord.Message:
+        view = ControlPanelView(self)
+        try:
+            file = await self.render_dashboard_file(restarting=restarting)
+            msg = await destination.send(file=file, view=view)
+        except Exception as exc:
+            logger.warning("Graphical dashboard fallback to embed: %s", exc)
+            msg = await destination.send(
+                embed=self.render_embed(restarting=restarting),
+                view=view,
+            )
+        self.set_active_panel(msg)
+        return msg
+
+    async def edit_message_with_dashboard(
+        self, message: discord.Message, restarting: bool = False
+    ) -> None:
+        view = ControlPanelView(self)
+        try:
+            file = await self.render_dashboard_file(restarting=restarting)
+            await message.edit(
+                content=None,
+                embeds=[],
+                attachments=[file],
+                view=view,
+            )
+        except discord.NotFound:
+            if self.active_panel_message and self.active_panel_message.id == message.id:
+                self.active_panel_message = None
+        except Exception as exc:
+            logger.debug("Graphical panel edit fallback/warning: %s", exc)
+
     async def reload_running_node_for_new_key(self) -> None:
-        """
-        Cleanly cycles the running cloud process so all 20 accounts load the
-        newly rotated Captchaly API key into RAM and clear any safety pauses.
-        """
         async with self._reload_lock:
             if not self.manager.is_running:
                 return
@@ -636,9 +622,9 @@ class VPSControllerBot(commands.Bot):
                 notice = build_toast_embed(
                     "Captchaly API Auto-Switched",
                     (
-                        f"Previous key (`{mask_api_key(rot.previous_key)}`) ran out of credits.\n"
-                        f"Switched to **Slot #{rot.new_slot}** (`{mask_api_key(rot.new_key)}` · `{bal_str}`){reload_note}. "
-                        f"Remaining funded keys: **`{rot.funded_keys}/{rot.total_keys}`**."
+                        f"Exhausted key (`{mask_api_key(rot.previous_key)}`) reached `$0.00` and was **auto-removed**.\n"
+                        f"Activated **`{mask_api_key(rot.new_key)}`** (`{bal_str}`){reload_note}. "
+                        f"Active keys remaining in vault: **`{rot.remaining_keys}`**."
                     ),
                     COLOR_ONLINE,
                 )
@@ -653,10 +639,10 @@ class VPSControllerBot(commands.Bot):
             await self.update_active_panel_once()
             if self.active_panel_message is not None:
                 alert = build_toast_embed(
-                    "All Captchaly APIs Exhausted",
+                    "Captchaly Vault Empty",
                     (
-                        f"All **{rot.total_keys}** saved Captchaly API key(s) have `$0.00` credits left.\n"
-                        "Click **🔑 API Keys** on `/panel` to paste new `$0.10` keys."
+                        "All queued Captchaly API keys finished their credits (`$0.00`) and were auto-removed.\n"
+                        "Click **🔑 API Keys** on `/panel` to paste fresh `$0.10` keys."
                     ),
                     COLOR_STOPPED,
                 )
@@ -669,8 +655,9 @@ class VPSControllerBot(commands.Bot):
         """
         24/7 Background API Credit Watchdog:
         - Checks active Captchaly API key balance every 60 seconds (1 minute).
+        - Automatically removes any $0.00 key and switches to the next queued key.
         - Also watches live process logs every 3 seconds for 'Not Enough Funds' /
-          'Captchaly balance too low' to trigger instant failover without waiting!
+          'Captchaly balance too low' for instant zero-wait failover.
         """
         last_minute_check = 0.0
         last_log_trigger = 0.0
@@ -716,7 +703,6 @@ class VPSControllerBot(commands.Bot):
             pass
 
     async def _sync_bot_branding(self) -> None:
-        """Automatically sync the bot's luxury Platinum-Gold Nexcord avatar, username & nickname."""
         if self._branding_checked or self.user is None:
             return
         self._branding_checked = True
@@ -836,8 +822,9 @@ class VPSControllerBot(commands.Bot):
     async def on_ready(self) -> None:
         logger.info("Logged in as %s (ID: %s)", self.user, self.user.id if self.user else "?")
 
+        # Refresh balances of existing saved keys without ever clearing/modifying healthy keys
         try:
-            rot = await self.captchaly.check_and_rotate(force=True)
+            rot = await self.captchaly.refresh_all_balances()
             if rot.rotated:
                 await self.handle_rotation_event(rot)
         except Exception:
@@ -879,12 +866,8 @@ class VPSControllerBot(commands.Bot):
 
             if isinstance(channel, discord.abc.Messageable):
                 try:
-                    msg = await channel.send(
-                        embed=self.render_embed(),
-                        view=ControlPanelView(self),
-                    )
-                    self.set_active_panel(msg)
-                    logger.info("Auto-posted Nexcord control suite to channel %s", self.auto_channel_id)
+                    await self.send_dashboard_panel(channel)
+                    logger.info("Auto-posted Nexcord Bento Suite to channel %s", self.auto_channel_id)
                 except Exception as exc:
                     logger.warning("Could not post panel to CHANNEL_ID %s: %s", self.auto_channel_id, exc)
 
@@ -897,11 +880,7 @@ class VPSControllerBot(commands.Bot):
             f"<@!{self.user.id}>",
         ):
             if await self.is_user_authorized(message.author):
-                msg = await message.channel.send(
-                    embed=self.render_embed(),
-                    view=ControlPanelView(self),
-                )
-                self.set_active_panel(msg)
+                await self.send_dashboard_panel(message.channel)
             return
 
         await self.process_commands(message)
@@ -912,13 +891,23 @@ class VPSControllerBot(commands.Bot):
     async def refresh_interaction_panel(
         self, interaction: discord.Interaction, restarting: bool = False
     ) -> Optional[discord.Message]:
-        embed = self.render_embed(restarting=restarting)
         view = ControlPanelView(self)
         try:
+            file = await self.render_dashboard_file(restarting=restarting)
             if interaction.message:
-                await interaction.message.edit(embed=embed, view=view)
+                await interaction.message.edit(
+                    content=None,
+                    embeds=[],
+                    attachments=[file],
+                    view=view,
+                )
                 return interaction.message
-            return await interaction.edit_original_response(embed=embed, view=view)
+            return await interaction.edit_original_response(
+                content=None,
+                embeds=[],
+                attachments=[file],
+                view=view,
+            )
         except discord.HTTPException as exc:
             logger.warning("Panel refresh HTTP exception: %s", exc)
             return interaction.message
@@ -926,18 +915,10 @@ class VPSControllerBot(commands.Bot):
     async def update_active_panel_once(self) -> None:
         if self.active_panel_message is None:
             return
-        try:
-            await self.active_panel_message.edit(
-                embed=self.render_embed(),
-                view=ControlPanelView(self),
-            )
-        except discord.NotFound:
-            self.active_panel_message = None
-        except discord.HTTPException as exc:
-            logger.debug("Panel auto-update HTTP exception: %s", exc)
+        await self.edit_message_with_dashboard(self.active_panel_message)
 
     async def _live_panel_updater(self) -> None:
-        """Smoothly updates telemetry & running state on the active dashboard."""
+        """Smoothly updates graphical telemetry & state on the active dashboard."""
         last_running: Optional[bool] = None
         last_refresh = 0.0
 
@@ -955,7 +936,9 @@ class VPSControllerBot(commands.Bot):
                     continue
 
                 now = time.time()
-                periodic_tick = currently_running and (now - last_refresh >= 10.0)
+                periodic_tick = currently_running and (
+                    now - last_refresh >= PANEL_IMAGE_REFRESH_SEC
+                )
 
                 if not state_changed and not periodic_tick:
                     continue
@@ -979,7 +962,7 @@ def register_commands(bot: VPSControllerBot) -> None:
 
     @bot.hybrid_command(
         name="panel",
-        description="Open the Nexcord Digital Service Cloud Control Suite",
+        description="Open the Nexcord Digital Service Bento-Glass Control Dashboard",
     )
     async def panel_cmd(ctx: commands.Context) -> None:
         if ctx.interaction and not ctx.interaction.response.is_done():
@@ -994,18 +977,14 @@ def register_commands(bot: VPSControllerBot) -> None:
                 ephemeral=True,
             )
             return
-        msg = await ctx.send(
-            embed=bot.render_embed(),
-            view=ControlPanelView(bot),
-        )
-        bot.set_active_panel(msg)
+        await bot.send_dashboard_panel(ctx)
 
     @bot.hybrid_command(
         name="apikey",
-        description="Manage your 10-slot Captchaly API Pool & auto-rotation status",
+        description="Add unlimited Captchaly API keys or view live vault balances",
     )
     @app_commands.describe(
-        keys="Paste 1 to 10 Captchaly API keys (space/comma separated), or leave empty to view pool"
+        keys="Paste unlimited Captchaly API keys (space/comma separated), or leave empty to view vault"
     )
     async def apikey_cmd(
         ctx: commands.Context, *, keys: Optional[str] = None
@@ -1075,11 +1054,7 @@ def register_commands(bot: VPSControllerBot) -> None:
             await bot.manager.start()
             await bot.sync_presence()
             await asyncio.sleep(0.2)
-        msg = await ctx.send(
-            embed=bot.render_embed(),
-            view=ControlPanelView(bot),
-        )
-        bot.set_active_panel(msg)
+        await bot.send_dashboard_panel(ctx)
 
     @bot.hybrid_command(
         name="stop",
@@ -1101,15 +1076,11 @@ def register_commands(bot: VPSControllerBot) -> None:
         await bot.manager.stop()
         await bot.sync_presence()
         await bot.update_active_panel_once()
-        msg = await ctx.send(
-            embed=bot.render_embed(),
-            view=ControlPanelView(bot),
-        )
-        bot.set_active_panel(msg)
+        await bot.send_dashboard_panel(ctx)
 
     @bot.hybrid_command(
         name="status",
-        description="View live Nexcord Digital Service telemetry & cloud status",
+        description="View live Nexcord Digital Service Bento-Glass dashboard",
     )
     async def status_cmd(ctx: commands.Context) -> None:
         if ctx.interaction and not ctx.interaction.response.is_done():
@@ -1124,12 +1095,7 @@ def register_commands(bot: VPSControllerBot) -> None:
                 ephemeral=True,
             )
             return
-        msg = await ctx.send(
-            embed=bot.render_embed(),
-            view=ControlPanelView(bot),
-        )
-        if bot.manager.is_running:
-            bot.set_active_panel(msg)
+        await bot.send_dashboard_panel(ctx)
 
     @bot.event
     async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
