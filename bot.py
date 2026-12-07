@@ -6,7 +6,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Set
+from typing import Optional, Sequence, Set
 
 import discord
 import psutil
@@ -15,10 +15,12 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 from captchaly_manager import (
+    MAX_POOL_KEYS,
     CaptchalyConfigManager,
+    RotationResult,
     detect_neuraself_dir,
     mask_api_key,
-    verify_captchaly_key,
+    parse_bulk_keys,
 )
 from process_manager import DEFAULT_TARGET_COMMAND, VPSProcessManager
 
@@ -45,6 +47,9 @@ NEXCORD_LOGO_URL = (
 NEXCORD_BANNER_URL = (
     "https://raw.githubusercontent.com/alaxaishere-cmyk/automation/main/assets/nexcord_banner.png?v=2"
 )
+
+# Check active Captchaly API key balance every 60 seconds (1 minute)
+POOL_CHECK_INTERVAL_SEC = 60.0
 
 # Minimalist Black-Card Luxury Palette (Brushed Champagne Gold, Platinum, Velvet Ruby)
 COLOR_ONLINE = 0xD4AF37      # Brushed Champagne Gold
@@ -116,6 +121,69 @@ def build_toast_embed(title: str, description: str, color: int) -> discord.Embed
     return embed
 
 
+def build_pool_status_embed(
+    captchaly: CaptchalyConfigManager,
+    headline_note: Optional[str] = None,
+) -> discord.Embed:
+    entries = captchaly.pool
+    total = len(entries)
+    funded = captchaly.funded_keys_count()
+    total_usd = sum(
+        e.balance for e in entries if e.balance is not None and e.balance > 0
+    )
+    est_solves = int(round(total_usd / 0.001))
+
+    if total == 0:
+        desc_parts = []
+        if headline_note:
+            desc_parts.append(headline_note)
+        desc_parts.append(
+            "No Captchaly API keys are currently saved in the pool.\n"
+            "Click **➕ Add Keys** below to paste **1 to 10 API keys** (checked every 1 minute)."
+        )
+        embed = build_toast_embed(
+            f"Captchaly API Pool  •  0/{captchaly.max_keys} Slots",
+            "\n\n".join(desc_parts),
+            COLOR_STANDBY,
+        )
+        return embed
+
+    rows = []
+    for idx, entry in enumerate(entries, start=1):
+        masked = mask_api_key(entry.key)
+        bal_txt = f"${entry.balance:.2f}" if entry.balance is not None else "  —  "
+        if entry.status == "active":
+            badge = "● ACTIVE"
+        elif entry.status == "exhausted":
+            badge = "✕ EMPTY "
+        elif entry.status == "invalid":
+            badge = "✕ BAD   "
+        else:
+            badge = "○ READY "
+        rows.append(f"#{idx:02d}  {masked:<10}  {bal_txt:>6}   {badge}")
+
+    table_block = "```text\n" + "\n".join(rows) + "\n```"
+    summary_line = (
+        f"Funded Keys: **`{funded}/{total}`**  ·  "
+        f"Pool Credits: **`${total_usd:.2f}`** *(~{est_solves} solves)*  ·  "
+        f"Watchdog: **`Every 1m`**"
+    )
+
+    desc_sections = []
+    if headline_note:
+        desc_sections.append(headline_note)
+    desc_sections.append(summary_line)
+    desc_sections.append(table_block)
+
+    color = COLOR_ONLINE if funded > 0 else COLOR_STOPPED
+    embed = build_toast_embed(
+        f"Captchaly API Pool  •  {total}/{captchaly.max_keys} Slots",
+        "\n".join(desc_sections),
+        color,
+    )
+    return embed
+
+
 def build_panel_embed(
     manager: VPSProcessManager,
     captchaly: Optional[CaptchalyConfigManager] = None,
@@ -131,7 +199,7 @@ def build_panel_embed(
         status_pill = "`REBOOTING`"
         color = COLOR_RESTARTING
     elif manager.is_running:
-        status_line = "🟢 **Operational**  ·  Smart-Pilot Guard Active"
+        status_line = "🟢 **Operational**  ·  1m API Auto-Switch Active"
         status_pill = "`ONLINE`"
         color = COLOR_ONLINE
     elif manager.stopped_by_user:
@@ -174,7 +242,7 @@ def build_panel_embed(
     )
     runtime_str = f"`PID #{manager.pid}`" if (manager.is_running and manager.pid) else "`READY`"
 
-    # Row 1: Core State & Captchaly Live Status
+    # Row 1: Core State & Captchaly Pool Live Status
     embed.add_field(name="Status", value=status_pill, inline=True)
     embed.add_field(name="Uptime", value=uptime_str, inline=True)
     embed.add_field(name="Captchaly", value=captchaly_str, inline=True)
@@ -191,116 +259,111 @@ def build_panel_embed(
     return embed
 
 
-async def _apply_new_captchaly_key(
-    bot: "VPSControllerBot", raw_key: str
-) -> tuple[discord.Embed, Optional[discord.ui.View]]:
-    cleaned = raw_key.strip().strip("\"'")
-    if not cleaned:
-        return (
-            build_toast_embed(
-                "Invalid API Key",
-                "API key cannot be empty. Please paste a valid Captchaly API key.",
-                COLOR_STOPPED,
-            ),
-            None,
+async def _process_bulk_keys_submission(
+    bot: "VPSControllerBot", raw_keys: Sequence[str]
+) -> discord.Embed:
+    if not raw_keys:
+        return build_toast_embed(
+            "No API Keys Detected",
+            "Please paste between **1 and 10** Captchaly API keys (one per line).",
+            COLOR_STOPPED,
         )
 
-    verify_res = await verify_captchaly_key(cleaned)
-    if not verify_res.valid:
-        return (
-            build_toast_embed(
-                "Invalid Captchaly API Key",
-                f"{verify_res.error or 'Captchaly rejected this API key.'}\nYour existing configuration was kept unchanged.",
-                COLOR_STOPPED,
-            ),
-            None,
+    res = await bot.captchaly.add_keys_bulk(raw_keys)
+    if res.funded_count > 0:
+        bot._exhausted_alerted = False
+
+    notes = []
+    if res.added_or_updated > 0:
+        notes.append(
+            f"✅ Saved **{res.added_or_updated}** key(s) into pool (`{res.total_pool_size}/{bot.captchaly.max_keys}` slots used)."
+        )
+    if res.invalid_keys:
+        notes.append(
+            f"⚠️ Ignored **{len(res.invalid_keys)}** invalid key(s) rejected by Captchaly."
+        )
+    if res.skipped_over_limit > 0:
+        notes.append(
+            f"ℹ️ Skipped **{res.skipped_over_limit}** extra key(s) (maximum pool limit is **{bot.captchaly.max_keys}**)."
         )
 
-    update_res = await bot.captchaly.update_api_key(
-        cleaned, verified_balance=verify_res.balance
-    )
+    # If the active key changed while the cloud node is running, automatically reload node
+    # so all 20 running accounts pick up the new funded key in RAM right away!
+    if res.switched_active and bot.manager.is_running:
+        await bot.reload_running_node_for_new_key()
+        notes.append(
+            "🔄 **Live Applied**: Cloud node automatically reloaded with the new active key."
+        )
+    elif res.switched_active and res.updated_settings_files > 0:
+        notes.append(
+            f"🔑 Synced active key across **{res.updated_settings_files}** account config file(s)."
+        )
+
     await bot.update_active_panel_once()
-
-    bal_str = (
-        f"`${update_res.balance:.2f}`"
-        if update_res.balance is not None
-        else "`Verified · Saved`"
-    )
-    embed = build_toast_embed(
-        "Captchaly API Key Updated",
-        "New Captchaly API key has been saved across all account configurations.",
-        COLOR_ONLINE,
-    )
-    embed.add_field(name="Active Key", value=f"`{update_res.masked_key}`", inline=True)
-    embed.add_field(name="Live Balance", value=bal_str, inline=True)
-    embed.add_field(
-        name="Synced Configs",
-        value=f"`{update_res.updated_files} File(s)`",
-        inline=True,
-    )
-
-    followup_view: Optional[discord.ui.View] = None
-    if bot.manager.is_running:
-        followup_view = ApplyKeyRestartView(bot)
-
-    return embed, followup_view
+    return build_pool_status_embed(bot.captchaly, headline_note="\n".join(notes))
 
 
-class ApplyKeyRestartView(discord.ui.View):
-    """One-click restart helper offered right after updating the Captchaly API key."""
+class PoolManageView(discord.ui.View):
+    """Ephemeral controls for managing the 10-key Captchaly pool."""
 
     def __init__(self, bot: "VPSControllerBot") -> None:
         super().__init__(timeout=300)
         self.bot = bot
 
     @discord.ui.button(
-        label="↻  Restart Node to Apply Live",
-        style=discord.ButtonStyle.secondary,
+        label="➕  Add Keys",
+        style=discord.ButtonStyle.success,
     )
-    async def restart_apply_btn(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        if not await self.bot.ensure_authorized(interaction):
-            return
-
-        await interaction.response.defer(ephemeral=True)
-        if self.bot.manager.is_running:
-            await self.bot.manager.stop()
-            await asyncio.sleep(0.3)
-
-        await self.bot.manager.start()
-        await self.bot.sync_presence()
-        await asyncio.sleep(0.2)
-        await self.bot.update_active_panel_once()
-
-        button.disabled = True
-        button.label = "✓  Node Restarted with New Key"
-        try:
-            await interaction.edit_original_response(view=self)
-        except discord.HTTPException:
-            pass
-
-
-class OpenKeyModalView(discord.ui.View):
-    """Attached to `/apikey` status check so the user can edit the key in 1 click."""
-
-    def __init__(self, bot: "VPSControllerBot") -> None:
-        super().__init__(timeout=300)
-        self.bot = bot
-
-    @discord.ui.button(
-        label="🔑  Change API Key",
-        style=discord.ButtonStyle.secondary,
-    )
-    async def open_modal_btn(
+    async def add_keys_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
         if not await self.bot.ensure_authorized(interaction):
             return
         await interaction.response.send_modal(CaptchalyKeyModal(self.bot))
 
+    @discord.ui.button(
+        label="🔄  Refresh All",
+        style=discord.ButtonStyle.secondary,
+    )
+    async def refresh_all_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        rot = await self.bot.captchaly.refresh_all_balances()
+        note = "🔄 Live balances refreshed for all keys."
+        if rot.rotated:
+            if self.bot.manager.is_running:
+                await self.bot.reload_running_node_for_new_key()
+            note = (
+                f"🔄 Active key had no credits — switched to **Slot #{rot.new_slot}** "
+                f"(`{mask_api_key(rot.new_key)}`)."
+            )
+        await self.bot.update_active_panel_once()
+        embed = build_pool_status_embed(self.bot.captchaly, headline_note=note)
+        await interaction.edit_original_response(embed=embed, view=self)
 
-class CaptchalyKeyModal(discord.ui.Modal, title="Captchaly API Manager"):
+    @discord.ui.button(
+        label="🗑️  Clear All",
+        style=discord.ButtonStyle.danger,
+    )
+    async def clear_all_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        removed = await self.bot.captchaly.clear_pool()
+        await self.bot.update_active_panel_once()
+        embed = build_pool_status_embed(
+            self.bot.captchaly,
+            headline_note=f"🗑️ Cleared **{removed}** key(s) from the API pool.",
+        )
+        await interaction.edit_original_response(embed=embed, view=self)
+
+
+class CaptchalyKeyModal(discord.ui.Modal, title="Captchaly API Pool (Max 10)"):
     def __init__(
         self,
         bot: "VPSControllerBot",
@@ -310,33 +373,31 @@ class CaptchalyKeyModal(discord.ui.Modal, title="Captchaly API Manager"):
         self.bot = bot
         self.panel_message = panel_message
 
-        current_key = bot.captchaly.get_current_api_key()
-        masked = mask_api_key(current_key)
-        if current_key and bot.captchaly.last_balance is not None:
-            placeholder = f"Current: {masked} (${bot.captchaly.last_balance:.2f}) — Paste new key"
-        elif current_key:
-            placeholder = f"Current: {masked} — Paste new Captchaly API key"
-        else:
-            placeholder = "Paste your Captchaly API key here..."
+        used = len(bot.captchaly.pool)
+        funded = bot.captchaly.funded_keys_count()
+        placeholder = (
+            f"Pool: {used}/{MAX_POOL_KEYS} slots ({funded} funded)\n"
+            "Paste 1 to 10 Captchaly API keys here (one per line).\n"
+            "Bot checks every 1 min & auto-switches when credits hit $0!"
+        )
 
-        self.api_key_input = discord.ui.TextInput(
-            label="New Captchaly API Key",
+        self.api_keys_input = discord.ui.TextInput(
+            label=f"Paste 1–{MAX_POOL_KEYS} Captchaly API Keys (1 per line)",
             placeholder=placeholder[:100],
-            style=discord.TextStyle.short,
+            style=discord.TextStyle.paragraph,
             required=True,
             min_length=4,
-            max_length=200,
+            max_length=1500,
         )
-        self.add_item(self.api_key_input)
+        self.add_item(self.api_keys_input)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if not await self.bot.ensure_authorized(interaction):
             return
 
         await interaction.response.defer(ephemeral=True)
-        embed, view = await _apply_new_captchaly_key(
-            self.bot, self.api_key_input.value
-        )
+        parsed_keys = parse_bulk_keys(self.api_keys_input.value)
+        embed = await _process_bulk_keys_submission(self.bot, parsed_keys)
 
         if self.panel_message is not None:
             try:
@@ -348,15 +409,16 @@ class CaptchalyKeyModal(discord.ui.Modal, title="Captchaly API Manager"):
             except discord.HTTPException:
                 pass
 
-        if view is not None:
-            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
-        else:
-            await interaction.followup.send(embed=embed, ephemeral=True)
+        await interaction.followup.send(
+            embed=embed,
+            view=PoolManageView(self.bot),
+            ephemeral=True,
+        )
 
 
 class ControlPanelView(discord.ui.View):
     """
-    Minimalist luxury 4-button control bar: Start, Stop, Restart, API Key.
+    Minimalist luxury 4-button control bar: Start, Stop, Restart, API Keys.
     Icons stay inside `label` so Discord never rejects button emojis.
     """
 
@@ -389,6 +451,10 @@ class ControlPanelView(discord.ui.View):
                 ephemeral=True,
             )
             return
+
+        # Before starting, ensure an unexhausted key from the pool is active on disk
+        if self.bot.captchaly.pool:
+            await self.bot.captchaly.check_and_rotate(force=True)
 
         try:
             await self.bot.manager.start()
@@ -461,6 +527,9 @@ class ControlPanelView(discord.ui.View):
             await self.bot.manager.stop()
             await asyncio.sleep(0.3)
 
+        if self.bot.captchaly.pool:
+            await self.bot.captchaly.check_and_rotate(force=True)
+
         try:
             await self.bot.manager.start()
         except Exception as exc:
@@ -482,7 +551,7 @@ class ControlPanelView(discord.ui.View):
             self.bot.set_active_panel(msg)
 
     @discord.ui.button(
-        label="🔑  API Key",
+        label="🔑  API Keys",
         style=discord.ButtonStyle.secondary,
         custom_id="vps_panel:apikey",
         row=0,
@@ -522,8 +591,11 @@ class VPSControllerBot(commands.Bot):
         self.auto_channel_id = auto_channel_id
         self.active_panel_message: Optional[discord.Message] = None
         self._ui_updater_task: Optional[asyncio.Task] = None
+        self._pool_watchdog_task: Optional[asyncio.Task] = None
+        self._reload_lock = asyncio.Lock()
         self._synced_once: bool = False
         self._branding_checked: bool = False
+        self._exhausted_alerted: bool = False
         self._cached_owner_ids: Set[int] = set()
 
     def render_embed(self, restarting: bool = False) -> discord.Embed:
@@ -533,6 +605,115 @@ class VPSControllerBot(commands.Bot):
             bot_user=self.user,
             restarting=restarting,
         )
+
+    async def reload_running_node_for_new_key(self) -> None:
+        """
+        Cleanly cycles the running cloud process so all 20 accounts load the
+        newly rotated Captchaly API key into RAM and clear any safety pauses.
+        """
+        async with self._reload_lock:
+            if not self.manager.is_running:
+                return
+            await self.manager.stop()
+            await asyncio.sleep(0.4)
+            await self.manager.start()
+            await self.sync_presence()
+            await asyncio.sleep(0.2)
+
+    async def handle_rotation_event(self, rot: RotationResult) -> None:
+        if rot.rotated:
+            self._exhausted_alerted = False
+            reloaded = False
+            if self.manager.is_running:
+                await self.reload_running_node_for_new_key()
+                reloaded = True
+
+            await self.update_active_panel_once()
+
+            if self.active_panel_message is not None:
+                bal_str = f"${rot.new_balance:.2f}" if rot.new_balance is not None else "OK"
+                reload_note = " & reloaded running accounts" if reloaded else ""
+                notice = build_toast_embed(
+                    "Captchaly API Auto-Switched",
+                    (
+                        f"Previous key (`{mask_api_key(rot.previous_key)}`) ran out of credits.\n"
+                        f"Switched to **Slot #{rot.new_slot}** (`{mask_api_key(rot.new_key)}` · `{bal_str}`){reload_note}. "
+                        f"Remaining funded keys: **`{rot.funded_keys}/{rot.total_keys}`**."
+                    ),
+                    COLOR_ONLINE,
+                )
+                try:
+                    await self.active_panel_message.channel.send(
+                        embed=notice, delete_after=120
+                    )
+                except Exception:
+                    pass
+        elif rot.all_exhausted and not self._exhausted_alerted:
+            self._exhausted_alerted = True
+            await self.update_active_panel_once()
+            if self.active_panel_message is not None:
+                alert = build_toast_embed(
+                    "All Captchaly APIs Exhausted",
+                    (
+                        f"All **{rot.total_keys}** saved Captchaly API key(s) have `$0.00` credits left.\n"
+                        "Click **🔑 API Keys** on `/panel` to paste new `$0.10` keys."
+                    ),
+                    COLOR_STOPPED,
+                )
+                try:
+                    await self.active_panel_message.channel.send(embed=alert)
+                except Exception:
+                    pass
+
+    async def _captchaly_watchdog_loop(self) -> None:
+        """
+        24/7 Background API Credit Watchdog:
+        - Checks active Captchaly API key balance every 60 seconds (1 minute).
+        - Also watches live process logs every 3 seconds for 'Not Enough Funds' /
+          'Captchaly balance too low' to trigger instant failover without waiting!
+        """
+        last_minute_check = 0.0
+        last_log_trigger = 0.0
+
+        try:
+            while not self.is_closed():
+                await asyncio.sleep(3.0)
+                if not self.captchaly.pool:
+                    continue
+
+                now = time.time()
+                due_minute_check = (now - last_minute_check) >= POOL_CHECK_INTERVAL_SEC
+
+                instant_log_hit = False
+                if self.manager.is_running and (now - last_log_trigger) >= 25.0:
+                    recent_tail = self.manager.buffer.get_tail(
+                        max_chars=1500, max_lines=20
+                    )
+                    if any(
+                        phrase in recent_tail
+                        for phrase in (
+                            "Captchaly: Not Enough Funds",
+                            "Captchaly balance too low",
+                            "Captchaly API key missing",
+                        )
+                    ):
+                        instant_log_hit = True
+                        last_log_trigger = now
+
+                if not due_minute_check and not instant_log_hit:
+                    continue
+
+                last_minute_check = now
+                try:
+                    rot = await self.captchaly.check_and_rotate(force=True)
+                    if rot.rotated or rot.all_exhausted:
+                        await self.handle_rotation_event(rot)
+                    else:
+                        await self.update_active_panel_once()
+                except Exception as exc:
+                    logger.warning("Captchaly watchdog check error: %s", exc)
+        except asyncio.CancelledError:
+            pass
 
     async def _sync_bot_branding(self) -> None:
         """Automatically sync the bot's luxury Platinum-Gold Nexcord avatar, username & nickname."""
@@ -650,13 +831,15 @@ class VPSControllerBot(commands.Bot):
     async def setup_hook(self) -> None:
         self.add_view(ControlPanelView(self))
         self._ui_updater_task = asyncio.create_task(self._live_panel_updater())
+        self._pool_watchdog_task = asyncio.create_task(self._captchaly_watchdog_loop())
 
     async def on_ready(self) -> None:
         logger.info("Logged in as %s (ID: %s)", self.user, self.user.id if self.user else "?")
 
-        # Warm Captchaly live balance cache cleanly on startup
         try:
-            await self.captchaly.refresh_balance(force=True)
+            rot = await self.captchaly.check_and_rotate(force=True)
+            if rot.rotated:
+                await self.handle_rotation_event(rot)
         except Exception:
             pass
 
@@ -714,7 +897,6 @@ class VPSControllerBot(commands.Bot):
             f"<@!{self.user.id}>",
         ):
             if await self.is_user_authorized(message.author):
-                await self.captchaly.refresh_balance(max_age=30.0)
                 msg = await message.channel.send(
                     embed=self.render_embed(),
                     view=ControlPanelView(self),
@@ -755,7 +937,7 @@ class VPSControllerBot(commands.Bot):
             logger.debug("Panel auto-update HTTP exception: %s", exc)
 
     async def _live_panel_updater(self) -> None:
-        """Smoothly updates telemetry, Captchaly balance & running state on the active dashboard."""
+        """Smoothly updates telemetry & running state on the active dashboard."""
         last_running: Optional[bool] = None
         last_refresh = 0.0
 
@@ -778,22 +960,22 @@ class VPSControllerBot(commands.Bot):
                 if not state_changed and not periodic_tick:
                     continue
 
-                await self.captchaly.refresh_balance(max_age=60.0)
                 last_refresh = now
                 await self.update_active_panel_once()
         except asyncio.CancelledError:
             pass
 
     async def close(self) -> None:
-        if self._ui_updater_task and not self._ui_updater_task.done():
-            self._ui_updater_task.cancel()
+        for task in (self._ui_updater_task, self._pool_watchdog_task):
+            if task and not task.done():
+                task.cancel()
         if self.manager.is_running:
             await self.manager.stop()
         await super().close()
 
 
 def register_commands(bot: VPSControllerBot) -> None:
-    """Register Slash (/panel, /start, /stop, /status, /apikey) & Prefix commands."""
+    """Register Slash (/panel, /apikey, /start, /stop, /status) & Prefix commands."""
 
     @bot.hybrid_command(
         name="panel",
@@ -812,7 +994,6 @@ def register_commands(bot: VPSControllerBot) -> None:
                 ephemeral=True,
             )
             return
-        await bot.captchaly.refresh_balance(max_age=30.0)
         msg = await ctx.send(
             embed=bot.render_embed(),
             view=ControlPanelView(bot),
@@ -821,16 +1002,15 @@ def register_commands(bot: VPSControllerBot) -> None:
 
     @bot.hybrid_command(
         name="apikey",
-        description="View or update your Captchaly API Key & live balance from Discord",
+        description="Manage your 10-slot Captchaly API Pool & auto-rotation status",
     )
     @app_commands.describe(
-        key="Paste new Captchaly API key (or leave empty to check current balance)"
+        keys="Paste 1 to 10 Captchaly API keys (space/comma separated), or leave empty to view pool"
     )
     async def apikey_cmd(
-        ctx: commands.Context, *, key: Optional[str] = None
+        ctx: commands.Context, *, keys: Optional[str] = None
     ) -> None:
-        # Delete plaintext prefix message if user ran `!apikey <secret>` in chat
-        if ctx.interaction is None and key:
+        if ctx.interaction is None and keys:
             try:
                 await ctx.message.delete()
             except Exception:
@@ -850,40 +1030,27 @@ def register_commands(bot: VPSControllerBot) -> None:
             )
             return
 
-        if not key or not key.strip():
-            bal = await bot.captchaly.refresh_balance(force=True)
-            await bot.update_active_panel_once()
-            cur_key = bot.captchaly.get_current_api_key()
-            masked = mask_api_key(cur_key)
-            bal_str = (
-                f"`${bal:.2f}`"
-                if bal is not None
-                else ("`Unavailable`" if cur_key else "`—`")
-            )
-            files_count = len(bot.captchaly.list_settings_files())
-
-            status_embed = build_toast_embed(
-                "Captchaly API Manager",
-                "View your live Captchaly solver status or press **🔑 Change API Key** below.",
-                COLOR_ONLINE if cur_key else COLOR_STANDBY,
-            )
-            status_embed.add_field(name="Active Key", value=f"`{masked}`", inline=True)
-            status_embed.add_field(name="Live Balance", value=bal_str, inline=True)
-            status_embed.add_field(
-                name="Config Files", value=f"`{files_count} Detected`", inline=True
-            )
+        if not keys or not keys.strip():
+            rot = await bot.captchaly.refresh_all_balances()
+            if rot.rotated:
+                await bot.handle_rotation_event(rot)
+            else:
+                await bot.update_active_panel_once()
+            embed = build_pool_status_embed(bot.captchaly)
             await ctx.send(
-                embed=status_embed,
-                view=OpenKeyModalView(bot),
+                embed=embed,
+                view=PoolManageView(bot),
                 ephemeral=True,
             )
             return
 
-        embed, view = await _apply_new_captchaly_key(bot, key)
-        if view is not None:
-            await ctx.send(embed=embed, view=view, ephemeral=True)
-        else:
-            await ctx.send(embed=embed, ephemeral=True)
+        parsed = parse_bulk_keys(keys)
+        embed = await _process_bulk_keys_submission(bot, parsed)
+        await ctx.send(
+            embed=embed,
+            view=PoolManageView(bot),
+            ephemeral=True,
+        )
 
     @bot.hybrid_command(
         name="start",
@@ -903,10 +1070,11 @@ def register_commands(bot: VPSControllerBot) -> None:
             )
             return
         if not bot.manager.is_running:
+            if bot.captchaly.pool:
+                await bot.captchaly.check_and_rotate(force=True)
             await bot.manager.start()
             await bot.sync_presence()
             await asyncio.sleep(0.2)
-        await bot.captchaly.refresh_balance(max_age=30.0)
         msg = await ctx.send(
             embed=bot.render_embed(),
             view=ControlPanelView(bot),
@@ -956,7 +1124,6 @@ def register_commands(bot: VPSControllerBot) -> None:
                 ephemeral=True,
             )
             return
-        await bot.captchaly.refresh_balance(max_age=30.0)
         msg = await ctx.send(
             embed=bot.render_embed(),
             view=ControlPanelView(bot),

@@ -7,7 +7,7 @@
 - **▶ Start**: Click karte hi VPS ke background me aapka runtime instant deploy hota hai.
 - **⏹ Stop**: Click karte hi running script aur uske saare child processes turant halt ho jaate hain.
 - **↻ Restart**: Cloud node ko cleanly cycle karke fresh start karta hai.
-- **🔑 API Key Manager + Live Balance**: Bina web dashboard khole seedha Discord (`/panel` ke **`🔑 API Key`** button ya **`/apikey`** command) se apni **Captchaly API Key** change & save karein (saare `settings.json` aur `settings_<id>.json` account files me ek saath sync hota hai + live `$` balance bhi dikhata hai!).
+- **🔑 10-Key Bulk API Pool + 1m Auto-Switch**: `/panel` ke **`🔑 API Keys`** button (ya `/apikey`) se ek saath **1 se 10 Captchaly API keys** (`$0.10` free keys) save karein! Bot **har 1 minute me** active API ke credits check karta hai — jaise hi credits khatam (`$0.00`), bot **apne aap agli funded API key saare `settings*.json` files me laga kar running accounts reload kar deta hai** (24/7 non-stop!).
 - **⚡ Nexcord Smart-Pilot (`n` + `Enter`)**: Setup ke dauran jitni bhi baar `[y/n]` ya `yes/no` aayega bot **`n` + Enter** dabayega, aur baaki har prompt par **direct `Enter`** dabayega.
 - **◈ Symmetrical Live Telemetry**: Panel par live **Status**, **Session Uptime**, **Captchaly Balance**, **Processor**, **Memory**, aur **Runtime PID** dikhta hai.
 
@@ -55,7 +55,7 @@ Apne Discord server ke kisi bhi channel me type karein:
 | Command | Kaam |
 |---|---|
 | `/panel` or `!panel` | **Nexcord Digital Service** Start / Stop / Restart / API Key Suite kholta hai |
-| `/apikey` or `!apikey <key>` | Seedha Discord se **Captchaly API Key** change karta hai aur **Live `$` Balance** dikhata hai |
+| `/apikey` or `!apikey` | **10-Slot Captchaly API Pool** dikhata hai, bulk keys save karta hai & har 1 min auto-switch karta hai |
 | `/start` or `!start` | Seedha cloud instance start karta hai |
 | `/stop` or `!stop` | Running cloud instance turant stop karta hai |
 | `/status` or `!status` | Current live telemetry aur dashboard dikhata hai |
