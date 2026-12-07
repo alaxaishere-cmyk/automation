@@ -7,8 +7,9 @@
 - **▶ Start**: Click karte hi VPS ke background me aapka runtime instant deploy hota hai.
 - **⏹ Stop**: Click karte hi running script aur uske saare child processes turant halt ho jaate hain.
 - **↻ Restart**: Cloud node ko cleanly cycle karke fresh start karta hai.
-- **🖤 Retina Bento-Glass App Dashboard**: Normal Discord text box ki jagah live **1280×720 Graphical Bento-Glass Dashboard** (`CLOUD RUNTIME`, `CAPTCHALY VAULT`, circular `CPU` & `MEMORY` gauges, aur champagne-gold glass finish)!
-- **♾️ Unlimited Captchaly API Vault + Auto-Remove `$0.00` Keys**: `/panel` ke **`🔑 API Keys`** button (ya `/apikey`) se **jitni marzi (Unlimited — 10, 50, 100+) API keys** save karein! Bot **har 1 minute me** active API ke credits check karta hai — jaise hi kisi API ka balance khatam (`$0.00`) hota hai, woh key **apne aap remove ho jati hai** aur agli funded API key saare `settings*.json` files + running accounts me lag jati hai! *(No accidental `Clear All` button, aur bot update karne par bhi saari saved APIs 100% safe rehti hain!)*
+- **🖤 Retina Bento-Glass App Dashboard**: Normal Discord text box ki jagah live **1280×720 Graphical Bento-Glass Dashboard** (`CLOUD RUNTIME`, live `Active IDs` counter, `CAPTCHALY VAULT`, circular `CPU` & `MEMORY` gauges, aur champagne-gold glass finish)!
+- **👤 Discord Account / Token Vault (`/accounts` & `👤 Accounts` Button)**: Seedha Discord se **1 ya 20+ IDs ke Tokens** + Grind Channel IDs add, toggle (`ON/OFF`), channel update, ya single dead ID remove karein! Naya token dalte hi `accounts.json` update hota hai, us ID ka `settings_<id>.json` active Captchaly API ke saath khud banta hai, aur running node live reload ho jata hai!
+- **♾️ Unlimited Captchaly API Vault + Auto-Remove `$0.00` Keys**: `/panel` ke **`🔑 API Keys`** button (ya `/apikey`) se **jitni marzi (Unlimited — 10, 50, 100+) API keys** save karein! Bot **har 1 minute me** active API ke credits check karta hai — jaise hi kisi API ka balance khatam (`$0.00`) hota hai, woh key **apne aap remove ho jati hai** aur agli funded API key saare `settings*.json` files + running accounts me lag jati hai! *(No accidental `Clear All` button, aur bot update karne par bhi saari saved IDs & APIs 100% safe rehti hain!)*
 - **⚡ Nexcord Smart-Pilot (`n` + `Enter`)**: Setup ke dauran jitni bhi baar `[y/n]` ya `yes/no` aayega bot **`n` + Enter** dabayega, aur baaki har prompt par **direct `Enter`** dabayega.
 - **◈ Symmetrical Live Telemetry**: Panel par live **Status**, **Session Uptime**, **Captchaly Balance**, **Processor**, **Memory**, aur **Runtime PID** dikhta hai.
 
@@ -55,7 +56,8 @@ Apne Discord server ke kisi bhi channel me type karein:
 ### Commands
 | Command | Kaam |
 |---|---|
-| `/panel` or `!panel` | **Nexcord Digital Service** Start / Stop / Restart / API Key Suite kholta hai |
+| `/panel` or `!panel` | Live Graphical **Nexcord Digital Service** Bento Dashboard (`Start` · `Stop` · `Restart` · `Accounts` · `API Keys`) |
+| `/accounts` or `!accounts` | **Discord ID / Token Vault** — bulk tokens add karein, channels set karein, ID ON/OFF ya remove karein |
 | `/apikey` or `!apikey` | **Unlimited Captchaly API Vault** dikhata hai, unlimited keys add karta hai & `$0.00` keys auto-remove karta hai |
 | `/start` or `!start` | Seedha cloud instance start karta hai |
 | `/stop` or `!stop` | Running cloud instance turant stop karta hai |

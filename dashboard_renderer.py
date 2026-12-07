@@ -7,6 +7,7 @@ from typing import Optional, Tuple
 import psutil
 from PIL import Image, ImageDraw, ImageFont
 
+from accounts_manager import NeuraAccountsManager
 from captchaly_manager import CaptchalyConfigManager, mask_api_key
 from process_manager import VPSProcessManager
 
@@ -310,6 +311,7 @@ def render_dashboard_png_bytes(
     manager: VPSProcessManager,
     captchaly: Optional[CaptchalyConfigManager] = None,
     restarting: bool = False,
+    accounts_mgr: Optional[NeuraAccountsManager] = None,
 ) -> bytes:
     """Render the live Retina Bento-Glass Nexcord Dashboard to PNG bytes."""
     frame = _build_static_chrome().copy()
@@ -477,7 +479,16 @@ def render_dashboard_png_bytes(
 
     # Runtime sub-pills text (dead-centered inside each pill)
     f_pill = _load_font("bold", 13)
-    p1_txt = "Smart-Pilot: n / Enter"
+    if accounts_mgr is not None:
+        en_cnt, tot_cnt = accounts_mgr.counts()
+        if tot_cnt == 0:
+            p1_txt = "Accounts: 0 IDs Added"
+        elif en_cnt == tot_cnt:
+            p1_txt = f"Accounts: {en_cnt} Active IDs" if en_cnt != 1 else "Accounts: 1 Active ID"
+        else:
+            p1_txt = f"Accounts: {en_cnt} / {tot_cnt} Active"
+    else:
+        p1_txt = "Smart-Pilot: n / Enter"
     p1_w = draw.textlength(p1_txt, font=f_pill)
     draw.text((78 + (248 - p1_w) / 2, 366), p1_txt, font=f_pill, fill=GOLD_BRIGHT)
 
@@ -556,9 +567,11 @@ def render_dashboard_png_bytes(
         fill=SLATE_TEXT,
     )
 
-    # Bottom right timestamp & auto-purge indicator
+    # Bottom right timestamp & auto-pilot/auto-purge indicator
     f_foot = _load_font("bold", 12)
-    right_foot = f"AUTO-PURGE $0.00 KEYS: ON   •   {time.strftime('%H:%M:%S UTC', time.gmtime())}"
+    right_foot = (
+        f"SMART-PILOT: ON  •  AUTO-PURGE $0.00: ON  •  {time.strftime('%H:%M:%S UTC', time.gmtime())}"
+    )
     rf_w = _measure_tracked_text(draw, right_foot, f_foot, tracking=1.6)
     _draw_tracked_text(
         draw,
