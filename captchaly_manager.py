@@ -14,8 +14,8 @@ import aiohttp
 logger = logging.getLogger("nexcord_bot.captchaly")
 
 CAPTCHALY_ACCOUNT_URL = "https://v1.captchaly.com/account"
-MAX_POOL_KEYS = 10
 DEFAULT_MIN_BALANCE = 0.002  # Free keys start at $0.10 (~$0.001/solve); <= $0.002 means out of credits
+VERIFY_CONCURRENCY = 10      # Max parallel HTTP checks when bulk-importing dozens of keys
 
 
 @dataclass
@@ -29,7 +29,7 @@ class CaptchalyVerifyResult:
 class PoolKeyEntry:
     key: str
     balance: Optional[float] = None
-    status: str = "ready"  # "active" | "ready" | "exhausted" | "invalid"
+    status: str = "ready"  # "active" | "ready"
     last_checked: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
@@ -65,8 +65,7 @@ class BulkSaveResult:
     added_or_updated: int
     total_pool_size: int
     funded_count: int
-    invalid_keys: List[str] = field(default_factory=list)
-    skipped_over_limit: int = 0
+    removed_empty_or_invalid: int = 0
     active_key: Optional[str] = None
     active_balance: Optional[float] = None
     switched_active: bool = False
@@ -80,9 +79,8 @@ class RotationResult:
     previous_key: Optional[str] = None
     new_key: Optional[str] = None
     new_balance: Optional[float] = None
-    new_slot: Optional[int] = None
-    total_keys: int = 0
-    funded_keys: int = 0
+    removed_count: int = 0
+    remaining_keys: int = 0
     updated_files: int = 0
     all_exhausted: bool = False
 
@@ -90,7 +88,7 @@ class RotationResult:
 def mask_api_key(key: Optional[str]) -> str:
     cleaned = (key or "").strip()
     if not cleaned:
-        return "NOT SET"
+        return "NONE"
     if len(cleaned) <= 6:
         return "•" * len(cleaned)
     return f"••••{cleaned[-4:]}"
@@ -98,7 +96,7 @@ def mask_api_key(key: Optional[str]) -> str:
 
 def parse_bulk_keys(raw_text: str) -> List[str]:
     """
-    Extract unique API keys from multi-line / comma / space separated text.
+    Extract unlimited unique API keys from multi-line / comma / space separated text.
     Strips accidental numbering like '1. key' or '- key' and quotes.
     """
     results: List[str] = []
@@ -107,7 +105,6 @@ def parse_bulk_keys(raw_text: str) -> List[str]:
         line = raw_line.strip()
         if not line:
             continue
-        # Remove optional list numbering e.g. "1. ", "2) ", "- "
         line = re.sub(r"^(?:\d+[\.\)\-:]\s+|[-•*]\s+)", "", line).strip()
         for token in re.split(r"[\s,;]+", line):
             cleaned = token.strip().strip("\"'`")
@@ -133,12 +130,6 @@ def detect_neuraself_dir(target_command: str = "") -> Path:
 
 
 def detect_min_balance_threshold(base_dir: Path) -> float:
-    """
-    Determine credit exhaustion threshold.
-    Checks CAPTCHALY_MIN_BALANCE env first, then inspects neuraself's captchaly.py
-    for any `balance < X` check near 'Captchaly balance too low', capped safely <= 0.02
-    so a $0.10 free key is always used thoroughly.
-    """
     env_val = os.getenv("CAPTCHALY_MIN_BALANCE", "").strip()
     if env_val:
         try:
@@ -402,23 +393,34 @@ async def verify_captchaly_key(
         return CaptchalyVerifyResult(valid=True, balance=None)
 
 
+async def _verify_many_keys(keys: Sequence[str]) -> List[CaptchalyVerifyResult]:
+    sem = asyncio.Semaphore(VERIFY_CONCURRENCY)
+
+    async def _bounded_check(k: str) -> CaptchalyVerifyResult:
+        async with sem:
+            return await verify_captchaly_key(k)
+
+    return list(await asyncio.gather(*(_bounded_check(k) for k in keys)))
+
+
 class CaptchalyConfigManager:
     """
-    Manages a persistent pool of up to 10 Captchaly API keys, checks live credit
-    balances every minute, and automatically switches all `settings*.json` files
-    to the next funded key as soon as the active key runs out of credits.
+    Unlimited Captchaly API Vault:
+    - Stores an unlimited queue of API keys at `/home/noir/neuraself/.nexcord_captchaly_pool.json`
+      (outside the bot repo folder so bot updates NEVER reset or overwrite saved keys).
+    - Checks the active key's credits every 1 minute.
+    - Automatically removes (`pop`) any key whose credits hit $0.00 (<= min_balance)
+      and seamlessly switches all `settings*.json` files to the next funded key.
     """
 
     def __init__(
         self,
         base_dir: Path,
-        max_keys: int = MAX_POOL_KEYS,
         min_balance: Optional[float] = None,
     ) -> None:
         self.base_dir = base_dir
         self.config_dir = base_dir / "config"
         self.pool_file = base_dir / ".nexcord_captchaly_pool.json"
-        self.max_keys = max_keys
         self.min_balance = (
             min_balance
             if min_balance is not None
@@ -436,6 +438,10 @@ class CaptchalyConfigManager:
         return bal > self.min_balance
 
     def _load_pool_from_disk(self) -> None:
+        """
+        Safely load all saved keys from `.nexcord_captchaly_pool.json` without
+        truncating or resetting existing keys on update.
+        """
         loaded_entries: List[PoolKeyEntry] = []
         saved_active: Optional[str] = None
 
@@ -447,7 +453,12 @@ class CaptchalyConfigManager:
                     for item in raw.get("keys", []):
                         if isinstance(item, dict):
                             entry = PoolKeyEntry.from_dict(item)
-                            if entry and all(e.key != entry.key for e in loaded_entries):
+                            if (
+                                entry
+                                and entry.status != "invalid"
+                                and self._is_funded_balance(entry.balance)
+                                and all(e.key != entry.key for e in loaded_entries)
+                            ):
                                 loaded_entries.append(entry)
             except Exception as exc:
                 logger.warning("Could not read Captchaly pool file: %s", exc)
@@ -455,12 +466,11 @@ class CaptchalyConfigManager:
         # Bootstrap from existing settings*.json if not yet in pool
         disk_key = self._read_key_from_settings_files()
         if disk_key and all(e.key != disk_key for e in loaded_entries):
-            if len(loaded_entries) < self.max_keys:
-                loaded_entries.insert(0, PoolKeyEntry(key=disk_key, status="active"))
-                if not saved_active:
-                    saved_active = disk_key
+            loaded_entries.insert(0, PoolKeyEntry(key=disk_key, status="active"))
+            if not saved_active:
+                saved_active = disk_key
 
-        self.pool = loaded_entries[: self.max_keys]
+        self.pool = loaded_entries
         if saved_active and any(e.key == saved_active for e in self.pool):
             self.active_key = saved_active
         elif disk_key and any(e.key == disk_key for e in self.pool):
@@ -473,15 +483,17 @@ class CaptchalyConfigManager:
         self._normalize_statuses()
 
     def _normalize_statuses(self) -> None:
+        # Prune any dead/exhausted keys automatically so only live keys remain
+        self.pool = [
+            e
+            for e in self.pool
+            if e.status != "invalid" and self._is_funded_balance(e.balance)
+        ]
+        if self.active_key and all(e.key != self.active_key for e in self.pool):
+            self.active_key = self.pool[0].key if self.pool else None
+
         for entry in self.pool:
-            if entry.status == "invalid":
-                continue
-            if entry.balance is not None and entry.balance <= self.min_balance:
-                entry.status = "exhausted"
-            elif entry.key == self.active_key:
-                entry.status = "active"
-            else:
-                entry.status = "ready"
+            entry.status = "active" if entry.key == self.active_key else "ready"
 
     def _save_pool_to_disk(self) -> None:
         if not self.base_dir.exists() and not self.pool:
@@ -538,26 +550,21 @@ class CaptchalyConfigManager:
         return self.pool[0] if self.pool else None
 
     def funded_keys_count(self) -> int:
+        return len(self.pool)
+
+    def total_pool_credits(self) -> float:
         return sum(
-            1
-            for e in self.pool
-            if e.status not in ("exhausted", "invalid")
-            and self._is_funded_balance(e.balance)
+            e.balance for e in self.pool if e.balance is not None and e.balance > 0
         )
 
     def format_panel_pill(self) -> str:
         total = len(self.pool)
         if total == 0:
-            disk_k = self._read_key_from_settings_files()
-            return "`KEY SET`" if disk_k else f"`0/{self.max_keys} KEYS`"
-
-        funded = self.funded_keys_count()
+            return "`0 KEYS`"
         active = self.get_active_entry()
-        if funded == 0:
-            return f"`$0.00 · 0/{total}`"
         if active and active.balance is not None:
-            return f"`${active.balance:.2f} · {funded}/{total}`"
-        return f"`{funded}/{total} KEYS`"
+            return f"`${active.balance:.2f} · {total} KEYS`"
+        return f"`{total} KEYS`"
 
     def _write_key_to_all_settings(self, new_key: str) -> int:
         self.config_dir.mkdir(parents=True, exist_ok=True)
@@ -611,8 +618,8 @@ class CaptchalyConfigManager:
 
     async def add_keys_bulk(self, raw_keys: Sequence[str]) -> BulkSaveResult:
         """
-        Validate and save 1..10 API keys into the pool.
-        Automatically activates the first funded key if no funded key is currently active.
+        Validate and save an UNLIMITED number of API keys into the pool.
+        Any empty ($0.00) or invalid keys are automatically discarded/removed.
         """
         unique_keys: List[str] = []
         seen = set()
@@ -625,7 +632,11 @@ class CaptchalyConfigManager:
         if not unique_keys:
             raise ValueError("No API keys found in input.")
 
-        cur_active_pre = self.get_active_entry()
+        cur_active_pre = (
+            next((e for e in self.pool if e.key == self.active_key), None)
+            if self.active_key
+            else None
+        )
         extra_active_key: Optional[str] = None
         if (
             cur_active_pre is not None
@@ -635,115 +646,77 @@ class CaptchalyConfigManager:
             extra_active_key = cur_active_pre.key
 
         keys_to_verify = unique_keys + ([extra_active_key] if extra_active_key else [])
-        checks = await asyncio.gather(
-            *(verify_captchaly_key(k) for k in keys_to_verify)
-        )
+        checks = await _verify_many_keys(keys_to_verify)
 
         async with self._lock:
             now = time.time()
+            removed_empty_or_invalid = 0
+
             if extra_active_key:
                 extra_res = checks[-1]
                 checks = checks[:-1]
                 act_e = next((e for e in self.pool if e.key == extra_active_key), None)
                 if act_e is not None:
                     act_e.last_checked = now
-                    if not extra_res.valid:
-                        act_e.status = "invalid"
+                    if not extra_res.valid or (
+                        extra_res.balance is not None
+                        and extra_res.balance <= self.min_balance
+                    ):
+                        self.pool = [e for e in self.pool if e.key != extra_active_key]
+                        if self.active_key == extra_active_key:
+                            self.active_key = None
+                        removed_empty_or_invalid += 1
                     else:
                         act_e.balance = extra_res.balance
-                        if act_e.balance is not None and act_e.balance <= self.min_balance:
-                            act_e.status = "exhausted"
-            invalid_keys: List[str] = []
-            valid_incoming: List[Tuple[str, Optional[float]]] = []
-
-            for k, res in zip(unique_keys, checks):
-                if not res.valid:
-                    invalid_keys.append(k)
-                else:
-                    valid_incoming.append((k, res.balance))
 
             added_or_updated = 0
-            skipped_over_limit = 0
 
-            for k, bal in valid_incoming:
+            for k, res in zip(unique_keys, checks):
+                is_dead = (not res.valid) or (
+                    res.balance is not None and res.balance <= self.min_balance
+                )
                 existing = next((e for e in self.pool if e.key == k), None)
+
+                if is_dead:
+                    removed_empty_or_invalid += 1
+                    if existing is not None:
+                        self.pool = [e for e in self.pool if e.key != k]
+                        if self.active_key == k:
+                            self.active_key = None
+                    continue
+
                 if existing is not None:
-                    existing.balance = bal
+                    existing.balance = res.balance
                     existing.last_checked = now
-                    existing.status = (
-                        "exhausted"
-                        if (bal is not None and bal <= self.min_balance)
-                        else ("active" if existing.key == self.active_key else "ready")
+                    added_or_updated += 1
+                else:
+                    self.pool.append(
+                        PoolKeyEntry(
+                            key=k,
+                            balance=res.balance,
+                            status="ready",
+                            last_checked=now,
+                        )
                     )
                     added_or_updated += 1
-                    continue
 
-                # Make room by evicting exhausted/invalid keys first if at max_keys
-                if len(self.pool) >= self.max_keys:
-                    evict_idx = next(
-                        (
-                            i
-                            for i, e in enumerate(self.pool)
-                            if e.status in ("exhausted", "invalid")
-                            or (e.balance is not None and e.balance <= self.min_balance)
-                        ),
-                        None,
-                    )
-                    if evict_idx is not None:
-                        evicted = self.pool.pop(evict_idx)
-                        if evicted.key == self.active_key:
-                            self.active_key = None
-
-                if len(self.pool) >= self.max_keys:
-                    skipped_over_limit += 1
-                    continue
-
-                status = (
-                    "exhausted"
-                    if (bal is not None and bal <= self.min_balance)
-                    else "ready"
-                )
-                self.pool.append(
-                    PoolKeyEntry(key=k, balance=bal, status=status, last_checked=now)
-                )
-                added_or_updated += 1
-
-            # Determine if we should activate a funded key now
-            active_entry = (
-                next((e for e in self.pool if e.key == self.active_key), None)
-                if self.active_key
-                else None
-            )
+            prev_active = self.active_key
+            self._normalize_statuses()
             disk_key = self._read_key_from_settings_files()
-            active_is_healthy = (
-                active_entry is not None
-                and active_entry.status not in ("exhausted", "invalid")
-                and self._is_funded_balance(active_entry.balance)
-            )
 
             switched_active = False
             updated_files = 0
 
-            if not active_is_healthy:
-                next_funded = next(
-                    (
-                        e
-                        for e in self.pool
-                        if e.status not in ("exhausted", "invalid")
-                        and self._is_funded_balance(e.balance)
-                    ),
-                    None,
-                )
-                if next_funded is not None:
-                    prev_key = self.active_key
-                    self.active_key = next_funded.key
-                    updated_files = self._write_key_to_all_settings(next_funded.key)
-                    switched_active = prev_key != next_funded.key or disk_key != next_funded.key
-            elif self.active_key and disk_key != self.active_key:
+            if self.active_key is None and self.pool:
+                self.active_key = self.pool[0].key
+                self._normalize_statuses()
+
+            if self.active_key and (
+                self.active_key != prev_active or disk_key != self.active_key
+            ):
                 updated_files = self._write_key_to_all_settings(self.active_key)
                 switched_active = True
 
-            self._normalize_statuses()
             self._save_pool_to_disk()
             self.last_checked_at = now
 
@@ -751,9 +724,8 @@ class CaptchalyConfigManager:
             return BulkSaveResult(
                 added_or_updated=added_or_updated,
                 total_pool_size=len(self.pool),
-                funded_count=self.funded_keys_count(),
-                invalid_keys=invalid_keys,
-                skipped_over_limit=skipped_over_limit,
+                funded_count=len(self.pool),
+                removed_empty_or_invalid=removed_empty_or_invalid,
                 active_key=cur_active.key if cur_active else None,
                 active_balance=cur_active.balance if cur_active else None,
                 switched_active=switched_active,
@@ -763,16 +735,16 @@ class CaptchalyConfigManager:
 
     async def check_and_rotate(self, force: bool = False) -> RotationResult:
         """
-        Called every 60 seconds (and on instant Not-Enough-Funds log trigger):
-        1. Checks the active API key's live Captchaly balance.
-        2. If credits remain (> min_balance), updates balance and keeps running.
-        3. If credits are exhausted (<= min_balance) or key is invalid, checks the
-           remaining pool keys in order and immediately switches all `settings*.json`
-           files to the next key that has credits.
+        Runs every 1 minute (and on instant Not-Enough-Funds log trigger):
+        - Checks active API key's remaining credits.
+        - If credits > min_balance: keeps active key running untouched.
+        - If credits <= min_balance ($0.00) or invalid: AUTOMATICALLY REMOVES that
+          key from the pool and switches all `settings*.json` files to the next
+          funded key in the queue!
         """
         async with self._lock:
             if not self.pool:
-                return RotationResult(rotated=False, total_keys=0, funded_keys=0)
+                return RotationResult(rotated=False, remaining_keys=0)
 
             now = time.time()
             if not force and self.last_checked_at > 0 and (now - self.last_checked_at) < 15.0:
@@ -781,132 +753,165 @@ class CaptchalyConfigManager:
                     rotated=False,
                     new_key=cur.key if cur else None,
                     new_balance=cur.balance if cur else None,
-                    total_keys=len(self.pool),
-                    funded_keys=self.funded_keys_count(),
+                    remaining_keys=len(self.pool),
                 )
 
             active_entry = self.get_active_entry()
             if active_entry is None:
-                return RotationResult(rotated=False, total_keys=len(self.pool))
+                return RotationResult(rotated=False, remaining_keys=0)
 
             prev_key = active_entry.key
             res = await verify_captchaly_key(active_entry.key)
-            active_entry.last_checked = time.time()
-            self.last_checked_at = active_entry.last_checked
+            self.last_checked_at = time.time()
 
-            if not res.valid:
-                active_entry.status = "invalid"
-            else:
+            active_still_funded = res.valid and (
+                res.balance is None or res.balance > self.min_balance
+            )
+
+            if active_still_funded:
+                active_entry.last_checked = self.last_checked_at
                 if res.balance is not None:
                     active_entry.balance = res.balance
-                if active_entry.balance is not None and active_entry.balance <= self.min_balance:
-                    active_entry.status = "exhausted"
-                else:
-                    active_entry.status = "active"
-                    # Ensure settings*.json is in sync with healthy active key
-                    if self._read_key_from_settings_files() != active_entry.key:
-                        self._write_key_to_all_settings(active_entry.key)
-                    self._normalize_statuses()
-                    self._save_pool_to_disk()
-                    return RotationResult(
-                        rotated=False,
-                        new_key=active_entry.key,
-                        new_balance=active_entry.balance,
-                        total_keys=len(self.pool),
-                        funded_keys=self.funded_keys_count(),
-                    )
+                active_entry.status = "active"
+                if self._read_key_from_settings_files() != active_entry.key:
+                    self._write_key_to_all_settings(active_entry.key)
+                self._save_pool_to_disk()
+                return RotationResult(
+                    rotated=False,
+                    new_key=active_entry.key,
+                    new_balance=active_entry.balance,
+                    remaining_keys=len(self.pool),
+                )
 
-            # Active key is out of credits or invalid -> find next funded key in pool!
-            start_idx = next(
-                (i for i, e in enumerate(self.pool) if e.key == prev_key), 0
+            # Active key has $0.00 credits (or invalid) -> AUTO-REMOVE it from pool!
+            self.pool = [e for e in self.pool if e.key != prev_key]
+            self.active_key = None
+            removed_count = 1
+            logger.info(
+                "Auto-removed exhausted Captchaly API key %s from pool.",
+                mask_api_key(prev_key),
             )
-            ordered_indices = [
-                (start_idx + offset) % len(self.pool)
-                for offset in range(1, len(self.pool) + 1)
-            ]
 
-            for idx in ordered_indices:
-                cand = self.pool[idx]
-                if cand.key == prev_key or cand.status == "invalid":
-                    continue
-
+            # Find next funded key in remaining queue (auto-removing any other $0.00 keys encountered)
+            while self.pool:
+                cand = self.pool[0]
                 cand_res = await verify_captchaly_key(cand.key)
                 cand.last_checked = time.time()
-                if not cand_res.valid:
-                    cand.status = "invalid"
-                    continue
-                if cand_res.balance is not None:
-                    cand.balance = cand_res.balance
-                if cand.balance is not None and cand.balance <= self.min_balance:
-                    cand.status = "exhausted"
+
+                cand_ok = cand_res.valid and (
+                    cand_res.balance is None or cand_res.balance > self.min_balance
+                )
+                if not cand_ok:
+                    self.pool.pop(0)
+                    removed_count += 1
+                    logger.info(
+                        "Auto-removed empty queued Captchaly API key %s.",
+                        mask_api_key(cand.key),
+                    )
                     continue
 
-                # Found a funded key! Activate across all settings*.json files
+                if cand_res.balance is not None:
+                    cand.balance = cand_res.balance
                 self.active_key = cand.key
-                cand.status = "active"
-                updated_files = self._write_key_to_all_settings(cand.key)
                 self._normalize_statuses()
+                updated_files = self._write_key_to_all_settings(cand.key)
                 self._save_pool_to_disk()
                 logger.info(
-                    "Auto-rotated Captchaly API key from %s to slot #%d (%s, balance=%s) across %d files.",
-                    mask_api_key(prev_key),
-                    idx + 1,
+                    "Auto-switched to next Captchaly key %s (balance=%s); %d key(s) left in pool.",
                     mask_api_key(cand.key),
                     cand.balance,
-                    updated_files,
+                    len(self.pool),
                 )
                 return RotationResult(
                     rotated=True,
                     previous_key=prev_key,
                     new_key=cand.key,
                     new_balance=cand.balance,
-                    new_slot=idx + 1,
-                    total_keys=len(self.pool),
-                    funded_keys=self.funded_keys_count(),
+                    removed_count=removed_count,
+                    remaining_keys=len(self.pool),
                     updated_files=updated_files,
                     all_exhausted=False,
                 )
 
-            # Every key in the pool is exhausted
-            self._normalize_statuses()
+            # Pool is now completely empty
             self._save_pool_to_disk()
-            logger.warning("All %d Captchaly API keys in pool are out of credits!", len(self.pool))
+            logger.warning("Captchaly API pool is now empty — all keys finished credits.")
             return RotationResult(
                 rotated=False,
                 previous_key=prev_key,
-                total_keys=len(self.pool),
-                funded_keys=0,
+                removed_count=removed_count,
+                remaining_keys=0,
                 all_exhausted=True,
             )
 
     async def refresh_all_balances(self) -> RotationResult:
-        """Refresh live balances of every key in the pool and rotate if active key is empty."""
+        """
+        Check every key in the pool concurrently, automatically remove all $0.00/invalid
+        keys, and switch active key if the previous active key was removed.
+        """
         async with self._lock:
             if not self.pool:
-                return RotationResult(rotated=False, total_keys=0, funded_keys=0)
-            checks = await asyncio.gather(
-                *(verify_captchaly_key(e.key) for e in self.pool)
-            )
+                return RotationResult(rotated=False, remaining_keys=0)
+
+            prev_active = self.active_key
+            checks = await _verify_many_keys([e.key for e in self.pool])
             now = time.time()
+
+            surviving: List[PoolKeyEntry] = []
+            removed_count = 0
+
             for entry, res in zip(self.pool, checks):
                 entry.last_checked = now
                 if not res.valid:
-                    entry.status = "invalid"
-                else:
-                    if res.balance is not None:
-                        entry.balance = res.balance
-                    if entry.balance is not None and entry.balance <= self.min_balance:
-                        entry.status = "exhausted"
+                    removed_count += 1
+                    continue
+                if res.balance is not None:
+                    entry.balance = res.balance
+                if entry.balance is not None and entry.balance <= self.min_balance:
+                    removed_count += 1
+                    continue
+                surviving.append(entry)
+
+            self.pool = surviving
+            self.last_checked_at = now
+
+            if not self.pool:
+                self.active_key = None
+                self._save_pool_to_disk()
+                return RotationResult(
+                    rotated=False,
+                    previous_key=prev_active,
+                    removed_count=removed_count,
+                    remaining_keys=0,
+                    all_exhausted=(prev_active is not None),
+                )
+
+            if prev_active and any(e.key == prev_active for e in self.pool):
+                self.active_key = prev_active
+                self._normalize_statuses()
+                self._save_pool_to_disk()
+                cur = self.get_active_entry()
+                return RotationResult(
+                    rotated=False,
+                    new_key=cur.key if cur else None,
+                    new_balance=cur.balance if cur else None,
+                    removed_count=removed_count,
+                    remaining_keys=len(self.pool),
+                )
+
+            # Previous active key was exhausted & removed -> switch to new head of queue!
+            new_head = self.pool[0]
+            self.active_key = new_head.key
             self._normalize_statuses()
+            updated_files = self._write_key_to_all_settings(new_head.key)
             self._save_pool_to_disk()
-
-        # Trigger rotation check in case active key was found exhausted
-        return await self.check_and_rotate(force=True)
-
-    async def clear_pool(self) -> int:
-        async with self._lock:
-            count = len(self.pool)
-            self.pool.clear()
-            self.active_key = None
-            self._save_pool_to_disk()
-            return count
+            return RotationResult(
+                rotated=True,
+                previous_key=prev_active,
+                new_key=new_head.key,
+                new_balance=new_head.balance,
+                removed_count=removed_count,
+                remaining_keys=len(self.pool),
+                updated_files=updated_files,
+                all_exhausted=False,
+            )
