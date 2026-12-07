@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import tempfile
 import time
@@ -12,9 +13,16 @@ from bot import (
     LOCAL_LOGO_PATH,
     NEXCORD_BANNER_URL,
     NEXCORD_LOGO_URL,
+    CaptchalyKeyModal,
     ControlPanelView,
     build_panel_embed,
     create_bot_from_env,
+)
+from captchaly_manager import (
+    CaptchalyConfigManager,
+    _parse_balance_payload,
+    detect_neuraself_dir,
+    mask_api_key,
 )
 from process_manager import (
     DEFAULT_TARGET_COMMAND,
@@ -42,18 +50,140 @@ class TestTerminalBuffer(unittest.TestCase):
             "source venv/bin/activate && pip install rich && python3 neura_setup.py"
         )
         self.assertEqual(DEFAULT_TARGET_COMMAND, expected)
+        self.assertEqual(
+            detect_neuraself_dir(DEFAULT_TARGET_COMMAND),
+            Path("/home/noir/neuraself"),
+        )
+
+
+class TestCaptchalyConfigManager(unittest.IsolatedAsyncioTestCase):
+    async def test_multi_account_settings_sync_and_balance_badges(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            cfg_dir = base / "config"
+            cfg_dir.mkdir(parents=True)
+
+            # Simulate settings.json + multiple settings_<account_id>.json + unrelated json
+            (cfg_dir / "settings.json").write_text(
+                json.dumps(
+                    {
+                        "security": {
+                            "enabled": True,
+                            "captcha_solver": {
+                                "enabled": True,
+                                "service": "Captchaly",
+                                "captchaly_api_key": "",
+                                "twocaptcha_api_key": "keep_2cap_untouched",
+                            },
+                        }
+                    },
+                    indent=4,
+                ),
+                encoding="utf-8",
+            )
+            (cfg_dir / "settings_547904704680689665.json").write_text(
+                json.dumps(
+                    {
+                        "security": {
+                            "enabled": True,
+                            "captcha_solver": {
+                                "enabled": True,
+                                "service": "Captchaly",
+                                "captchaly_api_key": "old_key_0001",
+                            },
+                        },
+                        "stealth": {"human_delay": True},
+                    },
+                    indent=4,
+                ),
+                encoding="utf-8",
+            )
+            # Account file missing captcha_solver sub-dict initially
+            (cfg_dir / "settings_1553693099618730045.json").write_text(
+                json.dumps({"security": {"enabled": True}}, indent=4),
+                encoding="utf-8",
+            )
+            # Unrelated config file must never be touched
+            (cfg_dir / "accounts.json").write_text(
+                json.dumps({"tokens": ["abc"]}), encoding="utf-8"
+            )
+
+            mgr = CaptchalyConfigManager(base)
+            self.assertEqual(mgr.get_current_api_key(), "old_key_0001")
+            self.assertEqual(mgr.format_panel_pill(), "`KEY SET`")
+
+            res = await mgr.update_api_key("cap_live_newkey_9876", verified_balance=0.05)
+            self.assertEqual(res.updated_files, 3)
+            self.assertEqual(res.masked_key, "••••••9876")
+            self.assertEqual(mgr.get_current_api_key(), "cap_live_newkey_9876")
+            self.assertEqual(mgr.format_panel_pill(), "`$0.05 · OK`")
+
+            mgr.last_balance = 0.02
+            self.assertEqual(mgr.format_panel_pill(), "`$0.02 · LOW`")
+
+            # Verify every settings*.json updated cleanly while preserving other keys
+            s_main = json.loads((cfg_dir / "settings.json").read_text())
+            s_acc1 = json.loads((cfg_dir / "settings_547904704680689665.json").read_text())
+            s_acc2 = json.loads((cfg_dir / "settings_1553693099618730045.json").read_text())
+            s_unrelated = json.loads((cfg_dir / "accounts.json").read_text())
+
+            self.assertEqual(
+                s_main["security"]["captcha_solver"]["captchaly_api_key"],
+                "cap_live_newkey_9876",
+            )
+            self.assertEqual(
+                s_main["security"]["captcha_solver"]["service"], "Captchaly"
+            )
+            self.assertEqual(
+                s_main["security"]["captcha_solver"]["twocaptcha_api_key"],
+                "keep_2cap_untouched",
+            )
+            self.assertEqual(
+                s_acc1["security"]["captcha_solver"]["captchaly_api_key"],
+                "cap_live_newkey_9876",
+            )
+            self.assertTrue(s_acc1["stealth"]["human_delay"])
+            self.assertEqual(
+                s_acc2["security"]["captcha_solver"]["captchaly_api_key"],
+                "cap_live_newkey_9876",
+            )
+            self.assertEqual(s_unrelated, {"tokens": ["abc"]})
+
+    def test_generic_api_key_fallback_and_balance_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            cfg_dir = base / "config"
+            cfg_dir.mkdir(parents=True)
+            (cfg_dir / "settings.json").write_text(
+                json.dumps(
+                    {
+                        "security": {
+                            "service": "Captchaly",
+                            "api_key": "generic_cap_5555",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            mgr = CaptchalyConfigManager(base)
+            self.assertEqual(mgr.get_current_api_key(), "generic_cap_5555")
+            self.assertEqual(mask_api_key("generic_cap_5555"), "••••••5555")
+
+        valid, bal, err = _parse_balance_payload('{"balance": 0.05}')
+        self.assertTrue(valid)
+        self.assertAlmostEqual(bal, 0.05)
+        self.assertIsNone(err)
+
+        valid2, bal2, err2 = _parse_balance_payload('{"error": "Invalid API key"}')
+        self.assertFalse(valid2)
+        self.assertIsNone(bal2)
+        self.assertIn("Invalid", err2)
 
 
 class TestVPSProcessManager(unittest.IsolatedAsyncioTestCase):
     async def test_yn_gets_n_and_everything_else_gets_enter_even_in_restricted_docker(
         self,
     ) -> None:
-        """
-        Simulates restricted Docker seccomp (is_pty_waiting_on_stdin -> False) and verifies:
-        - Every y/n prompt (Confirm.ask, rich Panel (y/n), [Y/N], (yes/no)) receives 'n' + Enter
-        - Every other prompt (Press Enter, Prompt.ask default, generic input) receives bare Enter
-        - Stop kills the entire process tree including spawned children
-        """
         repo_venv_activate = (
             Path(__file__).resolve().parent.parent / ".venv" / "bin" / "activate"
         )
@@ -70,42 +200,34 @@ from rich.prompt import Confirm, Prompt
 
 console = Console()
 
-# 1. Rich Confirm WITHOUT default -> must receive 'n' (False)
 if Confirm.ask("1. Reconfigure existing settings?") is not False:
     sys.exit(11)
 
-# 2. Rich Panel with (y/n) inside border and '>' prompt below -> must receive 'n'
 console.print(Panel("Do you want to reset saved account? (y/n)\\nDefault: keep current", title="Setup"))
 ans2 = console.input("> ").strip().lower()
 if ans2 != "n":
     sys.exit(12)
 
-# 3. Standard input (y/n) -> must receive 'n'
 ans3 = input("3. Edit webhook settings? (y/n): ").strip().lower()
 if ans3 != "n":
     sys.exit(13)
 
-# 4. Colored [Y/N] -> must receive 'n'
 ans4 = console.input("[bold cyan]4. Add extra account? [Y/N]: [/bold cyan]").strip().lower()
 if ans4 != "n":
     sys.exit(14)
 
-# 5. Press Enter prompt -> must receive bare Enter ("")
 ans5 = input("5. Press Enter to continue...")
 if ans5 != "":
     sys.exit(15)
 
-# 6. (yes/no) prompt -> must receive 'n'
 ans6 = input("6. Overwrite config? (yes/no): ").strip().lower()
 if ans6 != "n":
     sys.exit(16)
 
-# 7. Generic Rich Prompt with default (no y/n in text) -> must receive bare Enter -> default "mumbai"
 region = Prompt.ask("7. Region", default="mumbai")
 if region != "mumbai":
     sys.exit(17)
 
-# 8. Generic custom prompt without y/n -> must receive bare Enter ("")
 extra = input("8. Optional delay [leave blank]: ")
 if extra != "":
     sys.exit(18)
@@ -201,12 +323,14 @@ while True:
 
 
 class TestDiscordBotComponents(unittest.IsolatedAsyncioTestCase):
-    async def test_bot_views_embeds_and_commands(self) -> None:
+    async def test_bot_views_modals_embeds_and_commands(self) -> None:
         bot = create_bot_from_env(enable_message_content=False)
         try:
             self.assertEqual(bot.manager.auto_yn_value, "n")
             cmd_names = {c.name for c in bot.commands}
-            self.assertTrue({"panel", "start", "stop", "status"}.issubset(cmd_names))
+            self.assertTrue(
+                {"panel", "apikey", "start", "stop", "status"}.issubset(cmd_names)
+            )
 
             view = ControlPanelView(bot)
             self.assertIsNone(view.timeout)
@@ -217,7 +341,12 @@ class TestDiscordBotComponents(unittest.IsolatedAsyncioTestCase):
             ]
             self.assertEqual(
                 custom_ids,
-                ["vps_panel:start", "vps_panel:stop", "vps_panel:restart"],
+                [
+                    "vps_panel:start",
+                    "vps_panel:stop",
+                    "vps_panel:restart",
+                    "vps_panel:apikey",
+                ],
             )
 
             for action_row in view.to_components():
@@ -225,8 +354,11 @@ class TestDiscordBotComponents(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("emoji", component)
                     self.assertTrue(component.get("label"))
 
+            modal = CaptchalyKeyModal(bot)
+            self.assertEqual(modal.title, "Captchaly API Manager")
+
             bot.manager.buffer.feed("SECRET_RAW_TERMINAL_LOG_LINE\r\n")
-            embed = build_panel_embed(bot.manager)
+            embed = build_panel_embed(bot.manager, captchaly=bot.captchaly)
             self.assertEqual(BRAND_NAME, "Nexcord Digital Service")
             self.assertTrue(LOCAL_LOGO_PATH.is_file())
             self.assertTrue(
@@ -241,11 +373,15 @@ class TestDiscordBotComponents(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("neura_setup.py", embed.description)
             self.assertNotIn("SECRET_RAW_TERMINAL_LOG_LINE", embed.description)
             self.assertEqual(len(embed.fields), 6)
+            field_names = [f.name for f in embed.fields]
+            self.assertIn("Captchaly", field_names)
             for field in embed.fields:
                 self.assertLessEqual(len(field.name), 12)
                 self.assertNotIn("\n", field.value)
 
-            reboot_embed = build_panel_embed(bot.manager, restarting=True)
+            reboot_embed = build_panel_embed(
+                bot.manager, captchaly=bot.captchaly, restarting=True
+            )
             self.assertIn("Rebooting", reboot_embed.description)
         finally:
             await bot.close()
