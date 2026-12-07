@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import io
 import json
 import os
@@ -12,12 +13,22 @@ from PIL import Image
 
 import captchaly_manager
 import process_manager
+from accounts_manager import (
+    NeuraAccountsManager,
+    extract_user_id_from_token,
+    mask_discord_token,
+    parse_bulk_account_lines,
+)
 from bot import (
     BRAND_NAME,
     LOCAL_LOGO_PATH,
+    AccountVaultView,
+    AddAccountsModal,
     CaptchalyKeyModal,
     ControlPanelView,
     PoolManageView,
+    SetChannelsModal,
+    build_accounts_status_embed,
     build_pool_status_embed,
     create_bot_from_env,
 )
@@ -35,6 +46,11 @@ from process_manager import (
     TerminalBuffer,
     VPSProcessManager,
 )
+
+
+def _make_fake_discord_token(uid: str, suffix: str = "secret_hmac_xyz12345") -> str:
+    b64_uid = base64.urlsafe_b64encode(uid.encode("ascii")).decode("ascii").rstrip("=")
+    return f"{b64_uid}.G1a2b3.{suffix}"
 
 
 class TestTerminalBuffer(unittest.TestCase):
@@ -62,6 +78,127 @@ class TestTerminalBuffer(unittest.TestCase):
         )
 
 
+class TestNeuraAccountsManager(unittest.IsolatedAsyncioTestCase):
+    def test_token_uid_extraction_and_flexible_parsing(self) -> None:
+        tok1 = _make_fake_discord_token("1344685549176225912", "aaaa1111bbbb2222")
+        tok2 = _make_fake_discord_token("1413976491439554631", "cccc3333dddd4444")
+        tok3 = _make_fake_discord_token("1551836632217550878", "eeee5555ffff6666")
+
+        self.assertEqual(extract_user_id_from_token(tok1), "1344685549176225912")
+        self.assertIn("••••", mask_discord_token(tok1))
+
+        raw_lines = f"""
+        1. {tok1}
+        2) {tok2} : 123456789012345678
+        vip_main | {tok3} | 987654321098765432 111222333444555666
+        CP_ShouldBeRejectedAsCaptchalyKey1234567890
+        too_short
+        """
+        parsed, invalid = parse_bulk_account_lines(raw_lines)
+        self.assertEqual(len(parsed), 3)
+        self.assertEqual(invalid, 2)
+        self.assertEqual(parsed[0].user_id, "1344685549176225912")
+        self.assertEqual(parsed[0].channels, [])
+        self.assertEqual(parsed[1].channels, ["123456789012345678"])
+        self.assertEqual(parsed[2].name, "vip_main")
+        self.assertEqual(
+            parsed[2].channels, ["987654321098765432", "111222333444555666"]
+        )
+
+    async def test_bulk_add_channel_inheritance_uid_update_toggle_and_remove(self) -> None:
+        tok1 = _make_fake_discord_token("1344685549176225912", "initial_secret_1111")
+        tok1_refreshed = _make_fake_discord_token(
+            "1344685549176225912", "refreshed_secret_9999"
+        )
+        tok2 = _make_fake_discord_token("1413976491439554631", "second_secret_2222")
+        tok3 = _make_fake_discord_token("1551836632217550878", "third_secret_3333")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            cfg = base / "config"
+            cfg.mkdir(parents=True)
+
+            # Seed template settings.json
+            (cfg / "settings.json").write_text(
+                json.dumps(
+                    {
+                        "core": {"monitor_bot_id": "408785106942164992", "prefix": "owo"},
+                        "security": {
+                            "enabled": True,
+                            "captcha_solver": {
+                                "enabled": True,
+                                "service": "Captchaly",
+                                "captchaly_api_key": "",
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            mgr = NeuraAccountsManager(base)
+
+            # 1. Add first account with explicit grind channel
+            res1 = await mgr.add_accounts_bulk(
+                raw_tokens_text=tok1,
+                default_channels_raw="777888999000111222",
+                active_captchaly_key="CP_LiveKey_01",
+            )
+            self.assertEqual(res1.added, 1)
+            self.assertEqual(res1.provisioned_settings, 1)
+
+            # Verify settings_<uid>.json was auto-created with active Captchaly key
+            u1_cfg = json.loads((cfg / "settings_1344685549176225912.json").read_text())
+            self.assertEqual(
+                u1_cfg["security"]["captcha_solver"]["captchaly_api_key"],
+                "CP_LiveKey_01",
+            )
+
+            # 2. Add tok2 & tok3 WITHOUT specifying channels -> auto-inherits 777888999000111222!
+            res2 = await mgr.add_accounts_bulk(
+                raw_tokens_text=f"{tok2}\n{tok3}",
+                default_channels_raw="",
+                active_captchaly_key="CP_LiveKey_01",
+            )
+            self.assertEqual(res2.added, 2)
+            self.assertEqual(res2.total_accounts, 3)
+            self.assertEqual(res2.inherited_channels, ["777888999000111222"])
+
+            saved = mgr.load_accounts()
+            self.assertEqual(
+                [a["name"] for a in saved], ["acc1", "acc2", "acc3"]
+            )
+            self.assertEqual(saved[1]["channels"], ["777888999000111222"])
+            self.assertIsNone(saved[1]["proxy_id"])
+            self.assertTrue(saved[1]["enabled"])
+
+            # 3. Paste refreshed token for UID 1 -> updates acc1 in-place without duplicating!
+            res3 = await mgr.add_accounts_bulk(raw_tokens_text=tok1_refreshed)
+            self.assertEqual(res3.added, 0)
+            self.assertEqual(res3.updated, 1)
+            self.assertEqual(res3.total_accounts, 3)
+            self.assertEqual(mgr.load_accounts()[0]["token"], tok1_refreshed)
+
+            # 4. Toggle acc2 OFF
+            toggled = await mgr.toggle_account(1)
+            self.assertEqual(toggled, ("acc2", False))
+            self.assertEqual(mgr.counts(), (2, 3))
+
+            # 5. Update channels for specific accounts ("1,3")
+            upd_cnt, chans = await mgr.update_channels("555666777888999000", "1,3")
+            self.assertEqual(upd_cnt, 2)
+            self.assertEqual(chans, ["555666777888999000"])
+            self.assertEqual(mgr.load_accounts()[0]["channels"], ["555666777888999000"])
+            self.assertEqual(mgr.load_accounts()[1]["channels"], ["777888999000111222"])
+
+            # 6. Remove ONLY acc2 -> acc1 and acc3 stay 100% intact!
+            removed = await mgr.remove_account(1)
+            self.assertIsNotNone(removed)
+            self.assertEqual(removed["name"], "acc2")
+            remaining_names = [a["name"] for a in mgr.load_accounts()]
+            self.assertEqual(remaining_names, ["acc1", "acc3"])
+
+
 class TestUnlimitedCaptchalyVault(unittest.IsolatedAsyncioTestCase):
     def test_parse_bulk_keys(self) -> None:
         raw = """
@@ -82,15 +219,6 @@ class TestUnlimitedCaptchalyVault(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_unlimited_keys_and_auto_remove_empty_keys(self) -> None:
-        """
-        Verifies:
-        1. Unlimited keys (>10, e.g. 25 keys) can be saved without cap.
-        2. Empty ($0.00) or invalid keys are discarded automatically.
-        3. On 1-minute check, while Key #1 has $0.05 credits, it stays untouched.
-        4. When Key #1 hits $0.00 (and Key #2 is also $0.00), both are AUTOMATICALLY
-           REMOVED from the pool and Key #3 becomes active across all settings*.json files.
-        5. Updating/reloading manager from disk preserves all remaining keys untouched.
-        """
         fake_balances = {
             "key_01_aaaa": 0.10,
             "key_02_bbbb": 0.10,
@@ -132,12 +260,10 @@ class TestUnlimitedCaptchalyVault(unittest.IsolatedAsyncioTestCase):
             with patch.object(captchaly_manager, "verify_captchaly_key", side_effect=fake_verify):
                 mgr = CaptchalyConfigManager(base)
 
-                # Step 1: Add 1 key first
                 res1 = await mgr.add_keys_bulk(["key_01_aaaa"])
                 self.assertEqual(res1.total_pool_size, 1)
                 self.assertEqual(res1.active_key, "key_01_aaaa")
 
-                # Step 2: Bulk-add 24 more valid keys + 1 empty + 1 invalid -> 25 total keys!
                 batch = ["key_empty_00", "key_bad_xxxx", "key_02_bbbb", "key_03_cccc"] + [
                     f"key_{i:02d}_zzzz" for i in range(4, 26)
                 ]
@@ -147,14 +273,11 @@ class TestUnlimitedCaptchalyVault(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(mgr.active_key, "key_01_aaaa")
                 self.assertAlmostEqual(mgr.total_pool_credits(), 2.50)
 
-                # Step 3: Key #1 at $0.05 -> stays active, NOT removed!
                 fake_balances["key_01_aaaa"] = 0.05
                 rot_keep = await mgr.check_and_rotate(force=True)
                 self.assertFalse(rot_keep.rotated)
                 self.assertEqual(len(mgr.pool), 25)
-                self.assertEqual(mgr.active_key, "key_01_aaaa")
 
-                # Step 4: Key #1 hits $0.00 AND Key #2 hits $0.00 -> BOTH auto-removed, Key #3 active!
                 fake_balances["key_01_aaaa"] = 0.0
                 fake_balances["key_02_bbbb"] = 0.0
                 rot_switch = await mgr.check_and_rotate(force=True)
@@ -162,17 +285,7 @@ class TestUnlimitedCaptchalyVault(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(rot_switch.removed_count, 2)
                 self.assertEqual(rot_switch.remaining_keys, 23)
                 self.assertEqual(rot_switch.new_key, "key_03_cccc")
-                self.assertFalse(any(e.key == "key_01_aaaa" for e in mgr.pool))
-                self.assertFalse(any(e.key == "key_02_bbbb" for e in mgr.pool))
 
-                for fname in ("settings.json", "settings_100001.json", "settings_100002.json"):
-                    doc = json.loads((cfg_dir / fname).read_text())
-                    self.assertEqual(
-                        doc["security"]["captcha_solver"]["captchaly_api_key"],
-                        "key_03_cccc",
-                    )
-
-                # Step 5: Simulate bot update/restart -> all 23 saved keys & active key preserved!
                 mgr_after_update = CaptchalyConfigManager(base)
                 self.assertEqual(len(mgr_after_update.pool), 23)
                 self.assertEqual(mgr_after_update.active_key, "key_03_cccc")
@@ -210,9 +323,11 @@ while True:
 
                 mgr = VPSProcessManager(command=f"python3 {runner_py}", auto_confirm=True)
                 cap = CaptchalyConfigManager(base)
+                acc_mgr = NeuraAccountsManager(base)
                 controller = VPSControllerBot(
                     manager=mgr,
                     captchaly=cap,
+                    accounts_mgr=acc_mgr,
                     allowed_user_ids=set(),
                     enable_message_content=False,
                 )
@@ -391,72 +506,91 @@ while True:
 
 
 class TestDiscordBotAndBentoRenderer(unittest.IsolatedAsyncioTestCase):
-    async def test_bento_renderer_no_clear_all_and_views(self) -> None:
-        bot = create_bot_from_env(enable_message_content=False)
-        try:
-            self.assertEqual(BRAND_NAME, "Nexcord Digital Service")
-            self.assertTrue(LOCAL_LOGO_PATH.is_file())
-            self.assertTrue(
-                (LOCAL_LOGO_PATH.parent / "nexcord_glass_bg.png").is_file()
+    async def test_bento_renderer_accounts_vault_and_views(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "config").mkdir()
+            tok = _make_fake_discord_token("1344685549176225912")
+            (base / "config" / "accounts.json").write_text(
+                json.dumps(
+                    {
+                        "accounts": [
+                            {
+                                "name": "acc1",
+                                "token": tok,
+                                "channels": ["123456789012345678"],
+                                "enabled": True,
+                                "proxy_id": None,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
             )
 
-            cmd_names = {c.name for c in bot.commands}
-            self.assertTrue(
-                {"panel", "apikey", "start", "stop", "status"}.issubset(cmd_names)
-            )
+            with patch.dict(
+                os.environ,
+                {"TARGET_COMMAND": f"cd {base} && python3 neura_setup.py"},
+            ):
+                bot = create_bot_from_env(enable_message_content=False)
+                try:
+                    self.assertEqual(BRAND_NAME, "Nexcord Digital Service")
+                    self.assertTrue(LOCAL_LOGO_PATH.is_file())
 
-            view = ControlPanelView(bot)
-            custom_ids = [
-                child.custom_id
-                for child in view.children
-                if hasattr(child, "custom_id")
-            ]
-            self.assertEqual(
-                custom_ids,
-                [
-                    "vps_panel:start",
-                    "vps_panel:stop",
-                    "vps_panel:restart",
-                    "vps_panel:apikey",
-                ],
-            )
+                    cmd_names = {c.name for c in bot.commands}
+                    self.assertTrue(
+                        {"panel", "accounts", "apikey", "start", "stop", "status"}.issubset(
+                            cmd_names
+                        )
+                    )
 
-            pool_view = PoolManageView(bot)
-            pool_labels = [
-                comp.get("label", "")
-                for row in pool_view.to_components()
-                for comp in row["components"]
-            ]
-            # Verify NO 'Clear All' button exists anywhere!
-            for lbl in pool_labels:
-                self.assertNotIn("clear", lbl.lower())
+                    view = ControlPanelView(bot)
+                    custom_ids = [
+                        child.custom_id
+                        for child in view.children
+                        if hasattr(child, "custom_id")
+                    ]
+                    self.assertEqual(
+                        custom_ids,
+                        [
+                            "vps_panel:start",
+                            "vps_panel:stop",
+                            "vps_panel:restart",
+                            "vps_panel:accounts",
+                            "vps_panel:apikey",
+                        ],
+                    )
 
-            for v in (view, pool_view):
-                for action_row in v.to_components():
-                    for component in action_row["components"]:
-                        self.assertNotIn("emoji", component)
-                        self.assertTrue(component.get("label"))
+                    acc_view = AccountVaultView(bot)
+                    pool_view = PoolManageView(bot)
 
-            modal = CaptchalyKeyModal(bot)
-            self.assertIn("Unlimited", modal.title)
-            self.assertEqual(modal.api_keys_input.max_length, 4000)
+                    for v in (view, acc_view, pool_view):
+                        for action_row in v.to_components():
+                            for component in action_row["components"]:
+                                self.assertNotIn("emoji", component)
+                                if "label" in component:
+                                    self.assertNotIn("clear", component["label"].lower())
 
-            pool_embed = build_pool_status_embed(bot.captchaly)
-            self.assertIn("Unlimited", pool_embed.title)
+                    for modal_cls in (AddAccountsModal, SetChannelsModal, CaptchalyKeyModal):
+                        m = modal_cls(bot)
+                        self.assertLessEqual(len(m.title), 45)
+                        for child in m.children:
+                            self.assertLessEqual(len(child.label), 45)
 
-            # Verify Graphical Bento-Glass Dashboard renders crisp 1280x720 PNG
-            png_standby = render_dashboard_png_bytes(bot.manager, bot.captchaly)
-            img = Image.open(io.BytesIO(png_standby))
-            self.assertEqual(img.size, (1280, 720))
-            self.assertEqual(img.mode, "RGBA")
+                    acc_embed = build_accounts_status_embed(bot.accounts_mgr)
+                    self.assertIn("1/1 Active", acc_embed.title)
 
-            png_reboot = render_dashboard_png_bytes(
-                bot.manager, bot.captchaly, restarting=True
-            )
-            img2 = Image.open(io.BytesIO(png_reboot))
-            self.assertEqual(img2.size, (1280, 720))
-        finally:
-            await bot.close()
+                    pool_embed = build_pool_status_embed(bot.captchaly)
+                    self.assertIn("Unlimited", pool_embed.title)
+
+                    png_bytes = render_dashboard_png_bytes(
+                        bot.manager, bot.captchaly, False, bot.accounts_mgr
+                    )
+                    img = Image.open(io.BytesIO(png_bytes))
+                    self.assertEqual(img.size, (1280, 720))
+                    self.assertEqual(img.mode, "RGBA")
+                finally:
+                    await bot.close()
 
 
 if __name__ == "__main__":

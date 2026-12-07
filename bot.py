@@ -15,6 +15,11 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
+from accounts_manager import (
+    NeuraAccountsManager,
+    extract_user_id_from_token,
+    mask_discord_token,
+)
 from captchaly_manager import (
     CaptchalyConfigManager,
     RotationResult,
@@ -125,6 +130,69 @@ def build_toast_embed(title: str, description: str, color: int) -> discord.Embed
     return embed
 
 
+def build_accounts_status_embed(
+    accounts_mgr: NeuraAccountsManager,
+    headline_note: Optional[str] = None,
+) -> discord.Embed:
+    accounts = accounts_mgr.load_accounts()
+    total = len(accounts)
+    enabled = sum(1 for a in accounts if a.get("enabled", True))
+    default_chans = accounts_mgr.get_default_channels()
+
+    if total == 0:
+        parts = []
+        if headline_note:
+            parts.append(headline_note)
+        parts.append(
+            "No Discord IDs / Tokens are currently saved in `accounts.json`.\n"
+            "Click **➕ Add IDs / Tokens** below to paste 1 or 20+ account tokens directly from Discord!"
+        )
+        return build_toast_embed(
+            "Nexcord Account Vault  •  0 IDs Saved",
+            "\n\n".join(parts),
+            COLOR_STANDBY,
+        )
+
+    preview_limit = 20
+    rows = []
+    for idx, acc in enumerate(accounts[:preview_limit], start=1):
+        name = str(acc.get("name") or f"acc{idx}")[:11]
+        masked_tok = mask_discord_token(str(acc.get("token", "")))
+        chans = acc.get("channels") or []
+        ch_count = len(chans) if isinstance(chans, list) else 0
+        ch_txt = f"{ch_count} ch" if ch_count > 0 else "no-ch"
+        status_txt = "● ON " if acc.get("enabled", True) else "○ OFF"
+        rows.append(f"#{idx:02d}  {name:<11}  {masked_tok:<12}  {ch_txt:<5}  {status_txt}")
+
+    if total > preview_limit:
+        rows.append(f"...  +{total - preview_limit} more account(s) saved")
+
+    table_block = "```text\n" + "\n".join(rows) + "\n```"
+    chan_preview = (
+        ", ".join(f"`{c}`" for c in default_chans[:3])
+        + (f" *(+{len(default_chans) - 3} more)*" if len(default_chans) > 3 else "")
+        if default_chans
+        else "`Not set yet — click Set Channels`"
+    )
+    summary_line = (
+        f"Saved IDs: **`{enabled} Active / {total} Total`**  ·  "
+        f"Auto-Settings Sync: **`ON`**\n"
+        f"Default Grind Channel(s): {chan_preview}"
+    )
+
+    sections = []
+    if headline_note:
+        sections.append(headline_note)
+    sections.append(summary_line)
+    sections.append(table_block)
+
+    return build_toast_embed(
+        f"Nexcord Account Vault  •  {enabled}/{total} Active ID(s)",
+        "\n\n".join(sections),
+        COLOR_ONLINE,
+    )
+
+
 def build_pool_status_embed(
     captchaly: CaptchalyConfigManager,
     headline_note: Optional[str] = None,
@@ -232,6 +300,53 @@ def build_panel_embed(
     return embed
 
 
+async def _process_bulk_accounts_submission(
+    bot: "VPSControllerBot",
+    raw_tokens: str,
+    default_channels_raw: str = "",
+    name_prefix: str = "acc",
+) -> discord.Embed:
+    res = await bot.accounts_mgr.add_accounts_bulk(
+        raw_tokens_text=raw_tokens,
+        default_channels_raw=default_channels_raw,
+        name_prefix=name_prefix,
+        active_captchaly_key=bot.captchaly.active_key,
+    )
+
+    if res.added == 0 and res.updated == 0:
+        return build_toast_embed(
+            "No Valid Discord Tokens Found",
+            (
+                "Please paste valid Discord account token(s) — one per line.\n"
+                "*(Make sure you paste Account Tokens here, and Captchaly `CP_...` keys in **🔑 API Keys**.)*"
+            ),
+            COLOR_STOPPED,
+        )
+
+    notes = []
+    if res.added > 0:
+        notes.append(f"✅ Added **{res.added}** new Discord ID(s) to `accounts.json`.")
+    if res.updated > 0:
+        notes.append(f"🔁 Updated **{res.updated}** existing Discord ID(s) in-place.")
+    if res.provisioned_settings > 0:
+        notes.append(
+            f"⚙️ Auto-created **{res.provisioned_settings}** personal `settings_<id>.json` config(s) with active Captchaly key."
+        )
+    if res.inherited_channels:
+        notes.append(
+            f"📡 Auto-applied existing grind channel(s): `{', '.join(res.inherited_channels[:2])}`."
+        )
+    if res.skipped_invalid > 0:
+        notes.append(f"⚠️ Skipped **{res.skipped_invalid}** invalid line(s).")
+
+    if bot.manager.is_running:
+        await bot.reload_running_node_for_new_key()
+        notes.append("🔄 **Live Applied**: Cloud node reloaded so all active IDs are now online.")
+
+    await bot.update_active_panel_once()
+    return build_accounts_status_embed(bot.accounts_mgr, headline_note="\n".join(notes))
+
+
 async def _process_bulk_keys_submission(
     bot: "VPSControllerBot", raw_keys: Sequence[str]
 ) -> discord.Embed:
@@ -268,6 +383,281 @@ async def _process_bulk_keys_submission(
 
     await bot.update_active_panel_once()
     return build_pool_status_embed(bot.captchaly, headline_note="\n".join(notes))
+
+
+class AddAccountsModal(discord.ui.Modal, title="Nexcord Account Vault — Add IDs"):
+    def __init__(
+        self,
+        bot: "VPSControllerBot",
+        public_panel_message: Optional[discord.Message] = None,
+    ) -> None:
+        super().__init__()
+        self.bot = bot
+        self.public_panel_message = public_panel_message
+
+        existing_chans = bot.accounts_mgr.get_default_channels()
+        en_cnt, tot_cnt = bot.accounts_mgr.counts()
+
+        tok_placeholder = (
+            f"Saved: {en_cnt}/{tot_cnt} IDs. Paste 1 or 20+ tokens (1 per line)\n"
+            "Or: TOKEN : CHANNEL_ID  |  NAME : TOKEN"
+        )
+        chan_placeholder = (
+            f"Blank = auto-use {existing_chans[0]} (or enter Channel IDs)"
+            if existing_chans
+            else "Paste Grind Channel ID(s) (space separated)"
+        )
+
+        self.tokens_input = discord.ui.TextInput(
+            label="Discord Tokens (1 per line — Unlimited)",
+            placeholder=tok_placeholder[:100],
+            style=discord.TextStyle.paragraph,
+            required=True,
+            min_length=20,
+            max_length=4000,
+        )
+        self.channels_input = discord.ui.TextInput(
+            label="Grind Channel IDs (Optional / Auto-Copy)",
+            placeholder=chan_placeholder[:100],
+            style=discord.TextStyle.short,
+            required=False,
+            max_length=400,
+        )
+        self.prefix_input = discord.ui.TextInput(
+            label="Account Name Prefix (Optional)",
+            placeholder="Default: acc (creates acc1, acc2, ...)",
+            style=discord.TextStyle.short,
+            required=False,
+            max_length=20,
+        )
+        self.add_item(self.tokens_input)
+        self.add_item(self.channels_input)
+        self.add_item(self.prefix_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        embed = await _process_bulk_accounts_submission(
+            self.bot,
+            raw_tokens=self.tokens_input.value,
+            default_channels_raw=self.channels_input.value or "",
+            name_prefix=self.prefix_input.value or "acc",
+        )
+
+        if self.public_panel_message is not None:
+            await self.bot.edit_message_with_dashboard(self.public_panel_message)
+            self.bot.set_active_panel(self.public_panel_message)
+
+        await interaction.followup.send(
+            embed=embed,
+            view=AccountVaultView(self.bot),
+            ephemeral=True,
+        )
+
+
+class SetChannelsModal(discord.ui.Modal, title="Update Grind Channel IDs"):
+    def __init__(self, bot: "VPSControllerBot") -> None:
+        super().__init__()
+        self.bot = bot
+        current = " ".join(bot.accounts_mgr.get_default_channels()[:3])
+
+        self.channels_input = discord.ui.TextInput(
+            label="Grind Channel ID(s) (Space Separated)",
+            placeholder=(f"Current: {current}" if current else "e.g. 123456789012345678")[:100],
+            style=discord.TextStyle.short,
+            required=True,
+            min_length=15,
+            max_length=400,
+        )
+        self.target_input = discord.ui.TextInput(
+            label="Apply To (all, or numbers like 1,3,5)",
+            placeholder="Leave blank or type 'all' to update every saved ID",
+            style=discord.TextStyle.short,
+            required=False,
+            max_length=100,
+        )
+        self.add_item(self.channels_input)
+        self.add_item(self.target_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+
+        updated_cnt, chans = await self.bot.accounts_mgr.update_channels(
+            raw_channels=self.channels_input.value,
+            target_spec=self.target_input.value or "all",
+        )
+        if not chans:
+            await interaction.followup.send(
+                embed=build_toast_embed(
+                    "Invalid Channel ID",
+                    "Please enter valid 17–20 digit Discord Channel ID(s).",
+                    COLOR_STOPPED,
+                ),
+                ephemeral=True,
+            )
+            return
+
+        note = (
+            f"📡 Updated grind channel(s) to `{', '.join(chans)}` across **{updated_cnt}** account(s)."
+        )
+        embed = build_accounts_status_embed(self.bot.accounts_mgr, headline_note=note)
+        await interaction.followup.send(
+            embed=embed,
+            view=AccountVaultView(self.bot),
+            ephemeral=True,
+        )
+
+
+class ToggleAccountSelect(discord.ui.Select):
+    def __init__(self, vault_view: "AccountVaultView", options: list[discord.SelectOption]) -> None:
+        super().__init__(
+            placeholder="⏯️  Enable / Disable a Saved Account...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=1,
+        )
+        self.vault_view = vault_view
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        bot = self.vault_view.bot
+        if not await bot.ensure_authorized(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        idx = int(self.values[0])
+        res = await bot.accounts_mgr.toggle_account(idx)
+        if res is None:
+            note = "⚠️ Could not find that account index."
+        else:
+            acc_name, is_on = res
+            state_str = "ENABLED (● ON)" if is_on else "DISABLED (○ OFF)"
+            note = f"⏯️ Account **`{acc_name}`** is now **{state_str}**. *(Click **🔄 Reload Node** when ready to apply.)*"
+        await bot.update_active_panel_once()
+        new_view = AccountVaultView(bot)
+        embed = build_accounts_status_embed(bot.accounts_mgr, headline_note=note)
+        await interaction.edit_original_response(embed=embed, view=new_view)
+
+
+class RemoveAccountSelect(discord.ui.Select):
+    def __init__(self, vault_view: "AccountVaultView", options: list[discord.SelectOption]) -> None:
+        super().__init__(
+            placeholder="➖  Remove a Specific Dead / Old ID...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=2,
+        )
+        self.vault_view = vault_view
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        bot = self.vault_view.bot
+        if not await bot.ensure_authorized(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        idx = int(self.values[0])
+        removed = await bot.accounts_mgr.remove_account(idx)
+        if removed is None:
+            note = "⚠️ Account was already removed."
+        else:
+            r_name = str(removed.get("name") or f"acc{idx + 1}")
+            r_tok = mask_discord_token(str(removed.get("token", "")))
+            reloaded_txt = ""
+            if bot.manager.is_running:
+                await bot.reload_running_node_for_new_key()
+                reloaded_txt = " & reloaded running node"
+            note = f"➖ Removed **`{r_name}`** (`{r_tok}`){reloaded_txt}. All other IDs remain untouched."
+        await bot.update_active_panel_once()
+        new_view = AccountVaultView(bot)
+        embed = build_accounts_status_embed(bot.accounts_mgr, headline_note=note)
+        await interaction.edit_original_response(embed=embed, view=new_view)
+
+
+class AccountVaultView(discord.ui.View):
+    """
+    Private Account / Token Manager for /home/noir/neuraself/config/accounts.json.
+    Intentionally has NO 'Clear All' button — only targeted single-ID removal!
+    """
+
+    def __init__(self, bot: "VPSControllerBot") -> None:
+        super().__init__(timeout=300)
+        self.bot = bot
+
+        accounts = bot.accounts_mgr.load_accounts()
+        if accounts:
+            toggle_opts: list[discord.SelectOption] = []
+            remove_opts: list[discord.SelectOption] = []
+            for idx, acc in enumerate(accounts[:25]):
+                name = str(acc.get("name") or f"acc{idx + 1}")[:25]
+                masked = mask_discord_token(str(acc.get("token", "")))
+                is_on = bool(acc.get("enabled", True))
+                uid = extract_user_id_from_token(str(acc.get("token", "")))
+                uid_hint = f"ID ..{uid[-5:]}" if uid and len(uid) >= 5 else "Token Saved"
+
+                toggle_opts.append(
+                    discord.SelectOption(
+                        label=f"#{idx + 1:02d} {name} ({'ON' if is_on else 'OFF'})"[:100],
+                        value=str(idx),
+                        description=f"{masked} • {uid_hint} — Click to toggle"[:100],
+                    )
+                )
+                remove_opts.append(
+                    discord.SelectOption(
+                        label=f"Remove #{idx + 1:02d} — {name}"[:100],
+                        value=str(idx),
+                        description=f"{masked} • Removes only this account"[:100],
+                    )
+                )
+
+            self.add_item(ToggleAccountSelect(self, toggle_opts))
+            self.add_item(RemoveAccountSelect(self, remove_opts))
+
+    @discord.ui.button(
+        label="➕  Add IDs / Tokens",
+        style=discord.ButtonStyle.success,
+        row=0,
+    )
+    async def add_accounts_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.send_modal(AddAccountsModal(self.bot))
+
+    @discord.ui.button(
+        label="📡  Set Channels",
+        style=discord.ButtonStyle.secondary,
+        row=0,
+    )
+    async def set_channels_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.send_modal(SetChannelsModal(self.bot))
+
+    @discord.ui.button(
+        label="🔄  Reload Node",
+        style=discord.ButtonStyle.secondary,
+        row=0,
+    )
+    async def reload_node_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        if self.bot.manager.is_running:
+            await self.bot.reload_running_node_for_new_key()
+            note = "🔄 Running cloud node reloaded cleanly with latest saved accounts."
+        else:
+            note = "ℹ️ Cloud node is currently in Standby — press **▶ Start** on `/panel` to launch."
+        await self.bot.update_active_panel_once()
+        embed = build_accounts_status_embed(self.bot.accounts_mgr, headline_note=note)
+        await interaction.edit_original_response(embed=embed, view=AccountVaultView(self.bot))
 
 
 class PoolManageView(discord.ui.View):
@@ -365,8 +755,8 @@ class CaptchalyKeyModal(discord.ui.Modal, title="Captchaly Unlimited API Vault")
 
 class ControlPanelView(discord.ui.View):
     """
-    Minimalist luxury 4-button control bar beneath the Graphical Bento Dashboard:
-    Start, Stop, Restart, API Keys.
+    Minimalist luxury 5-button control bar beneath the Graphical Bento Dashboard:
+    Start, Stop, Restart, Accounts, API Keys.
     Icons stay inside `label` so Discord never rejects button emojis.
     """
 
@@ -498,6 +888,35 @@ class ControlPanelView(discord.ui.View):
             self.bot.set_active_panel(msg)
 
     @discord.ui.button(
+        label="👤  Accounts",
+        style=discord.ButtonStyle.secondary,
+        custom_id="vps_panel:accounts",
+        row=0,
+    )
+    async def accounts_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+
+        _, total_cnt = self.bot.accounts_mgr.counts()
+        if total_cnt == 0:
+            await interaction.response.send_modal(
+                AddAccountsModal(self.bot, public_panel_message=interaction.message)
+            )
+            return
+
+        if interaction.message is not None:
+            self.bot.set_active_panel(interaction.message)
+
+        embed = build_accounts_status_embed(self.bot.accounts_mgr)
+        await interaction.response.send_message(
+            embed=embed,
+            view=AccountVaultView(self.bot),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
         label="🔑  API Keys",
         style=discord.ButtonStyle.secondary,
         custom_id="vps_panel:apikey",
@@ -519,6 +938,7 @@ class VPSControllerBot(commands.Bot):
         *,
         manager: VPSProcessManager,
         captchaly: CaptchalyConfigManager,
+        accounts_mgr: NeuraAccountsManager,
         allowed_user_ids: Set[int],
         auto_channel_id: Optional[int] = None,
         command_prefix: str = "!",
@@ -534,6 +954,7 @@ class VPSControllerBot(commands.Bot):
         )
         self.manager = manager
         self.captchaly = captchaly
+        self.accounts_mgr = accounts_mgr
         self.allowed_user_ids = allowed_user_ids
         self.auto_channel_id = auto_channel_id
         self.active_panel_message: Optional[discord.Message] = None
@@ -559,6 +980,7 @@ class VPSControllerBot(commands.Bot):
             self.manager,
             self.captchaly,
             restarting,
+            self.accounts_mgr,
         )
         return discord.File(io.BytesIO(png_bytes), filename=DASHBOARD_FILENAME)
 
@@ -822,7 +1244,6 @@ class VPSControllerBot(commands.Bot):
     async def on_ready(self) -> None:
         logger.info("Logged in as %s (ID: %s)", self.user, self.user.id if self.user else "?")
 
-        # Refresh balances of existing saved keys without ever clearing/modifying healthy keys
         try:
             rot = await self.captchaly.refresh_all_balances()
             if rot.rotated:
@@ -958,7 +1379,7 @@ class VPSControllerBot(commands.Bot):
 
 
 def register_commands(bot: VPSControllerBot) -> None:
-    """Register Slash (/panel, /apikey, /start, /stop, /status) & Prefix commands."""
+    """Register Slash (/panel, /accounts, /apikey, /start, /stop, /status) & Prefix commands."""
 
     @bot.hybrid_command(
         name="panel",
@@ -978,6 +1399,52 @@ def register_commands(bot: VPSControllerBot) -> None:
             )
             return
         await bot.send_dashboard_panel(ctx)
+
+    @bot.hybrid_command(
+        name="accounts",
+        description="Manage Discord IDs / Tokens, Grind Channels, or add new tokens",
+    )
+    @app_commands.describe(
+        tokens="Optional: paste Discord account token(s) to add immediately, or leave empty to open manager"
+    )
+    async def accounts_cmd(
+        ctx: commands.Context, *, tokens: Optional[str] = None
+    ) -> None:
+        if ctx.interaction is None and tokens:
+            try:
+                await ctx.message.delete()
+            except Exception:
+                pass
+
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await ctx.defer(ephemeral=True)
+
+        if not await bot.is_user_authorized(ctx.author):
+            await ctx.send(
+                embed=build_toast_embed(
+                    "Access Restricted",
+                    "You do not have permission to manage Discord accounts on this node.",
+                    COLOR_STOPPED,
+                ),
+                ephemeral=True,
+            )
+            return
+
+        if not tokens or not tokens.strip():
+            embed = build_accounts_status_embed(bot.accounts_mgr)
+            await ctx.send(
+                embed=embed,
+                view=AccountVaultView(bot),
+                ephemeral=True,
+            )
+            return
+
+        embed = await _process_bulk_accounts_submission(bot, raw_tokens=tokens)
+        await ctx.send(
+            embed=embed,
+            view=AccountVaultView(bot),
+            ephemeral=True,
+        )
 
     @bot.hybrid_command(
         name="apikey",
@@ -1135,15 +1602,18 @@ def create_bot_from_env(enable_message_content: bool = True) -> VPSControllerBot
     raw_channel = os.getenv("CHANNEL_ID", "").strip()
     auto_channel_id = int(raw_channel) if raw_channel.isdigit() else None
 
+    neura_dir = detect_neuraself_dir(target_cmd)
     manager = VPSProcessManager(
         command=target_cmd,
         auto_confirm=auto_confirm,
         auto_yn_value=auto_yn_value,
     )
-    captchaly = CaptchalyConfigManager(base_dir=detect_neuraself_dir(target_cmd))
+    captchaly = CaptchalyConfigManager(base_dir=neura_dir)
+    accounts_mgr = NeuraAccountsManager(base_dir=neura_dir)
     bot = VPSControllerBot(
         manager=manager,
         captchaly=captchaly,
+        accounts_mgr=accounts_mgr,
         allowed_user_ids=allowed_users,
         auto_channel_id=auto_channel_id,
         command_prefix=prefix,
@@ -1168,7 +1638,7 @@ async def run_bot() -> None:
     except discord.PrivilegedIntentsRequired:
         logger.warning(
             "Message Content Intent is disabled in Discord Developer Portal — "
-            "reconnecting in Slash-Command & Button mode (/panel, /apikey, /start, /stop)!"
+            "reconnecting in Slash-Command & Button mode (/panel, /accounts, /apikey, /start, /stop)!"
         )
         fallback_bot = create_bot_from_env(enable_message_content=False)
         async with fallback_bot:
