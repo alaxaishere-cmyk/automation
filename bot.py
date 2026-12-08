@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import io
+import json
 import logging
 import os
 import sys
@@ -20,6 +21,7 @@ from accounts_manager import (
     extract_user_id_from_token,
     mask_discord_token,
 )
+from backup_manager import BackupBundle, create_backup_zip, restore_backup_zip
 from captchaly_manager import (
     CaptchalyConfigManager,
     RotationResult,
@@ -59,6 +61,8 @@ NEXCORD_BANNER_URL = (
 POOL_CHECK_INTERVAL_SEC = 60.0
 # Refresh graphical dashboard image smoothly every 45s while running (instant on state/key change)
 PANEL_IMAGE_REFRESH_SEC = 45.0
+# Periodic Auto-DM Backup check interval (every 6 hours when vault data changes)
+AUTO_BACKUP_INTERVAL_SEC = 6 * 3600.0
 
 # Minimalist Black-Card Luxury Palette (Brushed Champagne Gold, Platinum, Velvet Ruby)
 COLOR_ONLINE = 0xD4AF37      # Brushed Champagne Gold
@@ -130,6 +134,20 @@ def build_toast_embed(title: str, description: str, color: int) -> discord.Embed
     return embed
 
 
+def build_backup_embed(bundle: BackupBundle, auto_dm: bool = False) -> discord.Embed:
+    tag = "Auto-Saved Cloud Snapshot" if auto_dm else "Portable Cloud Migration Snapshot"
+    desc = (
+        f"**{tag}**\n"
+        f"• Discord Accounts: **`{bundle.accounts_enabled}/{bundle.accounts_total} Active IDs`**\n"
+        f"• Captchaly Vault: **`{bundle.captchaly_keys_count} Key(s)`** (`${bundle.captchaly_total_usd:.2f}`)\n"
+        f"• Config & Settings Files: **`{bundle.file_count} File(s)`**\n\n"
+        "**How to Restore on Any New VPS in 5 Seconds:**\n"
+        "1. Run `/restore` and upload this `.zip` file — **OR**\n"
+        "2. Simply **Reply `!restore`** directly to this backup message!"
+    )
+    return build_toast_embed("Nexcord Cloud Backup Ready", desc, COLOR_ONLINE)
+
+
 def build_accounts_status_embed(
     accounts_mgr: NeuraAccountsManager,
     headline_note: Optional[str] = None,
@@ -145,7 +163,7 @@ def build_accounts_status_embed(
             parts.append(headline_note)
         parts.append(
             "No Discord IDs / Tokens are currently saved in `accounts.json`.\n"
-            "Click **➕ Add IDs / Tokens** below to paste 1 or 20+ account tokens directly from Discord!"
+            "Click **➕ Add IDs / Tokens** below to paste 1 or 20+ tokens — or run **`/restore`** if migrating from an old VPS!"
         )
         return build_toast_embed(
             "Nexcord Account Vault  •  0 IDs Saved",
@@ -176,7 +194,7 @@ def build_accounts_status_embed(
     )
     summary_line = (
         f"Saved IDs: **`{enabled} Active / {total} Total`**  ·  "
-        f"Auto-Settings Sync: **`ON`**\n"
+        f"Auto-DM Backup: **`ON`**\n"
         f"Default Grind Channel(s): {chan_preview}"
     )
 
@@ -343,6 +361,7 @@ async def _process_bulk_accounts_submission(
         await bot.reload_running_node_for_new_key()
         notes.append("🔄 **Live Applied**: Cloud node reloaded so all active IDs are now online.")
 
+    bot.schedule_auto_dm_backup()
     await bot.update_active_panel_once()
     return build_accounts_status_embed(bot.accounts_mgr, headline_note="\n".join(notes))
 
@@ -381,6 +400,7 @@ async def _process_bulk_keys_submission(
             f"🔑 Synced active key across **{res.updated_settings_files}** account config file(s)."
         )
 
+    bot.schedule_auto_dm_backup()
     await bot.update_active_panel_once()
     return build_pool_status_embed(bot.captchaly, headline_note="\n".join(notes))
 
@@ -501,6 +521,7 @@ class SetChannelsModal(discord.ui.Modal, title="Update Grind Channel IDs"):
             )
             return
 
+        self.bot.schedule_auto_dm_backup()
         note = (
             f"📡 Updated grind channel(s) to `{', '.join(chans)}` across **{updated_cnt}** account(s)."
         )
@@ -536,6 +557,7 @@ class ToggleAccountSelect(discord.ui.Select):
             acc_name, is_on = res
             state_str = "ENABLED (● ON)" if is_on else "DISABLED (○ OFF)"
             note = f"⏯️ Account **`{acc_name}`** is now **{state_str}**. *(Click **🔄 Reload Node** when ready to apply.)*"
+            bot.schedule_auto_dm_backup()
         await bot.update_active_panel_once()
         new_view = AccountVaultView(bot)
         embed = build_accounts_status_embed(bot.accounts_mgr, headline_note=note)
@@ -570,6 +592,7 @@ class RemoveAccountSelect(discord.ui.Select):
                 await bot.reload_running_node_for_new_key()
                 reloaded_txt = " & reloaded running node"
             note = f"➖ Removed **`{r_name}`** (`{r_tok}`){reloaded_txt}. All other IDs remain untouched."
+            bot.schedule_auto_dm_backup()
         await bot.update_active_panel_once()
         new_view = AccountVaultView(bot)
         embed = build_accounts_status_embed(bot.accounts_mgr, headline_note=note)
@@ -578,7 +601,7 @@ class RemoveAccountSelect(discord.ui.Select):
 
 class AccountVaultView(discord.ui.View):
     """
-    Private Account / Token Manager for /home/noir/neuraself/config/accounts.json.
+    Private Account / Token Manager for accounts.json.
     Intentionally has NO 'Clear All' button — only targeted single-ID removal!
     """
 
@@ -659,6 +682,26 @@ class AccountVaultView(discord.ui.View):
         embed = build_accounts_status_embed(self.bot.accounts_mgr, headline_note=note)
         await interaction.edit_original_response(embed=embed, view=AccountVaultView(self.bot))
 
+    @discord.ui.button(
+        label="☁️  Backup to DM",
+        style=discord.ButtonStyle.secondary,
+        row=0,
+    )
+    async def backup_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        bundle, dm_ok = await self.bot.create_and_send_backup(target_user=interaction.user)
+        dm_note = " & sent to your **Private DM**" if dm_ok else ""
+        await interaction.followup.send(
+            embed=build_backup_embed(bundle),
+            file=discord.File(io.BytesIO(bundle.zip_bytes), filename=bundle.filename),
+            content=f"✅ Portable cloud backup generated{dm_note}!",
+            ephemeral=True,
+        )
+
 
 class PoolManageView(discord.ui.View):
     """
@@ -705,6 +748,25 @@ class PoolManageView(discord.ui.View):
         await self.bot.update_active_panel_once()
         embed = build_pool_status_embed(self.bot.captchaly, headline_note=" ".join(notes))
         await interaction.edit_original_response(embed=embed, view=self)
+
+    @discord.ui.button(
+        label="☁️  Backup to DM",
+        style=discord.ButtonStyle.secondary,
+    )
+    async def backup_vault_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        bundle, dm_ok = await self.bot.create_and_send_backup(target_user=interaction.user)
+        dm_note = " & sent to your **Private DM**" if dm_ok else ""
+        await interaction.followup.send(
+            embed=build_backup_embed(bundle),
+            file=discord.File(io.BytesIO(bundle.zip_bytes), filename=bundle.filename),
+            content=f"✅ Portable cloud backup generated{dm_note}!",
+            ephemeral=True,
+        )
 
 
 class CaptchalyKeyModal(discord.ui.Modal, title="Captchaly Unlimited API Vault"):
@@ -960,11 +1022,44 @@ class VPSControllerBot(commands.Bot):
         self.active_panel_message: Optional[discord.Message] = None
         self._ui_updater_task: Optional[asyncio.Task] = None
         self._pool_watchdog_task: Optional[asyncio.Task] = None
+        self._auto_backup_task: Optional[asyncio.Task] = None
+        self._debounced_backup_task: Optional[asyncio.Task] = None
         self._reload_lock = asyncio.Lock()
         self._synced_once: bool = False
         self._branding_checked: bool = False
         self._exhausted_alerted: bool = False
         self._cached_owner_ids: Set[int] = set()
+        self._known_operator_ids: Set[int] = set()
+        self._backup_meta_file = self.captchaly.base_dir / ".nexcord_backup_meta.json"
+        self._load_backup_meta()
+
+    def _load_backup_meta(self) -> None:
+        self._last_backup_fingerprint: str = ""
+        if not self._backup_meta_file.is_file():
+            return
+        try:
+            doc = json.loads(self._backup_meta_file.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                self._last_backup_fingerprint = str(doc.get("last_fingerprint") or "")
+                for uid in doc.get("operator_ids", []):
+                    if isinstance(uid, int) or (isinstance(uid, str) and uid.isdigit()):
+                        self._known_operator_ids.add(int(uid))
+        except Exception:
+            pass
+
+    def _save_backup_meta(self) -> None:
+        if not self.captchaly.base_dir.exists():
+            return
+        try:
+            payload = {
+                "last_fingerprint": self._last_backup_fingerprint,
+                "operator_ids": sorted(self._known_operator_ids),
+            }
+            self._backup_meta_file.write_text(
+                json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+            )
+        except Exception:
+            pass
 
     def render_embed(self, restarting: bool = False) -> discord.Embed:
         return build_panel_embed(
@@ -1018,6 +1113,89 @@ class VPSControllerBot(commands.Bot):
         except Exception as exc:
             logger.debug("Graphical panel edit fallback/warning: %s", exc)
 
+    async def create_and_send_backup(
+        self,
+        target_user: Optional[discord.abc.User] = None,
+        auto_dm: bool = False,
+        only_if_changed: bool = False,
+    ) -> tuple[BackupBundle, bool]:
+        bundle = await asyncio.to_thread(create_backup_zip, self.captchaly.base_dir)
+        if only_if_changed and bundle.fingerprint == self._last_backup_fingerprint:
+            return bundle, False
+
+        recipients: list[int] = []
+        if target_user is not None:
+            recipients.append(target_user.id)
+        else:
+            for uid in (*self._known_operator_ids, *self.allowed_user_ids, *self._cached_owner_ids):
+                if uid not in recipients:
+                    recipients.append(uid)
+
+        dm_sent = False
+        embed = build_backup_embed(bundle, auto_dm=auto_dm)
+        for uid in recipients[:3]:
+            try:
+                user_obj = self.get_user(uid) or await self.fetch_user(uid)
+                if user_obj is not None:
+                    await user_obj.send(
+                        embed=embed,
+                        file=discord.File(
+                            io.BytesIO(bundle.zip_bytes), filename=bundle.filename
+                        ),
+                    )
+                    dm_sent = True
+            except Exception as exc:
+                logger.debug("Could not send DM backup to %s: %s", uid, exc)
+
+        if dm_sent:
+            self._last_backup_fingerprint = bundle.fingerprint
+            self._save_backup_meta()
+
+        return bundle, dm_sent
+
+    def schedule_auto_dm_backup(self, delay_sec: float = 12.0) -> None:
+        """Send an updated cloud backup to the owner's DM shortly after vault changes."""
+        if not self.is_ready():
+            return
+        if self._debounced_backup_task and not self._debounced_backup_task.done():
+            self._debounced_backup_task.cancel()
+
+        async def _delayed() -> None:
+            try:
+                await asyncio.sleep(delay_sec)
+                await self.create_and_send_backup(auto_dm=True, only_if_changed=True)
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.debug("Auto-DM backup skipped: %s", exc)
+
+        self._debounced_backup_task = asyncio.create_task(_delayed())
+
+    async def apply_restore_zip_bytes(self, zip_bytes: bytes) -> discord.Embed:
+        report = await asyncio.to_thread(
+            restore_backup_zip, self.captchaly.base_dir, zip_bytes
+        )
+        self.captchaly.reload_from_disk()
+        self._exhausted_alerted = False
+
+        reloaded_str = ""
+        if self.manager.is_running:
+            await self.reload_running_node_for_new_key()
+            reloaded_str = "\n🔄 **Running Cloud Node Reloaded Automatically!**"
+        else:
+            reloaded_str = "\n🚀 **Ready**: Open `/panel` and press **▶ Start** to launch all restored IDs!"
+
+        await self.update_active_panel_once()
+
+        desc = (
+            f"All portable vault data has been restored to `{self.captchaly.base_dir}`:\n"
+            f"• Restored Accounts: **`{report.accounts_enabled}/{report.accounts_total} Active IDs`**\n"
+            f"• Restored Captchaly Vault: **`{report.captchaly_keys} Key(s)`**\n"
+            f"• Restored Configs & Data: **`{report.restored_files} File(s)`** (`{report.settings_files}` settings synced)"
+            f"{reloaded_str}"
+        )
+        return build_toast_embed("Nexcord Cloud Restore Complete", desc, COLOR_ONLINE)
+
     async def reload_running_node_for_new_key(self) -> None:
         async with self._reload_lock:
             if not self.manager.is_running:
@@ -1036,6 +1214,7 @@ class VPSControllerBot(commands.Bot):
                 await self.reload_running_node_for_new_key()
                 reloaded = True
 
+            self.schedule_auto_dm_backup(delay_sec=20.0)
             await self.update_active_panel_once()
 
             if self.active_panel_message is not None:
@@ -1072,6 +1251,23 @@ class VPSControllerBot(commands.Bot):
                     await self.active_panel_message.channel.send(embed=alert)
                 except Exception:
                     pass
+
+    async def _auto_backup_loop(self) -> None:
+        """Periodically backs up vault to owner's Private DM whenever data changes."""
+        try:
+            await asyncio.sleep(30.0)
+            while not self.is_closed():
+                _, total_accs = self.accounts_mgr.counts()
+                if total_accs > 0 or len(self.captchaly.pool) > 0:
+                    try:
+                        await self.create_and_send_backup(
+                            auto_dm=True, only_if_changed=True
+                        )
+                    except Exception as exc:
+                        logger.debug("Periodic auto-backup check skipped: %s", exc)
+                await asyncio.sleep(AUTO_BACKUP_INTERVAL_SEC)
+        except asyncio.CancelledError:
+            pass
 
     async def _captchaly_watchdog_loop(self) -> None:
         """
@@ -1202,8 +1398,18 @@ class VPSControllerBot(commands.Bot):
         except Exception as exc:
             logger.debug("Presence update skipped: %s", exc)
 
+    def _record_operator(self, user_id: int) -> None:
+        if user_id not in self._known_operator_ids:
+            self._known_operator_ids.add(user_id)
+            self._save_backup_meta()
+
     async def is_user_authorized(self, user: discord.abc.User) -> bool:
-        if user.id in self.allowed_user_ids or user.id in self._cached_owner_ids:
+        if (
+            user.id in self.allowed_user_ids
+            or user.id in self._cached_owner_ids
+            or user.id in self._known_operator_ids
+        ):
+            self._record_operator(user.id)
             return True
 
         if not self.allowed_user_ids and isinstance(user, discord.Member):
@@ -1212,11 +1418,13 @@ class VPSControllerBot(commands.Bot):
                 or user.guild_permissions.administrator
                 or user.guild_permissions.manage_guild
             ):
+                self._record_operator(user.id)
                 return True
 
         try:
             if await self.is_owner(user):
                 self._cached_owner_ids.add(user.id)
+                self._record_operator(user.id)
                 return True
         except Exception:
             pass
@@ -1240,6 +1448,7 @@ class VPSControllerBot(commands.Bot):
         self.add_view(ControlPanelView(self))
         self._ui_updater_task = asyncio.create_task(self._live_panel_updater())
         self._pool_watchdog_task = asyncio.create_task(self._captchaly_watchdog_loop())
+        self._auto_backup_task = asyncio.create_task(self._auto_backup_loop())
 
     async def on_ready(self) -> None:
         logger.info("Logged in as %s (ID: %s)", self.user, self.user.id if self.user else "?")
@@ -1370,7 +1579,12 @@ class VPSControllerBot(commands.Bot):
             pass
 
     async def close(self) -> None:
-        for task in (self._ui_updater_task, self._pool_watchdog_task):
+        for task in (
+            self._ui_updater_task,
+            self._pool_watchdog_task,
+            self._auto_backup_task,
+            self._debounced_backup_task,
+        ):
             if task and not task.done():
                 task.cancel()
         if self.manager.is_running:
@@ -1379,7 +1593,7 @@ class VPSControllerBot(commands.Bot):
 
 
 def register_commands(bot: VPSControllerBot) -> None:
-    """Register Slash (/panel, /accounts, /apikey, /start, /stop, /status) & Prefix commands."""
+    """Register Slash (/panel, /accounts, /apikey, /backup, /restore, /start, /stop, /status) & Prefix commands."""
 
     @bot.hybrid_command(
         name="panel",
@@ -1497,6 +1711,152 @@ def register_commands(bot: VPSControllerBot) -> None:
             view=PoolManageView(bot),
             ephemeral=True,
         )
+
+    @bot.hybrid_command(
+        name="backup",
+        description="Generate a 1-click portable Cloud Backup (.zip) & send it to your Private DM",
+    )
+    async def backup_cmd(ctx: commands.Context) -> None:
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await ctx.defer(ephemeral=True)
+
+        if not await bot.is_user_authorized(ctx.author):
+            await ctx.send(
+                embed=build_toast_embed(
+                    "Access Restricted",
+                    "You do not have permission to export backups from this node.",
+                    COLOR_STOPPED,
+                ),
+                ephemeral=True,
+            )
+            return
+
+        bundle, dm_ok = await bot.create_and_send_backup(target_user=ctx.author)
+        embed = build_backup_embed(bundle)
+
+        if ctx.interaction is not None:
+            dm_note = " *(Also saved to your Private DM!)*" if dm_ok else ""
+            await ctx.send(
+                content=f"✅ Portable cloud backup ready!{dm_note}",
+                embed=embed,
+                file=discord.File(io.BytesIO(bundle.zip_bytes), filename=bundle.filename),
+                ephemeral=True,
+            )
+        elif isinstance(ctx.channel, discord.DMChannel):
+            await ctx.send(
+                embed=embed,
+                file=discord.File(io.BytesIO(bundle.zip_bytes), filename=bundle.filename),
+            )
+        else:
+            # In public channel via !backup: never drop sensitive zip publicly — send strictly via DM!
+            if dm_ok:
+                await ctx.send(
+                    embed=build_toast_embed(
+                        "Cloud Backup Sent to Private DM",
+                        "For token security, your `nexcord_backup.zip` has been sent to your **Private Discord DM**!",
+                        COLOR_ONLINE,
+                    )
+                )
+            else:
+                await ctx.send(
+                    embed=build_toast_embed(
+                        "DMs Closed — Use `/backup`",
+                        "Could not DM you! Please enable DMs or run the slash command **`/backup`** to download privately.",
+                        COLOR_STOPPED,
+                    )
+                )
+
+    @bot.tree.command(
+        name="restore",
+        description="Restore all IDs, Grind Channels, API Keys & Settings onto a new VPS from backup .zip",
+    )
+    @app_commands.describe(
+        backup_file="Attach your nexcord_backup_*.zip file"
+    )
+    async def restore_slash_cmd(
+        interaction: discord.Interaction, backup_file: discord.Attachment
+    ) -> None:
+        if not await bot.ensure_authorized(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            raw_zip = await backup_file.read()
+            embed = await bot.apply_restore_zip_bytes(raw_zip)
+        except Exception as exc:
+            embed = build_toast_embed(
+                "Restore Failed",
+                f"Could not restore backup archive: `{exc}`",
+                COLOR_STOPPED,
+            )
+
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @bot.command(name="restore")
+    async def restore_prefix_cmd(ctx: commands.Context) -> None:
+        """
+        Zero-download restore: either attach `nexcord_backup.zip` to `!restore`,
+        OR simply Reply `!restore` to any previous backup message (even inside DMs!).
+        """
+        if not await bot.is_user_authorized(ctx.author):
+            return
+
+        attachment: Optional[discord.Attachment] = None
+        if ctx.message.attachments:
+            attachment = ctx.message.attachments[0]
+        elif ctx.message.reference and ctx.message.reference.message_id:
+            ref_msg = ctx.message.reference.resolved
+            if not isinstance(ref_msg, discord.Message):
+                try:
+                    ref_msg = await ctx.channel.fetch_message(
+                        ctx.message.reference.message_id
+                    )
+                except Exception:
+                    ref_msg = None
+            if isinstance(ref_msg, discord.Message) and ref_msg.attachments:
+                attachment = ref_msg.attachments[0]
+
+        if attachment is None:
+            await ctx.send(
+                embed=build_toast_embed(
+                    "No Backup Archive Found",
+                    (
+                        "Either:\n"
+                        "1. **Reply `!restore`** directly to a `nexcord_backup_*.zip` message in your DM, **OR**\n"
+                        "2. Run **`/restore`** and attach your `.zip` backup file!"
+                    ),
+                    COLOR_STANDBY,
+                )
+            )
+            return
+
+        try:
+            raw_zip = await attachment.read()
+        except Exception as exc:
+            await ctx.send(
+                embed=build_toast_embed(
+                    "Download Error", f"Could not read backup attachment: `{exc}`", COLOR_STOPPED
+                )
+            )
+            return
+
+        # Delete user's message in server channels so nobody else can download their tokens zip
+        if ctx.guild is not None and ctx.message.attachments:
+            try:
+                await ctx.message.delete()
+            except Exception:
+                pass
+
+        try:
+            embed = await bot.apply_restore_zip_bytes(raw_zip)
+        except Exception as exc:
+            embed = build_toast_embed(
+                "Restore Failed",
+                f"Could not restore backup archive: `{exc}`",
+                COLOR_STOPPED,
+            )
+
+        await ctx.send(embed=embed)
 
     @bot.hybrid_command(
         name="start",
@@ -1638,7 +1998,7 @@ async def run_bot() -> None:
     except discord.PrivilegedIntentsRequired:
         logger.warning(
             "Message Content Intent is disabled in Discord Developer Portal — "
-            "reconnecting in Slash-Command & Button mode (/panel, /accounts, /apikey, /start, /stop)!"
+            "reconnecting in Slash-Command & Button mode (/panel, /accounts, /apikey, /backup, /restore)!"
         )
         fallback_bot = create_bot_from_env(enable_message_content=False)
         async with fallback_bot:

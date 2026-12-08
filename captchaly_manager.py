@@ -114,19 +114,34 @@ def parse_bulk_keys(raw_text: str) -> List[str]:
     return results
 
 
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def detect_neuraself_dir(target_command: str = "") -> Path:
     env_dir = os.getenv("NEURASELF_DIR", "").strip()
     if env_dir:
         return Path(env_dir).expanduser()
 
+    parsed_path: Optional[Path] = None
     if target_command:
         match = re.search(r"\bcd\s+([^\s&;|]+)", target_command)
         if match:
             raw_path = match.group(1).strip("\"'")
             if raw_path:
-                return Path(raw_path).expanduser()
+                parsed_path = Path(raw_path).expanduser()
+                if _safe_is_dir(parsed_path):
+                    return parsed_path
 
-    return Path("/home/noir/neuraself")
+    for candidate in ("/root/neuraself", "/home/noir/neuraself", "/root/neura-self"):
+        cand_path = Path(candidate)
+        if _safe_is_dir(cand_path):
+            return cand_path
+
+    return parsed_path if parsed_path is not None else Path("/home/noir/neuraself")
 
 
 def detect_min_balance_threshold(base_dir: Path) -> float:
@@ -284,7 +299,13 @@ def _set_nested(data: Dict[str, Any], path: Sequence[str], value: str) -> None:
 
     for svc_key in ("service", "provider", "solver"):
         if svc_key in cur and (cur[svc_key] is None or str(cur[svc_key]).strip() == ""):
-            cur[svc_key] = "captchaly"
+            cur[svc_key] = "Captchaly"
+    if "enabled" in cur and isinstance(cur["enabled"], bool):
+        cur["enabled"] = True
+    if isinstance(data.get("security"), dict) and isinstance(
+        data["security"].get("enabled"), bool
+    ):
+        data["security"]["enabled"] = True
 
 
 def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
@@ -430,6 +451,10 @@ class CaptchalyConfigManager:
         self.active_key: Optional[str] = None
         self.last_checked_at: float = 0.0
         self._lock = asyncio.Lock()
+        self._load_pool_from_disk()
+
+    def reload_from_disk(self) -> None:
+        """Reload pool & active key from disk after a backup restore."""
         self._load_pool_from_disk()
 
     def _is_funded_balance(self, bal: Optional[float]) -> bool:

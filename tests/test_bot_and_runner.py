@@ -19,6 +19,7 @@ from accounts_manager import (
     mask_discord_token,
     parse_bulk_account_lines,
 )
+from backup_manager import create_backup_zip, restore_backup_zip
 from bot import (
     BRAND_NAME,
     LOCAL_LOGO_PATH,
@@ -539,10 +540,20 @@ class TestDiscordBotAndBentoRenderer(unittest.IsolatedAsyncioTestCase):
 
                     cmd_names = {c.name for c in bot.commands}
                     self.assertTrue(
-                        {"panel", "accounts", "apikey", "start", "stop", "status"}.issubset(
-                            cmd_names
-                        )
+                        {
+                            "panel",
+                            "accounts",
+                            "apikey",
+                            "backup",
+                            "restore",
+                            "start",
+                            "stop",
+                            "status",
+                        }.issubset(cmd_names)
                     )
+                    slash_names = {c.name for c in bot.tree.get_commands()}
+                    self.assertIn("restore", slash_names)
+                    self.assertIn("backup", slash_names)
 
                     view = ControlPanelView(bot)
                     custom_ids = [
@@ -589,6 +600,132 @@ class TestDiscordBotAndBentoRenderer(unittest.IsolatedAsyncioTestCase):
                     img = Image.open(io.BytesIO(png_bytes))
                     self.assertEqual(img.size, (1280, 720))
                     self.assertEqual(img.mode, "RGBA")
+                finally:
+                    await bot.close()
+
+
+class TestCloudBackupAndMigration(unittest.IsolatedAsyncioTestCase):
+    async def test_full_old_vps_to_new_vps_backup_and_restore(self) -> None:
+        import zipfile
+
+        tok1 = _make_fake_discord_token("1344685549176225912", "alpha_secret_111")
+        tok2 = _make_fake_discord_token("1413976491439554631", "beta_secret_222")
+
+        with tempfile.TemporaryDirectory() as old_vps_dir, tempfile.TemporaryDirectory() as new_vps_dir:
+            old_base = Path(old_vps_dir)
+            new_base = Path(new_vps_dir)
+
+            (old_base / "config").mkdir(parents=True)
+            (old_base / "data").mkdir(parents=True)
+
+            # Populate Old VPS data: 2 accounts, Captchaly pool, settings, proxies, stats
+            (old_base / ".nexcord_captchaly_pool.json").write_text(
+                json.dumps(
+                    {
+                        "active_key": "CP_ActiveKey_vvhC",
+                        "keys": [
+                            {"key": "CP_ActiveKey_vvhC", "balance": 0.10, "status": "active"},
+                            {"key": "CP_QueuedKey_xyz9", "balance": 0.10, "status": "ready"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (old_base / "config" / "accounts.json").write_text(
+                json.dumps(
+                    {
+                        "accounts": [
+                            {
+                                "name": "acc1",
+                                "token": tok1,
+                                "channels": ["123456789012345678"],
+                                "enabled": True,
+                                "proxy_id": None,
+                            },
+                            {
+                                "name": "acc2",
+                                "token": tok2,
+                                "channels": ["123456789012345678"],
+                                "enabled": True,
+                                "proxy_id": None,
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (old_base / "config" / "settings.json").write_text(
+                json.dumps(
+                    {
+                        "core": {"prefix": "owo"},
+                        "security": {
+                            "enabled": False,
+                            "captcha_solver": {
+                                "enabled": False,
+                                "service": "",
+                                "captchaly_api_key": "",
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (old_base / "data" / "account_stats.json").write_text(
+                json.dumps({"captchas_solved": 42}), encoding="utf-8"
+            )
+
+            # 1. Create backup ZIP from Old VPS
+            bundle = create_backup_zip(old_base)
+            self.assertEqual(bundle.accounts_total, 2)
+            self.assertEqual(bundle.accounts_enabled, 2)
+            self.assertEqual(bundle.captchaly_keys_count, 2)
+            self.assertAlmostEqual(bundle.captchaly_total_usd, 0.20)
+            self.assertTrue(bundle.filename.startswith("nexcord_backup_"))
+
+            # Inject a malicious path-traversal entry to verify Zip-Slip is blocked
+            tampered_buf = io.BytesIO(bundle.zip_bytes)
+            out_buf = io.BytesIO()
+            with zipfile.ZipFile(tampered_buf, "r") as zin, zipfile.ZipFile(
+                out_buf, "w"
+            ) as zout:
+                for item in zin.infolist():
+                    zout.writestr(item, zin.read(item.filename))
+                zout.writestr("../evil_escape.json", '{"hacked": true}')
+
+            # 2. Restore onto completely empty New VPS via bot.apply_restore_zip_bytes
+            with patch.dict(
+                os.environ,
+                {"TARGET_COMMAND": f"cd {new_base} && python3 neura.py"},
+            ):
+                bot = create_bot_from_env(enable_message_content=False)
+                try:
+                    embed = await bot.apply_restore_zip_bytes(out_buf.getvalue())
+                    self.assertIn("Restore Complete", embed.title)
+                    self.assertEqual(bot.accounts_mgr.counts(), (2, 2))
+                    self.assertEqual(len(bot.captchaly.pool), 2)
+                    self.assertEqual(bot.captchaly.active_key, "CP_ActiveKey_vvhC")
+
+                    # Verify Zip-Slip blocked
+                    self.assertFalse((new_base.parent / "evil_escape.json").exists())
+
+                    # Verify solver flags & active key were force-synced in restored settings.json
+                    restored_s = json.loads(
+                        (new_base / "config" / "settings.json").read_text()
+                    )
+                    self.assertTrue(restored_s["security"]["enabled"])
+                    self.assertTrue(
+                        restored_s["security"]["captcha_solver"]["enabled"]
+                    )
+                    self.assertEqual(
+                        restored_s["security"]["captcha_solver"]["captchaly_api_key"],
+                        "CP_ActiveKey_vvhC",
+                    )
+
+                    # Verify data stats also migrated
+                    restored_stats = json.loads(
+                        (new_base / "data" / "account_stats.json").read_text()
+                    )
+                    self.assertEqual(restored_stats["captchas_solved"], 42)
                 finally:
                     await bot.close()
 

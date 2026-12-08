@@ -29,12 +29,48 @@ if [[ ! -f "${ENV_FILE}" && -f "${BACKUP_ENV}" ]]; then
     rm -f "${BACKUP_ENV}"
 fi
 
-echo "[1/3] Installing Python & required packages..."
+echo "[1/4] Installing Python & required system packages..."
 ${SUDO} env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -y
 ${SUDO} env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y \
-    python3 python3-venv python3-pip python3-full procps fonts-dejavu-core
+    git python3 python3-venv python3-pip python3-full procps fonts-dejavu-core
 
-echo "[2/3] Setting up virtual environment & Discord dependencies..."
+echo "[2/4] Detecting or provisioning NeuraSelf engine..."
+DETECTED_NEURA_DIR=""
+for cand in "/root/neuraself" "/home/noir/neuraself" "/root/neura-self"; do
+    if [[ -f "${cand}/neura.py" || -f "${cand}/neura_setup.py" ]]; then
+        DETECTED_NEURA_DIR="${cand}"
+        break
+    fi
+done
+
+if [[ -z "${DETECTED_NEURA_DIR}" ]]; then
+    DETECTED_NEURA_DIR="$(${SUDO} find /root /home -maxdepth 3 \( -name "neura.py" -o -name "neura_setup.py" \) -printf "%h\n" 2>/dev/null | head -n 1 || true)"
+fi
+
+if [[ -z "${DETECTED_NEURA_DIR}" ]]; then
+    if [[ -d "/home/noir" ]]; then
+        DETECTED_NEURA_DIR="/home/noir/neuraself"
+    else
+        DETECTED_NEURA_DIR="/root/neuraself"
+    fi
+    echo "   -> Fresh VPS detected! Auto-cloning NeuraSelf to ${DETECTED_NEURA_DIR}..."
+    ${SUDO} git clone -q https://github.com/routo-loop/neura-self.git "${DETECTED_NEURA_DIR}" || true
+fi
+
+if [[ -d "${DETECTED_NEURA_DIR}" ]]; then
+    echo "   -> NeuraSelf ready at: ${DETECTED_NEURA_DIR}"
+    if [[ ! -x "${DETECTED_NEURA_DIR}/venv/bin/python" ]]; then
+        echo "   -> Preparing NeuraSelf Python venv & dependencies..."
+        ${SUDO} python3 -m venv "${DETECTED_NEURA_DIR}/venv"
+        ${SUDO} "${DETECTED_NEURA_DIR}/venv/bin/pip" install --upgrade pip -q
+        ${SUDO} "${DETECTED_NEURA_DIR}/venv/bin/pip" install rich -q
+        if [[ -f "${DETECTED_NEURA_DIR}/requirements.txt" ]]; then
+            ${SUDO} "${DETECTED_NEURA_DIR}/venv/bin/pip" install -r "${DETECTED_NEURA_DIR}/requirements.txt" -q || true
+        fi
+    fi
+fi
+
+echo "[3/4] Setting up Nexcord controller environment..."
 python3 -m venv "${VENV_DIR}"
 "${VENV_DIR}/bin/pip" install --upgrade pip -q
 "${VENV_DIR}/bin/pip" install -r "${APP_DIR}/requirements.txt" -q
@@ -57,7 +93,6 @@ try:
     with urllib.request.urlopen(req, timeout=8) as resp:
         sys.exit(0 if resp.status == 200 else 1)
 except urllib.error.HTTPError as e:
-    # 401 means token is invalid/reset; other HTTP codes or network hiccups don't invalidate
     sys.exit(1 if e.code == 401 else 0)
 except Exception:
     sys.exit(0)
@@ -97,6 +132,12 @@ else
     echo "------------------------------------------------------------"
 fi
 
+if [[ -f "${DETECTED_NEURA_DIR}/neura.py" ]]; then
+    SMART_TARGET_CMD="cd ${DETECTED_NEURA_DIR} && ( [ -d venv ] || python3 -m venv venv ) && source venv/bin/activate && python3 neura.py"
+else
+    SMART_TARGET_CMD="apt update && apt install -y python3-venv python3-full && cd ${DETECTED_NEURA_DIR} && python3 -m venv venv && source venv/bin/activate && pip install rich && python3 neura_setup.py"
+fi
+
 if [[ ! -f "${ENV_FILE}" ]] || ! grep -q '^TARGET_COMMAND=' "${ENV_FILE}"; then
     cat > "${ENV_FILE}" <<EOF
 DISCORD_BOT_TOKEN=${FINAL_TOKEN}
@@ -105,39 +146,52 @@ CHANNEL_ID=
 COMMAND_PREFIX=!
 AUTO_CONFIRM=true
 AUTO_YN_VALUE=n
-TARGET_COMMAND=apt update && apt install -y python3-venv python3-full && cd /home/noir/neuraself && python3 -m venv venv && source venv/bin/activate && pip install rich && python3 neura_setup.py
+NEURASELF_DIR=${DETECTED_NEURA_DIR}
+TARGET_COMMAND=${SMART_TARGET_CMD}
 EOF
 else
-    # Update token and migrate AUTO_YN_VALUE=n in existing .env
-    "${VENV_DIR}/bin/python" - "${ENV_FILE}" "${FINAL_TOKEN}" <<'PYEOF'
-import pathlib, re, sys
+    "${VENV_DIR}/bin/python" - "${ENV_FILE}" "${FINAL_TOKEN}" "${DETECTED_NEURA_DIR}" "${SMART_TARGET_CMD}" <<'PYEOF'
+import os, pathlib, re, sys
 p = pathlib.Path(sys.argv[1])
 tok = sys.argv[2]
+detected_dir = sys.argv[3]
+smart_cmd = sys.argv[4]
 txt = p.read_text(encoding="utf-8")
+
 if re.search(r"^DISCORD_BOT_TOKEN=", txt, flags=re.M):
     txt = re.sub(r"^DISCORD_BOT_TOKEN=.*$", f"DISCORD_BOT_TOKEN={tok}", txt, flags=re.M)
 else:
     txt = f"DISCORD_BOT_TOKEN={tok}\n" + txt
+
 txt = re.sub(r"^AUTO_YES_VALUE=.*\n?", "", txt, flags=re.M)
 if re.search(r"^AUTO_YN_VALUE=", txt, flags=re.M):
     txt = re.sub(r"^AUTO_YN_VALUE=.*$", "AUTO_YN_VALUE=n", txt, flags=re.M)
 else:
     txt = txt.rstrip("\n") + "\nAUTO_YN_VALUE=n\n"
+
+# Heal TARGET_COMMAND automatically if its `cd <dir>` points to a missing directory
+m = re.search(r"^TARGET_COMMAND=(.*)$", txt, flags=re.M)
+if m:
+    cd_m = re.search(r"\bcd\s+([^\s&;|]+)", m.group(1))
+    if cd_m and not os.path.isdir(cd_m.group(1).strip("\"'")) and os.path.isdir(detected_dir):
+        txt = re.sub(r"^TARGET_COMMAND=.*$", f"TARGET_COMMAND={smart_cmd}", txt, flags=re.M)
+
+if not re.search(r"^NEURASELF_DIR=", txt, flags=re.M) and os.path.isdir(detected_dir):
+    txt = txt.rstrip("\n") + f"\nNEURASELF_DIR={detected_dir}\n"
+
 p.write_text(txt, encoding="utf-8")
 PYEOF
 fi
 chmod 600 "${ENV_FILE}"
 
-echo "[3/3] Stopping any old bot instances & starting fresh in background..."
-# Stop any previous running instances so duplicate bots never conflict on Discord
+echo "[4/4] Stopping any old bot instances & starting fresh in background..."
 if [[ -f "${APP_DIR}/bot.pid" ]]; then
     OLD_PID="$(cat "${APP_DIR}/bot.pid" || true)"
     if [[ -n "${OLD_PID}" ]]; then
         ${SUDO} kill -9 "${OLD_PID}" >/dev/null 2>&1 || true
     fi
 fi
-${SUDO} pkill -9 -f "python.*/bot\.py" >/dev/null 2>&1 || true
-${SUDO} pkill -9 -f "neura_setup\.py" >/dev/null 2>&1 || true
+${SUDO} pkill -9 -f "python.*/[b]ot\.py" >/dev/null 2>&1 || true
 
 if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
     SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
@@ -170,12 +224,11 @@ EOF
     echo "============================================================"
     echo " ✦ Nexcord Digital Service — Live & Running (24/7)!        "
     echo "============================================================"
-    echo " Discord Commands : /panel  |  /apikey  |  /start  |  /stop"
+    echo " Discord Commands : /panel | /accounts | /apikey | /backup | /restore"
     echo " Mention Shortcut : @Nexcord Digital Service               "
     echo " Check Bot Logs   : ${SUDO:+$SUDO }journalctl -u ${SERVICE_NAME} -f"
     echo "============================================================"
 else
-    # Container VPS without systemd (Docker / LXC / sshx)
     rm -f "${APP_DIR}/bot.log"
     ${SUDO} bash -c "cd '${APP_DIR}' && nohup '${VENV_DIR}/bin/python' '${APP_DIR}/bot.py' > '${APP_DIR}/bot.log' 2>&1 < /dev/null & echo \$! > '${APP_DIR}/bot.pid'"
     sleep 4
@@ -189,7 +242,7 @@ else
     echo "============================================================"
     echo " ✦ Nexcord Digital Service — Live & Running in Background! "
     echo "============================================================"
-    echo " Discord Commands : /panel  |  /apikey  |  /start  |  /stop"
+    echo " Discord Commands : /panel | /accounts | /apikey | /backup | /restore"
     echo " Mention Shortcut : @Nexcord Digital Service               "
     echo " Check Bot Logs   : tail -f ${APP_DIR}/bot.log"
     echo "============================================================"
