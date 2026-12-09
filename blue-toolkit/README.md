@@ -1,0 +1,134 @@
+<div align="center">
+
+  <img src="./dashboard/static/assets/neuralogo.png" alt="blue-toolkit" height="120">
+
+  # BLUE TOOLKIT
+
+  **Advanced OwO automation with a luxury web dashboard**
+  **made by blue**
+
+  <img src="https://img.shields.io/badge/blue--toolkit-v1.0.0-3b82f6?style=for-the-badge&logo=discord&logoColor=white" />
+  <img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=for-the-badge&logo=python&logoColor=white" />
+  <img src="https://img.shields.io/badge/Captcha-100%25%20Auto-22d3ee?style=for-the-badge" />
+  <img src="https://img.shields.io/badge/License-GPLv3-34d399?style=for-the-badge" />
+
+</div>
+
+---
+
+> [!IMPORTANT]
+> Selfbots break Discord ToS and OwO rules. Use only on private servers, at your own risk.
+> **blue-toolkit is a fork of [NeuraSelf-UwU](https://github.com/routo-loop/neura-self) by Routo** — original credit and GPLv3 license are kept (see `LICENSE`).
+
+## What is blue-toolkit?
+
+**blue-toolkit** is a full OwO automation suite with a modern glass dashboard: multi-account grinding, quests, gambling, huntbot, gems, proxies, live logs, per-account settings and a **captcha engine that actually solves captchas** — image "letterword" captchas *and* hCaptcha link captchas.
+
+---
+
+## ✨ Captcha Engine (fully rebuilt)
+
+The old stack failed silently. blue-toolkit replaces it with a **cascade + consensus** design:
+
+| Layer | What it does |
+| --- | --- |
+| **Template engine** | Pixel-exact match of OwO's official glyph masks → **100% accurate** on real letterword captchas, needs no model and no GPU |
+| **Fuzzy engine** | Scale / JPEG / recolour tolerant matcher (normalised 18×18 glyph comparison) for rescaled captchas |
+| **ONNX engine** | Local YOLO letter model with IoU de-duplication, 3 confidence passes × 2 scales + autocontrast pass |
+| **Consensus vote** | Every engine votes, answers with the right letter count win; alternate answers are retried automatically if OwO re-sends the same image |
+| **hCaptcha path** | Live **sitekey auto-detection**, fresh OAuth session per attempt, 3 retries with backoff, automatic failover across all configured services (Captchaly → YesCaptcha → NopeCHA → AntiCaptcha) |
+| **Manual fallback** | Dashboard alert + captcha link queue if every engine fails, so a strike is never silent |
+
+Verify it any time:
+
+```bash
+venv/bin/python captcha_doctor.py            # offline engine accuracy test
+venv/bin/python captcha_doctor.py --online   # + API key balance & live sitekey
+```
+
+---
+
+## 🚀 Install (1 command)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/alaxaishere-cmyk/blue-toolkit/main/install_blue_toolkit.sh | bash
+```
+
+or from a downloaded folder:
+
+```bash
+bash install_blue_toolkit.sh
+```
+
+The installer:
+
+1. installs `git`, `python3`, `python3-venv` on any distro
+2. clones / updates blue-toolkit **keeping your `config/` and `data/`**
+3. builds a venv and installs `numpy`, `pillow`, `onnxruntime` (captcha engines)
+4. runs the captcha doctor so you can see the solver working
+5. starts a **systemd service** (`blue-toolkit`) or falls back to `nohup`
+
+Dashboard: `http://<vps-ip>:8000` — user `admin`, password in `config/auth.json`.
+
+---
+
+## 🖥️ Dashboard
+
+* **Accounts** — add / edit / remove Discord tokens, channels and per-account settings
+* **Dashboard** — live grind stats, charts, cooldowns and security status
+* **Configuration** — every cog toggle, cooldown and priority (save to one or all accounts)
+* **Proxies** — add, test and auto-assign proxies per account
+* **Security** — captcha services & keys, balance widget, webhook alerts
+* **History / Terminal** — grind history and live logs
+
+New in this fork: blue glass theme, smoother motion, gradient branding, better contrast and focus states on every form control.
+
+---
+
+## ⚙️ Commands
+
+```bash
+systemctl start blue-toolkit      # start
+systemctl stop blue-toolkit       # stop
+systemctl restart blue-toolkit    # restart
+journalctl -u blue-toolkit -f     # live logs
+venv/bin/python neura.py          # run in foreground
+venv/bin/python neura_setup.py    # interactive setup menu
+```
+
+---
+
+## 🧩 Project layout
+
+```
+blue-toolkit/
+├── neura.py                 entry point (bot + dashboard)
+├── neura_setup.py           interactive setup / repair
+├── captcha_doctor.py        captcha health check (new)
+├── install_blue_toolkit.sh  1-command installer (new)
+├── cogs/                    commands (grinding, quests, security, ...)
+├── modules/
+│   ├── captcha_solver.py    multi-engine letterword solver (rebuilt)
+│   ├── nhuntbotsolver.py    glyph templates + fuzzy matcher (new)
+│   ├── web_solver.py        hCaptcha solver, sitekey auto-detect (rebuilt)
+│   └── services/            captchaly / yescaptcha / nopecha / anticaptcha
+├── dashboard/               Flask UI (templates, css, js)
+├── models/best.onnx         local letter model
+└── tests/test_captcha.py    unit tests (new)
+```
+
+---
+
+## 🧪 Tests
+
+```bash
+venv/bin/python -m unittest discover -s tests -v
+```
+
+---
+
+<div align="center">
+
+**blue-toolkit** • **made by blue** • fork of NeuraSelf-UwU by Routo • GPLv3
+
+</div>

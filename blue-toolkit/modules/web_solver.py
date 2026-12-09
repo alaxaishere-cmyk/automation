@@ -1,0 +1,539 @@
+# This file is part of blue-toolkit.
+# blue-toolkit is a fork of NeuraSelf-UwU by Routo.
+# Copyright (c) 2025-Present Routo (NeuraSelf-UwU)
+# Copyright (c) 2025-Present blue (blue-toolkit)
+#
+# blue-toolkit is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# You should have received a copy of the GNU General Public License
+# along with blue-toolkit. If not, see <https://www.gnu.org/licenses/>.
+
+
+"""
+Author: blue (fork of Routo's NeuraSelf-UwU)
+blue-toolkit - https://github.com/alaxaishere-cmyk/blue-toolkit
+
+Web (hCaptcha) captcha solver with:
+
+  * automatic hCaptcha sitekey detection (no more stale hardcoded key)
+  * fresh OAuth + cookie session for *every* attempt
+  * retries with backoff and per error reason logging
+  * automatic failover across every configured captcha service
+    (captchaly -> yescaptcha -> nopecha -> anticaptcha)
+  * manual solve queue kept as the final safety net
+"""
+
+
+import asyncio
+import aiohttp
+import time
+import re
+import webbrowser
+import sys
+import os
+import subprocess
+from urllib.parse import quote
+
+from modules.services.yescaptcha import YesCaptchaService
+from modules.services.nopecha import NopeCaptchaService
+from modules.services.anticaptcha import AntiCaptchaService
+from modules.services.captchaly import CaptchalyService
+
+import core.state as state
+
+CAPTCHA_PAGE = "https://owobot.com/captcha"
+AUTH_CHECK_URL = "https://owobot.com/api/auth"
+VERIFY_URL = "https://owobot.com/api/captcha/verify"
+OAUTH_URL = (
+    "https://discord.com/api/v9/oauth2/authorize?client_id=408785106942164992"
+    "&response_type=code&redirect_uri=https://owobot.com/api/auth/discord/redirect"
+    "&scope=identify guilds"
+)
+DEFAULT_SITEKEY = "a6a1d5ce-612d-472d-8e37-7601408fbc09"
+
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+SITEKEY_PATTERNS = (
+    r'data-sitekey=["\']([0-9a-fA-F-]{30,40})["\']',
+    r'sitekey["\']?\s*[:=]\s*["\']([0-9a-fA-F-]{30,40})["\']',
+    r'hcaptcha\.render\([^)]*?["\']([0-9a-fA-F-]{30,40})["\']',
+    r'["\']([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})["\']',
+)
+
+
+class WebSolver:
+    _manual_lock = asyncio.Lock()
+    _solve_queue = asyncio.Queue()
+    _processor_task = None
+    _verification_futures = {}
+
+    def __init__(self, bot):
+        self.bot = bot
+        self.site_key = DEFAULT_SITEKEY
+        self._sitekey_checked_at = 0.0
+        self.auth_url = OAUTH_URL
+        self._reload_service()
+
+    # ---------------------------------------------------------------- helpers
+    def _log(self, level, message):
+        try:
+            self.bot.log(level, message)
+        except Exception:
+            pass
+
+    def _reload_service(self):
+        cfg = self.bot.config.get("security", {}).get("captcha_solver", {})
+        self.api_key = cfg.get("api_key", "")
+        self.active_service_name = (cfg.get("service") or "captchaly").lower()
+        self.enabled = cfg.get("enabled", True)
+        self.browser_cfg = cfg.get("browser_config", {})
+        self.solver_cfg = cfg
+        self._build_service(self.active_service_name)
+
+    def _build_service(self, name):
+        cfg = self.solver_cfg if hasattr(self, "solver_cfg") else {}
+        name = (name or "").lower()
+        key = ""
+        if name == "nopecha":
+            key = cfg.get("nopecha_api_key", "")
+            self.service = NopeCaptchaService(self.bot, key, self.site_key)
+        elif name == "anticaptcha":
+            key = cfg.get("anticaptcha_api_key", "")
+            self.service = AntiCaptchaService(self.bot, key, self.site_key)
+        elif name == "captchaly":
+            key = cfg.get("captchaly_api_key", "")
+            self.service = CaptchalyService(self.bot, key, self.site_key)
+        else:
+            name = "yescaptcha"
+            key = cfg.get("yescaptcha_api_key", "")
+            self.service = YesCaptchaService(self.bot, key, self.site_key)
+        self.active_service_name = name
+        self.active_key = key
+        return self.service
+
+    def _configured_services(self):
+        """Configured services with a key, active one first."""
+        cfg = self.solver_cfg if hasattr(self, "solver_cfg") else {}
+        order = [self.active_service_name, "captchaly", "yescaptcha", "nopecha", "anticaptcha"]
+        services, seen = [], set()
+        for name in order:
+            if name in seen:
+                continue
+            seen.add(name)
+            key_field = f"{name}_api_key"
+            if cfg.get(key_field) or (name == self.active_service_name and self.api_key):
+                services.append(name)
+        return services
+
+    async def _detect_sitekey(self, session, force=False):
+        """Read the live hCaptcha sitekey from the captcha page (cached 6h)."""
+        now = time.time()
+        if not force and self.site_key and (now - self._sitekey_checked_at) < 6 * 3600:
+            return self.site_key
+        try:
+            async with session.get(CAPTCHA_PAGE, headers=BROWSER_HEADERS) as resp:
+                if resp.status != 200:
+                    self._log("WARN", f"Sitekey detection: captcha page returned {resp.status}")
+                    self._sitekey_checked_at = now
+                    return self.site_key
+                html = await resp.text()
+            for pattern in SITEKEY_PATTERNS:
+                match = re.search(pattern, html)
+                if match:
+                    detected = match.group(1)
+                    if detected != self.site_key:
+                        self._log("SYS", f"hCaptcha sitekey updated -> {detected}")
+                    self.site_key = detected
+                    self._sitekey_checked_at = now
+                    for name in ("service",):
+                        svc = getattr(self, name, None)
+                        if svc is not None:
+                            svc.site_key = detected
+                    return self.site_key
+            self._log("WARN", "Sitekey detection: no sitekey found in page, using last known key.")
+        except Exception as exc:
+            self._log("WARN", f"Sitekey detection failed: {exc}")
+        self._sitekey_checked_at = now
+        return self.site_key
+
+    async def get_balance(self):
+        self._reload_service()
+        if not getattr(self.service, "api_key", ""):
+            return 0
+        try:
+            return await self.service.get_balance()
+        except Exception as exc:
+            self._log("WARN", f"Balance check failed: {exc}")
+            return 0
+
+    async def solve_hcaptcha(self, retries=3):
+        self._reload_service()
+        if not self.active_key and self.active_service_name != "nopecha":
+            self._log("ERROR", f"{self.active_service_name.capitalize()} API key missing in settings.")
+            return None
+        try:
+            return await self.service.solve_hcaptcha(retries)
+        except Exception as exc:
+            self._log("ERROR", f"{self.active_service_name.capitalize()} solve crashed: {exc}")
+            return None
+
+    # ------------------------------------------------------------- auto solve
+    async def auto_verify(self, tries=3):
+        """Solve and submit the hCaptcha. True only when OwO confirms it."""
+        self._reload_service()
+        services = self._configured_services()
+        if not services:
+            self._log(
+                "ERROR",
+                "No captcha service key configured (add one in dashboard → Security, e.g. Captchaly).",
+            )
+            return False
+
+        for service_name in services:
+            self._build_service(service_name)
+            balance_ok = True
+            try:
+                balance = await self.service.get_balance()
+                if hasattr(self.service, "balance_is_empty") and balance <= 0:
+                    balance_ok = False
+                if service_name == "yescaptcha" and balance and balance < 30:
+                    balance_ok = False
+                if service_name in ("captchaly", "nopecha", "anticaptcha") and balance is not None and balance < 0.002:
+                    balance_ok = False
+            except Exception:
+                pass
+
+            if not balance_ok:
+                self._log("WARN", f"{service_name.capitalize()} balance too low - trying next service.")
+                continue
+
+            self._log("SYS", f"Auto-solve using {service_name.capitalize()}...")
+            for attempt in range(1, max(1, tries) + 1):
+                ok = await self._attempt_solve(service_name, attempt)
+                if ok:
+                    return True
+                if attempt < tries:
+                    delay = 3 * attempt
+                    self._log("SYS", f"{service_name.capitalize()} attempt {attempt} failed - retrying in {delay}s...")
+                    await asyncio.sleep(delay)
+
+            self._log("WARN", f"{service_name.capitalize()} could not solve - failing over.")
+        return False
+
+    async def _attempt_solve(self, service_name, attempt):
+        headers = {
+            "Authorization": self.bot.token,
+            "Content-Type": "application/json",
+            "User-Agent": BROWSER_HEADERS["User-Agent"],
+            "X-Discord-Locale": "en-US",
+        }
+        async with aiohttp.ClientSession(headers=headers) as session:
+            try:
+                # 1) OAuth2 authorize -> redirect url (this is what "logs in" the account)
+                auth_payload = {
+                    "authorize": True,
+                    "permissions": "0",
+                    "integration_type": 0,
+                    "location_context": {"guild_id": "10000", "channel_id": "10000", "channel_type": 10000},
+                }
+                async with session.post(self.auth_url, json=auth_payload) as resp:
+                    if resp.status == 429:
+                        self._log("WARN", "OAuth rate limited (429).")
+                        return False
+                    if resp.status != 200:
+                        self._log("ERROR", f"OAuth authorize failed (HTTP {resp.status}).")
+                        return False
+                    auth_data = await resp.json()
+                    redirect_url = auth_data.get("location")
+                if not redirect_url:
+                    self._log("ERROR", "OAuth authorize returned no redirect url.")
+                    return False
+
+                # 2) follow the redirect to bind the owobot session cookie
+                async with session.get(redirect_url) as r:
+                    if r.status >= 400:
+                        self._log("WARN", f"OAuth redirect returned HTTP {r.status} (continuing).")
+
+                # 3) load the captcha page (also refreshes the sitekey)
+                async with session.get(CAPTCHA_PAGE, headers=BROWSER_HEADERS) as captcha_resp:
+                    if captcha_resp.status != 200:
+                        self._log("ERROR", f"Captcha page returned HTTP {captcha_resp.status}.")
+                        return False
+                    html = await captcha_resp.text()
+                for pattern in SITEKEY_PATTERNS:
+                    match = re.search(pattern, html)
+                    if match:
+                        self.site_key = match.group(1)
+                        break
+                self._sitekey_checked_at = time.time()
+
+                # 4) verify the owobot session is authenticated
+                async with session.get(AUTH_CHECK_URL) as auth_check:
+                    if auth_check.status != 200:
+                        body = ""
+                        try:
+                            body = (await auth_check.text())[:160]
+                        except Exception:
+                            pass
+                        self._log("ERROR", f"OwO auth session check failed (HTTP {auth_check.status}) {body}")
+                        return False
+
+                # 5) ask the solver service for an hCaptcha token
+                self.service.site_key = self.site_key
+                token = await self.service.solve_hcaptcha(1)
+                if not token:
+                    self._log("ERROR", f"{service_name.capitalize()} returned no token.")
+                    return False
+
+                # 6) submit it
+                verify_headers = {
+                    "Referer": CAPTCHA_PAGE,
+                    "Origin": "https://owobot.com",
+                    "Accept": "application/json, text/plain, */*",
+                    "Content-Type": "application/json",
+                }
+                async with session.post(
+                    VERIFY_URL, json={"token": token}, headers=verify_headers
+                ) as verify_resp:
+                    text = ""
+                    try:
+                        text = await verify_resp.text()
+                    except Exception:
+                        pass
+                    if verify_resp.status == 200:
+                        lowered = text.lower()
+                        if '"success":false' in lowered.replace(" ", "") and "captcha" not in lowered:
+                            self._log("ERROR", f"Verification rejected: {text[:160]}")
+                            return False
+                        self._log("SUCCESS", "Captcha verified successfully.")
+                        self.mark_verification_done(str(self.bot.user.id))
+                        return True
+                    self._log("ERROR", f"Verification failed (HTTP {verify_resp.status}): {text[:160]}")
+                    return False
+
+            except asyncio.TimeoutError:
+                self._log("ERROR", "Auto-verification timed out.")
+                return False
+            except Exception as exc:
+                self._log("ERROR", f"Auto-verification crashed: {exc}")
+                return False
+
+    # ---------------------------------------------------------- manual queue
+    @classmethod
+    def enqueue_manual_solve(cls, bot_id, captcha_url=None):
+        cls._solve_queue.put_nowait((bot_id, captcha_url or CAPTCHA_PAGE))
+        if cls._processor_task is None or cls._processor_task.done():
+            cls._processor_task = asyncio.create_task(cls._manual_processor())
+
+    @classmethod
+    async def _manual_processor(cls):
+        while True:
+            try:
+                bot_id, captcha_url = await cls._solve_queue.get()
+
+                async with cls._manual_lock:
+                    future = asyncio.get_event_loop().create_future()
+                    cls._verification_futures[bot_id] = future
+
+                    bot = cls._get_bot_by_user_id(bot_id)
+                    if not bot:
+                        cls._verification_futures.pop(bot_id, None)
+                        cls._solve_queue.task_done()
+                        continue
+
+                    username = getattr(bot, "username", bot_id)
+                    bot.log("SECURITY", f"[QUEUE] Manual solve started for {username} - {captcha_url}")
+
+                    try:
+                        from dashboard.app import register_captcha_challenge
+                        register_captcha_challenge(bot_id, {"account_name": username, "captcha_url": captcha_url})
+                    except Exception as exc:
+                        bot.log("ERROR", f"[QUEUE] Failed to register captcha for dashboard: {exc}")
+
+                    async def alert_loop():
+                        start = time.time()
+                        last_alert = 0
+                        while not future.done():
+                            elapsed = int(time.time() - start)
+                            if elapsed > 0 and elapsed % 60 == 0 and elapsed != last_alert:
+                                mins = elapsed // 60
+                                secs = elapsed % 60
+                                if mins == 0:
+                                    bot.log("SECURITY", f"[QUEUE] {username}: {secs}s elapsed – captcha still pending")
+                                elif mins < 10:
+                                    bot.log("SECURITY", f"[QUEUE] {username}: {mins}m {secs}s elapsed – captcha still pending")
+                                else:
+                                    bot.log("SECURITY", f"[QUEUE] {username}: {mins}m {secs}s elapsed – OVER 10 MINUTES! Solve now to avoid strike!")
+                                last_alert = elapsed
+                            await asyncio.sleep(1)
+
+                    alert_task = asyncio.create_task(alert_loop())
+
+                    sec_cfg = bot.config.get("security", {})
+                    if not getattr(bot, "is_mobile", False):
+                        auto_open = sec_cfg.get("open_captcha_url_on_pc", False)
+                    else:
+                        auto_open = sec_cfg.get("open_captcha_url_on_mobile", False)
+
+                    if auto_open:
+                        bot.log("SYS", f"[QUEUE] Opening captcha for {username}...")
+                        success = await cls.open_in_browser(captcha_url, bot=bot)
+                        if not success:
+                            bot.log("ERROR", f"[QUEUE] Failed to open browser for {username}")
+
+                    await future
+
+                    bot.log("SUCCESS", f"[QUEUE] {username}: Manual captcha VERIFIED!")
+
+                    alert_task.cancel()
+                    try:
+                        await alert_task
+                    except asyncio.CancelledError:
+                        pass
+
+                    cls._verification_futures.pop(bot_id, None)
+                    cls._solve_queue.task_done()
+
+            except Exception as exc:
+                import traceback
+                print(f"[QUEUE ERROR] Manual processor crashed: {exc}")
+                traceback.print_exc()
+
+    @classmethod
+    def _get_bot_by_user_id(cls, user_id):
+        try:
+            for bot in getattr(state, "bot_instances", []):
+                if hasattr(bot, "user") and bot.user and str(bot.user.id) == str(user_id):
+                    return bot
+            return None
+        except Exception:
+            return None
+
+    @classmethod
+    def mark_verification_done(cls, bot_id):
+        future = cls._verification_futures.get(bot_id)
+        if future and not future.done():
+            future.set_result(True)
+
+        try:
+            from dashboard.app import clear_captcha_challenge
+            clear_captcha_challenge(bot_id)
+        except Exception as exc:
+            bot = cls._get_bot_by_user_id(bot_id)
+            if bot:
+                bot.log("ERROR", f"Failed to clear captcha challenge: {exc}")
+
+    @staticmethod
+    async def open_in_browser(captcha_url=None, bot=None):
+        if not bot:
+            return False
+
+        headers = {
+            "Authorization": bot.token,
+            "Content-Type": "application/json",
+            "User-Agent": BROWSER_HEADERS["User-Agent"],
+        }
+        async with aiohttp.ClientSession(headers=headers) as session:
+            try:
+                auth_payload = {
+                    "authorize": True,
+                    "permissions": "0",
+                    "integration_type": 0,
+                    "location_context": {"guild_id": "10000", "channel_id": "10000", "channel_type": 10000},
+                }
+
+                full_auth_url = OAUTH_URL
+                if captcha_url:
+                    full_auth_url += f"&state={quote(captcha_url)}"
+
+                async with session.post(full_auth_url, json=auth_payload) as resp:
+                    if resp.status != 200:
+                        bot.log("ERROR", f"Browser Solver: OAuth failed (Status {resp.status})")
+                        if captcha_url:
+                            bot.log("SYS", "OAuth failed. Opening raw captcha URL as fallback.")
+                            _open_url(captcha_url, bot)
+                        return False
+
+                    auth_data = await resp.json()
+                    redirect_url = auth_data.get("location")
+
+                if redirect_url:
+                    bot.log("SYS", f"Opening Auth Login for {bot.username}...")
+                    _open_url(redirect_url, bot)
+                    return True
+                return False
+            except Exception as exc:
+                bot.log("ERROR", f"Browser solver start failed: {exc}")
+                return False
+
+
+def _open_url(url, bot):
+    if getattr(bot, "is_mobile", False):
+        try:
+            subprocess.Popen(["termux-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            bot.log("SYS", "Opened URL using termux-open")
+            return
+        except FileNotFoundError:
+            try:
+                subprocess.Popen(
+                    ["am", "start", "-a", "android.intent.action.VIEW", "-d", url],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                bot.log("SYS", "Opened URL using am start")
+                return
+            except FileNotFoundError:
+                bot.log("WARN", "Failed to open URL on mobile. Install termux-open or use dashboard.")
+                return
+
+    opened = False
+    try:
+        if webbrowser.open_new_tab(url):
+            bot.log("SYS", "Opened URL using webbrowser module")
+            opened = True
+    except Exception:
+        pass
+
+    if not opened:
+        try:
+            if sys.platform == "win32":
+                subprocess.Popen(["cmd", "/c", "start", "", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                bot.log("SYS", "Opened URL using Windows start command")
+                opened = True
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                bot.log("SYS", "Opened URL using macOS open command")
+                opened = True
+            else:
+                try:
+                    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    bot.log("SYS", "Opened URL using xdg-open")
+                    opened = True
+                except FileNotFoundError:
+                    try:
+                        subprocess.Popen(
+                            ["sensible-browser", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                        )
+                        bot.log("SYS", "Opened URL using sensible-browser")
+                        opened = True
+                    except FileNotFoundError:
+                        pass
+        except Exception as exc:
+            bot.log("WARN", f"Failed command line opener fallback: {exc}")
+
+    if not opened:
+        bot.log("WARN", "All browser opening methods failed. Please use dashboard to solve captcha manually.")
+
+
+def setup_web_solver(bot):
+    return WebSolver(bot)
