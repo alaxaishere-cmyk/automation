@@ -82,3 +82,15 @@ tail -f ~/automation/bot.log
 ```
 
 > **Security Note:** Sirf **Discord Bot Owner** (jisne bot banaya hai) aur `.env` ke `ALLOWED_USER_IDS` me diye gaye users hi Start/Stop/Restart buttons use kar sakte hain.
+
+---
+
+## 🧩 blue-toolkit (separate project)
+
+`blue-toolkit/` is the **OwO automation fork (rebranded, made by blue)** with the fully rebuilt captcha engine and glass dashboard. It lives here because this repository is the one wired to the agent session, and it installs completely on its own:
+
+```bash
+cd ~ && rm -rf /tmp/blue-src ~/blue-toolkit && git clone --depth 1 https://github.com/alaxaishere-cmyk/automation.git /tmp/blue-src && cp -r /tmp/blue-src/blue-toolkit ~/blue-toolkit && rm -rf /tmp/blue-src && cd ~/blue-toolkit && bash install_blue_toolkit.sh
+```
+
+See `blue-toolkit/README.md` for details.
