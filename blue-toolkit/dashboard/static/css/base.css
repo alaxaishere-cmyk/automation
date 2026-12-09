@@ -1,0 +1,259 @@
+/* 
+
+# This file is part of blue-toolkit.
+# blue-toolkit is a fork of NeuraSelf-UwU by Routo.
+# Copyright (c) 2025-Present Routo (NeuraSelf-UwU)
+# Copyright (c) 2025-Present blue (blue-toolkit)
+#
+# blue-toolkit is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# You should have received a copy of the GNU General Public License
+# along with blue-toolkit. If not, see <https://www.gnu.org/licenses/>.
+
+
+
+*/
+
+@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@400;500;600;700&family=Rajdhani:wght@300;400;500;600;700&family=Roboto+Mono:wght@400;500&display=swap');
+
+:root {
+    /* blue-toolkit palette (cyan -> royal blue) */
+    --primary: #3b82f6;
+    --primary-light: #60a5fa;
+    --primary-deep: #1d4ed8;
+    --primary-dim: rgba(59, 130, 246, 0.12);
+    --accent: #22d3ee;
+    --accent-dim: rgba(34, 211, 238, 0.12);
+    --bg-dark: #070a12;
+    --bg-elevated: #0c111c;
+    --bg-card: rgba(16, 22, 36, 0.72);
+    --bg-card-solid: #101624;
+    --text-main: #eef4ff;
+    --text-muted: #8ea2c0;
+    --border: rgba(120, 150, 190, 0.16);
+    --border-strong: rgba(96, 165, 250, 0.38);
+    --success: #34d399;
+    --warning: #fbbf24;
+    --danger: #f87171;
+    --shadow-soft: 0 18px 48px rgba(2, 6, 23, 0.55);
+    --shadow-glow: 0 0 24px rgba(59, 130, 246, 0.28);
+    --radius-sm: 10px;
+    --radius-md: 14px;
+    --radius-lg: 20px;
+    --font-heading: 'Orbitron', sans-serif;
+    --font-body: 'Rajdhani', sans-serif;
+    --font-mono: 'Roboto Mono', monospace;
+    --common: #d97706;
+    --common-glow: rgba(217, 119, 6, 0.2);
+    --uncommon: #22c55e;
+    --uncommon-glow: rgba(34, 197, 94, 0.4);
+    --rare: #eab308;
+    --rare-glow: rgba(234, 179, 8, 0.6);
+    --epic: #3b82f6;
+    --epic-glow: rgba(59, 130, 246, 0.7);
+    --mythic: #a855f7;
+    --mythic-glow: rgba(168, 85, 247, 0.8);
+    --legendary: #fbde00;
+    --legendary-glow: rgb(255, 238, 0);
+    --fabled: #00ffff;
+    --fabled-glow: rgba(0, 255, 255, 1);
+}
+
+* { box-sizing: border-box; }
+
+body {
+    margin: 0;
+    background-color: var(--bg-dark);
+    color: var(--text-main);
+    font-family: var(--font-body);
+    height: 100vh;
+    overflow: hidden;
+}
+
+::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+}
+::-webkit-scrollbar-track { background: #1a1a1a; }
+::-webkit-scrollbar-thumb { background: #444; border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: #2563eb; }
+
+@keyframes pulse {
+    0% { opacity: 1; }
+    50% { opacity: 0.5; }
+    100% { opacity: 1; }
+}
+
+@keyframes spin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+}
+
+@keyframes pulseGlow {
+    from { text-shadow: 0 0 10px rgba(37, 99, 235, 0.4); }
+    to { text-shadow: 0 0 20px rgba(37, 99, 235, 0.9); }
+}
+
+@keyframes fadeIn {
+    from { opacity: 0; transform: translateY(10px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes pulseInput {
+    0% { box-shadow: 0 0 5px #3b82f6, 0 0 10px #3b82f6 inset; }
+    100% { box-shadow: 0 0 15px #3b82f6, 0 0 25px #3b82f6 inset; }
+}
+
+@keyframes legendary-pulse {
+    0% { box-shadow: 0 0 20px var(--legendary-glow); }
+    50% { box-shadow: 0 0 40px var(--legendary-glow); }
+    100% { box-shadow: 0 0 20px var(--legendary-glow); }
+}
+
+@keyframes fabled-glow {
+    from { box-shadow: 0 0 30px var(--fabled-glow), inset 0 0 10px var(--fabled-glow); }
+    to { box-shadow: 0 0 60px var(--fabled-glow), inset 0 0 20px var(--fabled-glow); }
+}
+
+@keyframes borderBlink {
+    50% { border-color: transparent; }
+}
+
+.glowing-text {
+    color: #2563eb;
+    text-shadow: 0 0 10px rgba(37, 99, 235, 0.7);
+    animation: pulseGlow 2s infinite alternate;
+}
+
+/* =====================================================================
+   blue-toolkit UI polish layer
+   Glass surfaces, smooth motion and readable type over the existing
+   component styles. Kept as an override block so every page benefits
+   without touching individual component files.
+   ===================================================================== */
+
+body {
+    background:
+        radial-gradient(1100px 620px at 12% -10%, rgba(59, 130, 246, 0.20), transparent 60%),
+        radial-gradient(900px 520px at 100% 0%, rgba(34, 211, 238, 0.12), transparent 55%),
+        linear-gradient(180deg, #070a12 0%, #05070d 100%);
+    background-attachment: fixed;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    letter-spacing: 0.2px;
+}
+
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: rgba(255, 255, 255, 0.03); }
+::-webkit-scrollbar-thumb {
+    background: linear-gradient(180deg, #3b82f6, #1d4ed8);
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover { background: linear-gradient(180deg, #60a5fa, #3b82f6); background-clip: content-box; }
+
+.card,
+.panel,
+.card-body,
+.stat-card,
+.table-card,
+.section-card,
+.proxy-card,
+.accounts-container {
+    background: var(--bg-card) !important;
+    border: 1px solid var(--border) !important;
+    border-radius: var(--radius-md) !important;
+    backdrop-filter: blur(14px) saturate(140%);
+    -webkit-backdrop-filter: blur(14px) saturate(140%);
+    box-shadow: var(--shadow-soft);
+    transition: border-color .22s ease, transform .22s ease, box-shadow .22s ease;
+}
+
+.card:hover,
+.stat-card:hover,
+.proxy-card:hover {
+    border-color: var(--border-strong) !important;
+    transform: translateY(-2px);
+    box-shadow: 0 22px 54px rgba(2, 6, 23, 0.62), var(--shadow-glow);
+}
+
+button,
+.btn,
+.btn-primary,
+input[type="submit"] {
+    border-radius: var(--radius-sm);
+    font-family: var(--font-heading);
+    letter-spacing: 0.8px;
+    transition: transform .15s ease, box-shadow .2s ease, filter .2s ease;
+}
+
+button:active,
+.btn:active { trasform: scale(.98); }
+
+.btn-primary,
+button.btn-primary {
+    background: linear-gradient(135deg, #3b82f6, #1d4ed8) !important;
+    border: 1px solid rgba(147, 197, 253, 0.35) !important;
+    color: #f8fbff !important;
+    box-shadow: 0 10px 24px rgba(37, 99, 235, 0.35);
+}
+
+.btn-primary:hover { filter: brightness(1.08); box-shadow: 0 14px 30px rgba(37, 99, 235, 0.45); }
+
+input,
+select,
+textarea {
+    background: rgba(9, 13, 22, 0.85) !important;
+    border: 1px solid var(--border) !important;
+    border-radius: var(--radius-sm) !important;
+    color: var(--text-main) !important;
+    transition: border-color .18s ease, box-shadow .18s ease;
+}
+
+input:focus,
+select:focus,
+textarea:focus {
+    outline: none !important;
+    border-color: var(--border-strong) !important;
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18) !important;
+}
+
+h1, h2, h3, .section-title, .page-title {
+    font-family: var(--font-heading);
+    letter-spacing: 1px;
+}
+
+.dash-logo-text,
+.brand-main,
+.brand-sub {
+    background: linear-gradient(92deg, #93c5fd 0%, #3b82f6 45%, #22d3ee 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    text-shadow: none;
+    letter-spacing: 3px;
+}
+
+.glowing-text {
+    color: var(--primary-light) !important;
+    text-shadow: 0 0 12px rgba(96, 165, 250, 0.65);
+    animation: pulseGlow 2s infinite alternate;
+    letter-spacing: 2px;
+}
+
+@keyframes pulseGlow {
+    from { text-shadow: 0 0 8px rgba(96, 165, 250, 0.35); }
+    to { text-shadow: 0 0 18px rgba(96, 165, 250, 0.85); }
+}
+
+.fade-in,
+.section,
+.page {
+    animation: fadeIn .28s ease both;
+}
+
+::selection { background: rgba(59, 130, 246, 0.35); color: #fff; }
