@@ -64,6 +64,7 @@ The installer:
 
 1. installs `git`, `python3`, `python3-venv` on any distro
 2. clones / updates blue-toolkit **keeping your `config/` and `data/`**
+   - **auto-import**: if an old NeuraSelf install is found (`~/neuraself`, `/root/neuraself`, `/home/noir/neuraself`, `~/neura-self`) it imports `accounts.json`, `auth.json`, `proxies.json`, `settings.json` (API keys!) and `data/` automatically
 3. builds a venv and installs `numpy`, `pillow`, `onnxruntime` (captcha engines)
 4. runs the captcha doctor so you can see the solver working
 5. starts a **systemd service** (`blue-toolkit`) or falls back to `nohup`

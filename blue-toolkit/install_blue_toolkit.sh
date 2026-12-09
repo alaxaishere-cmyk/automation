@@ -47,7 +47,7 @@ need_root() {
     fi
 }
 
-step "1/6 checking system"
+step "1/7 checking system"
 command -v curl >/dev/null 2>&1 || need_root sh -c "$(command -v apt-get >/dev/null && echo 'apt-get install -y curl' || echo 'true')" || true
 
 find_python() {
@@ -93,7 +93,7 @@ fi
 command -v git >/dev/null 2>&1 || fail "git could not be installed"
 ok "python: $($PY_CMD --version 2>&1) | git: $(git --version | awk '{print $3}')"
 
-step "2/6 fetching $BRAND"
+step "2/7 fetching $BRAND"
 BACKUP_DIR="$(mktemp -d)"
 if [ ! -d "$INSTALL_DIR/.git" ] && [ -f "$INSTALL_DIR/neura.py" ]; then
     info "using the local blue-toolkit folder - no download needed"
@@ -121,27 +121,98 @@ for keep in config data; do
 done
 rm -rf "$BACKUP_DIR"
 
-step "3/6 creating virtual environment"
+
+step "3/7 importing data from an existing installation"
+MIGRATED_FROM=""
+SHIPPED_SETTINGS="$(mktemp)"
+cp "$INSTALL_DIR/config/settings.json" "$SHIPPED_SETTINGS" 2>/dev/null || true
+
+migrate_legacy() {
+    legacy="$1"
+    [ -d "$legacy/config" ] || return 1
+    [ -f "$legacy/config/accounts.json" ] || return 1
+    real_legacy="$(cd "$legacy" && pwd -P)"
+    real_target="$(cd "$INSTALL_DIR" && pwd -P)"
+    [ "$real_legacy" = "$real_target" ] && return 1
+
+    did=0
+    if ! grep -q '"token"' "$INSTALL_DIR/config/accounts.json" 2>/dev/null; then
+        cp -f "$legacy/config/accounts.json" "$INSTALL_DIR/config/accounts.json" && did=1
+    fi
+    if grep -q 'bluetoolkit_default_password_change_me' "$INSTALL_DIR/config/auth.json" 2>/dev/null && [ -f "$legacy/config/auth.json" ]; then
+        cp -f "$legacy/config/auth.json" "$INSTALL_DIR/config/auth.json" && did=1
+    fi
+    if grep -q '"proxies": *\[ *\]' "$INSTALL_DIR/config/proxies.json" 2>/dev/null && [ -f "$legacy/config/proxies.json" ]; then
+        cp -f "$legacy/config/proxies.json" "$INSTALL_DIR/config/proxies.json" && did=1
+    fi
+    if [ -f "$legacy/config/settings.json" ] && [ -s "$SHIPPED_SETTINGS" ]; then
+        if cmp -s "$INSTALL_DIR/config/settings.json" "$SHIPPED_SETTINGS"; then
+            cp -f "$legacy/config/settings.json" "$INSTALL_DIR/config/settings.json" && did=1
+        fi
+    fi
+    if [ -d "$legacy/data" ]; then
+        mkdir -p "$INSTALL_DIR/data"
+        cp -n "$legacy/data/"*.json "$INSTALL_DIR/data/" 2>/dev/null || true
+    fi
+    if [ "$did" -eq 1 ]; then
+        ok "imported accounts / settings from $legacy"
+        MIGRATED_FROM="$legacy"
+    fi
+    return 0
+}
+
+for legacy in "${NEURASELF_LEGACY_DIR:-}" "$HOME/neuraself" "$HOME/neura-self" "/root/neuraself" "/home/noir/neuraself" "/root/neura-self" "$HOME/blue-toolkit-old"; do
+    [ -n "$legacy" ] || continue
+    migrate_legacy "$legacy" || true
+done
+rm -f "$SHIPPED_SETTINGS"
+
+"$PY_CMD" - "$INSTALL_DIR/config/settings.json" <<'PYEOF' || true
+import json, sys
+path = sys.argv[1]
+try:
+    with open(path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+except Exception:
+    raise SystemExit(0)
+security = data.setdefault("security", {})
+solver = security.setdefault("captcha_solver", {})
+solver.setdefault("service", "captchaly")
+solver["enabled"] = True
+for field in ("captchaly_api_key", "yescaptcha_api_key", "nopecha_api_key", "anticaptcha_api_key"):
+    solver.setdefault(field, "")
+solver.setdefault("letterword", {"enabled": True, "retries": 3})
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(data, handle, indent=4)
+PYEOF
+
+if [ -n "$MIGRATED_FROM" ]; then
+    ok "old data migrated - your IDs, keys and settings are already inside blue-toolkit"
+else
+    info "fresh install - nothing to import"
+fi
+
+step "4/7 creating virtual environment"
 if [ ! -d "$INSTALL_DIR/venv" ]; then
     "$PY_CMD" -m venv "$INSTALL_DIR/venv" || fail "venv creation failed (install python3-venv)"
 fi
 VENV_PY="$INSTALL_DIR/venv/bin/python"
 "$VENV_PY" -m pip install --upgrade pip setuptools wheel >/dev/null 2>&1 || warn "pip upgrade failed"
 
-step "4/6 installing dependencies (this can take a few minutes)"
+step "5/7 installing dependencies (this can take a few minutes)"
 "$VENV_PY" -m pip install -r requirements.txt || {
     warn "first attempt failed - retrying once without cache"
     "$VENV_PY" -m pip install --no-cache-dir -r requirements.txt || fail "dependency install failed"
 }
 ok "dependencies installed"
 
-step "5/6 running setup + captcha doctor"
+step "6/7 running setup + captcha doctor"
 "$VENV_PY" neura_setup.py --setup-only || warn "setup reported warnings (bot will self-repair on start)"
 if [ -f captcha_doctor.py ]; then
     "$VENV_PY" captcha_doctor.py || warn "captcha doctor reported issues"
 fi
 
-step "6/6 starting $BRAND"
+step "7/7 starting $BRAND"
 HAVE_SYSTEMD=0
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     HAVE_SYSTEMD=1
