@@ -13,6 +13,7 @@
 - **♾️ Unlimited Captchaly API Vault + Auto-Remove `$0.00` Keys**: `/panel` ke **`🔑 API Keys`** button (ya `/apikey`) se **jitni marzi (Unlimited — 10, 50, 100+) API keys** save karein! Bot **har 1 minute me** active API ke credits check karta hai — jaise hi kisi API ka balance khatam (`$0.00`) hota hai, woh key **apne aap remove ho jati hai** aur agli funded API key saare `settings*.json` files + running accounts me lag jati hai! *(No accidental `Clear All` button, aur bot update karne par bhi saari saved IDs & APIs 100% safe rehti hain!)*
 - **⚡ Nexcord Smart-Pilot (`n` + `Enter`)**: Setup ke dauran jitni bhi baar `[y/n]` ya `yes/no` aayega bot **`n` + Enter** dabayega, aur baaki har prompt par **direct `Enter`** dabayega.
 - **📩 Captcha Solve → Instant DM Alert**: Jaise hi node koi **image captcha** solve kare ya **hCaptcha/link verify** ho jaye, bot turant aapko **private DM** bhejta hai — solved answer, node name, aur total solves ke saath. **Har ek solve = exactly ek DM** (duplicate/spam nahi). Test ke liye `/captchadm test`, on/off ke liye `/captchadm on` / `/captchadm off`.
+- **💰 OwO Cowoncy Transfer Logs (`/owologs`)**: `/owologs set #logs` karte hi us channel me **har OwO transfer** ka live embed aata hai — 📤 bheja, 📥 mila, 🔁 internal, 👀 doosre members. Kaun → kisko, kitna, kis channel se, kab. `/owologs mode mine` se sirf apne accounts ki transfers, `/owologs test` se test embed, `/owologs off` se band. Setting backup me bhi save hoti hai.
 - **◈ Symmetrical Live Telemetry**: Panel par live **Status**, **Session Uptime**, **Captchaly Balance**, **Processor**, **Memory**, aur **Runtime PID** dikhta hai.
 
 ---
@@ -60,6 +61,7 @@ Apne Discord server ke kisi bhi channel me type karein:
 |---|---|
 | `/panel` or `!panel` | Live Graphical **Nexcord Digital Service** Bento Dashboard (`Start` · `Stop` · `Restart` · `Accounts` · `API Keys`) |
 | `/accounts` or `!accounts` | **Discord ID / Token Vault** — bulk tokens add karein, channels set karein, ID ON/OFF ya remove karein |
+| `/owologs` or `!owologs` | OwO cowoncy transfer logs: `set #channel`, `off`, `status`, `test`, `mode all|mine` |
 | `/captchadm` or `!captchadm` | Captcha-DM notifier ka status / `on` / `off` / `test` DM |
 | `/apikey` or `!apikey` | **Unlimited Captchaly API Vault** dikhata hai, unlimited keys add karta hai & `$0.00` keys auto-remove karta hai |
 | `/backup` or `!backup` | Saari IDs, Channels, API Keys & Settings ka portable `.zip` backup Private DM me bhejta hai |

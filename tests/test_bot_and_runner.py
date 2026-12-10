@@ -34,6 +34,13 @@ from bot import (
     create_bot_from_env,
     extract_captcha_events,
 )
+from owo_logger import (
+    OWO_BOT_ID,
+    OwologsStore,
+    normalise_dm_event,
+    parse_transfer,
+    read_dm_events,
+)
 from captchaly_manager import (
     CaptchalyConfigManager,
     CaptchalyVerifyResult,
@@ -847,6 +854,147 @@ class CaptchaDmNotifierTests(unittest.TestCase):
                 try:
                     bot.captcha_dm_enabled = False
                     self.assertFalse(await bot.send_captcha_dm(kind="link"))
+                finally:
+                    await bot.close()
+
+        asyncio.run(runner())
+
+
+class OwologsTests(unittest.TestCase):
+    """OwO cowoncy transfer logging (channel mirror + DM feed)."""
+
+    def test_parse_transfer_variants(self):
+        self.assertEqual(
+            parse_transfer("**blue** sent **5,000** cowoncy to **tanziro**!"),
+            {"sender": "blue", "target": "tanziro", "amount": 5000},
+        )
+        self.assertEqual(
+            parse_transfer(
+                "**r0han_verma** gave **250** <:cowoncy:416043450337853441> to **acc_1**"
+            ),
+            {"sender": "r0han_verma", "target": "acc_1", "amount": 250},
+        )
+        self.assertEqual(
+            parse_transfer("**acc_1** → **700** → **someone**"),
+            {"sender": "acc_1", "target": "someone", "amount": 700},
+        )
+
+    def test_parse_transfer_ignores_noise(self):
+        for text in (
+            "",
+            "owo bot online",
+            "**blue**, you don't have enough cowoncy!",
+            "you can't send cowoncy to yourself",
+            "**blue** sent **0** cowoncy to **x**",
+            None,
+        ):
+            self.assertIsNone(parse_transfer(text))
+
+    def test_store_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = OwologsStore(base)
+            self.assertFalse(store.enabled)
+            store.set_channel(123456789)
+            store.set_mode("mine")
+            store.record_event()
+
+            fresh = OwologsStore(base)
+            self.assertTrue(fresh.enabled)
+            self.assertEqual(fresh.channel_id, 123456789)
+            self.assertEqual(fresh.mode, "mine")
+            self.assertEqual(fresh.count, 1)
+
+            fresh.disable()
+            self.assertFalse(OwologsStore(base).enabled)
+
+    def test_read_dm_events_waits_for_complete_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            feed = Path(tmp) / "owo_transfers.jsonl"
+            feed.write_text(
+                '{"sender":"a","target":"b","amount":10}\n'
+                '{"sender":"c","target":"d","amount":20}\n'
+                '{"sender":"e","tar',
+                encoding="utf-8",
+            )
+            events, offset = read_dm_events(feed, 0)
+            self.assertEqual([e["amount"] for e in events], [10, 20])
+
+            with feed.open("a", encoding="utf-8") as handle:
+                handle.write('get":"f","amount":30}\n')
+            more, offset = read_dm_events(feed, offset)
+            self.assertEqual([e["amount"] for e in more], [30])
+            self.assertEqual(read_dm_events(feed, offset), ([], feed.stat().st_size))
+
+    def test_normalise_dm_event(self):
+        event = normalise_dm_event({"sender": "acc_1", "target": "r0han", "amount": "500"})
+        self.assertEqual(event["amount"], 500)
+        self.assertIn("event_id", event)
+        self.assertIsNone(normalise_dm_event({"sender": "a"}))
+        self.assertIsNone(normalise_dm_event({"sender": "a", "target": "b", "amount": "x"}))
+
+    def test_channel_message_becomes_one_embed(self):
+        async def runner():
+            with tempfile.TemporaryDirectory() as tmp:
+                old = os.environ.get("TARGET_COMMAND")
+                os.environ["TARGET_COMMAND"] = f"cd {tmp} && python3 -c pass"
+                try:
+                    bot = create_bot_from_env(enable_message_content=False)
+                finally:
+                    if old is None:
+                        os.environ.pop("TARGET_COMMAND", None)
+                    else:
+                        os.environ["TARGET_COMMAND"] = old
+                try:
+                    sent = []
+
+                    class _FakeChannel:
+                        async def send(self, embed=None, **kwargs):
+                            sent.append(embed)
+
+                    bot.owologs.set_channel(999)
+                    bot.get_channel = lambda cid: _FakeChannel()
+
+                    class _Author:
+                        id = OWO_BOT_ID
+
+                    class _Chan:
+                        name = "grind"
+
+                    class _Msg:
+                        id = 555
+                        author = _Author()
+                        channel = _Chan()
+                        guild = None
+                        content = "**blue** sent **1,000** cowoncy to **tanziro**!"
+
+                    await bot.handle_owo_transfer_message(_Msg())
+                    self.assertEqual(len(sent), 1)
+                    self.assertIn("Transfer", sent[0].title)
+                    self.assertEqual(bot.owologs.count, 1)
+
+                    # Same OwO message twice must not double-post.
+                    await bot.handle_owo_transfer_message(_Msg())
+                    self.assertEqual(len(sent), 1)
+
+                    # Non-OwO authors are ignored.
+                    class _Human(_Msg):
+                        id = 556
+
+                        class author:
+                            id = 42
+
+                    await bot.handle_owo_transfer_message(_Human())
+                    self.assertEqual(len(sent), 1)
+
+                    # mode=mine drops transfers between strangers.
+                    bot.owologs.set_mode("mine")
+                    class _Msg2(_Msg):
+                        id = 557
+                        content = "**stranger1** sent **50** cowoncy to **stranger2**!"
+
+                    await bot.handle_owo_transfer_message(_Msg2())
+                    self.assertEqual(len(sent), 1)
                 finally:
                     await bot.close()
 
