@@ -36,12 +36,18 @@ MAX_FEED_CHUNK_BYTES = 512 * 1024
 # OwO transfer confirmation, e.g.
 #   **blue** sent **5,000** cowoncy to **tanziro**!
 #   **blue** gave **500** <:cowoncy:416043450337853441> to **tanziro**
+# A "party" is either a real mention (<@123>) or a bold display name (**blue**).
+_PARTY_TEMPLATE = (
+    r"(?:<@!?(?P<{role}_id>\d{{15,25}})>|\*\*(?P<{role}_name>[^*\n]{{1,80}})\*\*"
+    r"|@(?P<{role}_at>[^\s,<!]{{1,80}}))"
+)
+
 _TRANSFER_RE = re.compile(
-    r"\*\*(?P<sender>[^*\n]{1,80})\*\*\s+"
-    r"(?:sent|gave|paid|transferred)\s+"
-    r"\*\*(?P<amount>[\d,]+)\*\*\s*"
-    r"(?:cowoncy|<a?:cowoncy:\d+>|:cowoncy:)?\s*"
-    r"to\s+\*\*(?P<target>[^*\n]{1,80})\*\*",
+    _PARTY_TEMPLATE.format(role="sender")
+    + r"\s+(?:sent|gave|paid|transferred)\s+"
+    r"(?:\*\*(?P<amount>[\d,]+)\*\*|(?P<amount_plain>[\d,]{1,15}))\s*"
+    r"(?:cowoncy|<a?:cowoncy:\d+>|:cowoncy:)?\s*to\s+"
+    + _PARTY_TEMPLATE.format(role="target"),
     re.IGNORECASE,
 )
 
@@ -79,18 +85,38 @@ def parse_transfer(text: str) -> Optional[Dict[str, Any]]:
     if not match:
         return None
 
+    groups = match.groupdict()
+    raw_amount = groups.get("amount") or groups.get("amount_plain") or ""
     try:
-        amount = int(match.group("amount").replace(",", ""))
+        amount = int(str(raw_amount).replace(",", ""))
     except (TypeError, ValueError):
         return None
     if amount <= 0:
         return None
 
-    sender = match.group("sender").strip()
-    target = match.group("target").strip()
+    def _party(role: str) -> Tuple[str, Optional[str]]:
+        pid = groups.get(f"{role}_id")
+        name = (
+            groups.get(f"{role}_name")
+            or groups.get(f"{role}_at")
+            or groups.get(role)
+            or ""
+        ).strip()
+        if pid:
+            return pid, pid
+        return name, None
+
+    sender, sender_id = _party("sender")
+    target, target_id = _party("target")
     if not sender or not target:
         return None
-    return {"sender": sender, "target": target, "amount": amount}
+    return {
+        "sender": sender,
+        "target": target,
+        "amount": amount,
+        "sender_id": sender_id,
+        "target_id": target_id,
+    }
 
 
 class OwologsStore:
