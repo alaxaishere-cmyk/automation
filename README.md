@@ -12,6 +12,7 @@
 - **☁️ 1-Click Free Cloud Backup & 5-Second VPS Migration (`/backup` & `/restore`)**: VPS provider change karte waqt zero data loss! Bot har change par aapke **Private Discord DM** me automatic `nexcord_backup_*.zip` bhejta hai (aur `/backup` se kabhi bhi le sakte hain). Naye VPS pe bas 1-line install command chalayein (jo khali VPS par NeuraSelf bhi khud install kar deta hai!) aur Discord DM me backup par **`!restore` reply** kar dein (ya `/restore` me zip upload karein) — 5 second me saari IDs, Channels, APIs aur Settings wapas live!
 - **♾️ Unlimited Captchaly API Vault + Auto-Remove `$0.00` Keys**: `/panel` ke **`🔑 API Keys`** button (ya `/apikey`) se **jitni marzi (Unlimited — 10, 50, 100+) API keys** save karein! Bot **har 1 minute me** active API ke credits check karta hai — jaise hi kisi API ka balance khatam (`$0.00`) hota hai, woh key **apne aap remove ho jati hai** aur agli funded API key saare `settings*.json` files + running accounts me lag jati hai! *(No accidental `Clear All` button, aur bot update karne par bhi saari saved IDs & APIs 100% safe rehti hain!)*
 - **⚡ Nexcord Smart-Pilot (`n` + `Enter`)**: Setup ke dauran jitni bhi baar `[y/n]` ya `yes/no` aayega bot **`n` + Enter** dabayega, aur baaki har prompt par **direct `Enter`** dabayega.
+- **📩 Captcha Solve → Instant DM Alert**: Jaise hi node koi **image captcha** solve kare ya **hCaptcha/link verify** ho jaye, bot turant aapko **private DM** bhejta hai — solved answer, node name, aur total solves ke saath. **Har ek solve = exactly ek DM** (duplicate/spam nahi). Test ke liye `/captchadm test`, on/off ke liye `/captchadm on` / `/captchadm off`.
 - **◈ Symmetrical Live Telemetry**: Panel par live **Status**, **Session Uptime**, **Captchaly Balance**, **Processor**, **Memory**, aur **Runtime PID** dikhta hai.
 
 ---
@@ -59,6 +60,7 @@ Apne Discord server ke kisi bhi channel me type karein:
 |---|---|
 | `/panel` or `!panel` | Live Graphical **Nexcord Digital Service** Bento Dashboard (`Start` · `Stop` · `Restart` · `Accounts` · `API Keys`) |
 | `/accounts` or `!accounts` | **Discord ID / Token Vault** — bulk tokens add karein, channels set karein, ID ON/OFF ya remove karein |
+| `/captchadm` or `!captchadm` | Captcha-DM notifier ka status / `on` / `off` / `test` DM |
 | `/apikey` or `!apikey` | **Unlimited Captchaly API Vault** dikhata hai, unlimited keys add karta hai & `$0.00` keys auto-remove karta hai |
 | `/backup` or `!backup` | Saari IDs, Channels, API Keys & Settings ka portable `.zip` backup Private DM me bhejta hai |
 | `/restore` or `!restore` | Naye VPS par `.zip` upload karke (ya DM me backup pe `!restore` reply karke) 5s me poora data restore karta hai |

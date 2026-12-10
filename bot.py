@@ -4,11 +4,12 @@ import io
 import json
 import logging
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Sequence, Set
+from typing import List, Optional, Sequence, Set
 
 import discord
 import psutil
@@ -30,7 +31,11 @@ from captchaly_manager import (
     parse_bulk_keys,
 )
 from dashboard_renderer import render_dashboard_png_bytes
-from process_manager import DEFAULT_TARGET_COMMAND, VPSProcessManager
+from process_manager import (
+    DEFAULT_TARGET_COMMAND,
+    VPSProcessManager,
+    ANSI_ESCAPE_RE,
+)
 
 load_dotenv()
 
@@ -70,6 +75,63 @@ COLOR_RESTARTING = 0xF59E0B  # Warm Royal Amber
 COLOR_STOPPED = 0xDC2626     # Deep Velvet Ruby
 COLOR_STANDBY = 0xA1A1AA     # Brushed Titanium Platinum
 COLOR_COMPLETED = 0xD4AF37   # Brushed Champagne Gold
+
+# ── Captcha solve → private DM notifier ──────────────────────────────────────
+CAPTCHA_DM_DEFAULT_USER_ID = 1556361490456649798
+CAPTCHA_DM_POLL_SEC = 2.0
+CAPTCHA_DM_DEDUPE_SEC = 4.0
+CAPTCHA_DM_MAX_PER_BATCH = 6
+
+# Lines NeuraSelf / blue-toolkit print the instant a captcha is solved.
+IMAGE_SOLVE_RE = re.compile(
+    # "Captcha solved: abcde" / "AI Solver Answer: abcde" (colon or dash required)
+    r"(?:captcha\s+solved|ai\s+solver\s+answer)\s*[:\-]\s*([a-zA-Z]{3,14})"
+    # "Captcha solved abcde" — bare 5-letter answer only, so words like
+    # "successfully" are never mistaken for a captcha code.
+    r"|captcha\s+solved\s+([a-zA-Z]{5})\b",
+    re.IGNORECASE,
+)
+LINK_SOLVE_RE = re.compile(
+    r"captcha\s+verified\s+successfully"
+    r"|captchaly\s+solved"
+    r"|hcaptcha\s+solved\s+successfully"
+    r"|captcha\s+solved\s+successfully"
+    r"|verified\s+detected\s+in\s+dm",
+    re.IGNORECASE,
+)
+# Lines that contain "captcha solved" as part of a summary/stat, not a real solve.
+CAPTCHA_NOISE_RE = re.compile(
+    r"total\s+solved|solved\s+captchas\s*[:=]|success\s+rate|accuracy|\d+\s*/\s*\d+",
+    re.IGNORECASE,
+)
+
+
+def strip_ansi(text: str) -> str:
+    """Remove ANSI/OSC escape sequences and carriage returns from log text."""
+    return ANSI_ESCAPE_RE.sub("", str(text or "")).replace("\r", "")
+
+
+def extract_captcha_events(lines: List[str]) -> List[dict]:
+    """Turn raw terminal lines into captcha-solve events.
+
+    Returns a list of dicts: {"kind": "image"|"link", "code": str|None, "line": str}.
+    Pure function so it can be unit-tested without a live process.
+    """
+    events: List[dict] = []
+    for raw in lines or []:
+        line = strip_ansi(raw or "").strip()
+        if not line or len(line) > 400:
+            continue
+        if CAPTCHA_NOISE_RE.search(line):
+            continue
+        m = IMAGE_SOLVE_RE.search(line)
+        if m:
+            code = (m.group(1) or m.group(2) or "").lower()
+            events.append({"kind": "image", "code": code, "line": line})
+            continue
+        if LINK_SOLVE_RE.search(line):
+            events.append({"kind": "link", "code": None, "line": line})
+    return events
 
 
 def _parse_allowed_users(raw: str) -> Set[int]:
@@ -1033,6 +1095,126 @@ class VPSControllerBot(commands.Bot):
         self._backup_meta_file = self.captchaly.base_dir / ".nexcord_backup_meta.json"
         self._load_backup_meta()
 
+        # Captcha solve → DM notifier
+        raw_dm_user = os.getenv("CAPTCHA_DM_USER_ID", "").strip()
+        self.captcha_dm_user_id: int = (
+            int(raw_dm_user) if raw_dm_user.isdigit() else CAPTCHA_DM_DEFAULT_USER_ID
+        )
+        self.captcha_dm_enabled: bool = _parse_bool(
+            os.getenv("CAPTCHA_DM_NOTIFY"), default=True
+        )
+        self._captcha_dm_task: Optional[asyncio.Task] = None
+        self._captcha_log_cursor: int = 0
+        self._captcha_dm_recent: dict = {}
+        self.captcha_dm_total: int = 0
+
+    # ── Captcha solve → private DM ──────────────────────────────────────────
+    async def send_captcha_dm(
+        self,
+        *,
+        kind: str = "image",
+        code: Optional[str] = None,
+        raw_line: str = "",
+        test: bool = False,
+    ) -> bool:
+        """Send exactly one private DM about a captcha solve to the operator."""
+        if not self.captcha_dm_enabled and not test:
+            return False
+        if kind == "link":
+            title = "Captcha Solved · Link"
+            desc = (
+                "hCaptcha verified successfully on the target server.\n"
+                "Continuing to grind automatically."
+            )
+        else:
+            title = "Captcha Solved · Image"
+            desc = (
+                f"Captcha answer: `{(code or '------').upper()}`\n"
+                "Submitted automatically, resuming grind."
+            )
+        if test:
+            title = "Captcha DM Test"
+            desc = "Notifier is working. Every captcha solve will arrive here instantly."
+
+        embed = discord.Embed(
+            title=f"✅ {title}",
+            description=desc,
+            color=COLOR_COMPLETED,
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.add_field(
+            name="Node",
+            value=f"`{Path(str(self.captchaly.base_dir)).name or 'neuraself'}`",
+            inline=True,
+        )
+        embed.add_field(
+            name="Total Solves", value=f"`{self.captcha_dm_total + (0 if test else 1)}`",
+            inline=True,
+        )
+        if raw_line and not test:
+            embed.set_footer(
+                text=strip_ansi(raw_line)[:180], icon_url=NEXCORD_LOGO_URL
+            )
+        else:
+            embed.set_footer(text="NEXCORD DIGITAL SERVICE", icon_url=NEXCORD_LOGO_URL)
+
+        try:
+            target = self.get_user(self.captcha_dm_user_id)
+            if target is None:
+                target = await self.fetch_user(self.captcha_dm_user_id)
+            await target.send(embed=embed)
+        except Exception as exc:
+            logger.warning("Captcha DM to %s failed: %s", self.captcha_dm_user_id, exc)
+            return False
+
+        if not test:
+            self.captcha_dm_total += 1
+        return True
+
+    async def _captcha_dm_loop(self) -> None:
+        """Watch live target-process logs and DM the operator after every solve."""
+        try:
+            await asyncio.sleep(2.0)
+            while not self.is_closed():
+                await asyncio.sleep(CAPTCHA_DM_POLL_SEC)
+                if not self.captcha_dm_enabled:
+                    continue
+                try:
+                    new_lines, self._captcha_log_cursor = self.manager.buffer.get_new_lines(
+                        self._captcha_log_cursor
+                    )
+                except Exception:
+                    continue
+                if not new_lines:
+                    continue
+
+                now = time.time()
+                sent = 0
+                for event in extract_captcha_events(new_lines):
+                    dedupe_key = (event["kind"], event["code"])
+                    last = self._captcha_dm_recent.get(dedupe_key, 0.0)
+                    if now - last < CAPTCHA_DM_DEDUPE_SEC:
+                        continue
+                    self._captcha_dm_recent[dedupe_key] = now
+                    if await self.send_captcha_dm(
+                        kind=event["kind"],
+                        code=event["code"],
+                        raw_line=event["line"],
+                    ):
+                        sent += 1
+                    if sent >= CAPTCHA_DM_MAX_PER_BATCH:
+                        break
+
+                if len(self._captcha_dm_recent) > 200:
+                    cutoff = now - 120.0
+                    self._captcha_dm_recent = {
+                        k: v for k, v in self._captcha_dm_recent.items() if v >= cutoff
+                    }
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception("Captcha DM watcher crashed")
+
     def _load_backup_meta(self) -> None:
         self._last_backup_fingerprint: str = ""
         if not self._backup_meta_file.is_file():
@@ -1449,6 +1631,7 @@ class VPSControllerBot(commands.Bot):
         self._ui_updater_task = asyncio.create_task(self._live_panel_updater())
         self._pool_watchdog_task = asyncio.create_task(self._captchaly_watchdog_loop())
         self._auto_backup_task = asyncio.create_task(self._auto_backup_loop())
+        self._captcha_dm_task = asyncio.create_task(self._captcha_dm_loop())
 
     async def on_ready(self) -> None:
         logger.info("Logged in as %s (ID: %s)", self.user, self.user.id if self.user else "?")
@@ -1936,6 +2119,68 @@ def register_commands(bot: VPSControllerBot) -> None:
             )
         except Exception:
             pass
+
+    @bot.hybrid_command(
+        name="captchadm",
+        description="Captcha-solve DM notifier status, on/off toggle, and test DM",
+    )
+    @app_commands.describe(
+        action="status (default) · on · off · test"
+    )
+    async def captchadm_cmd(
+        ctx: commands.Context, action: Optional[str] = None
+    ) -> None:
+        if not await bot.is_user_authorized(ctx.author):
+            await ctx.send(
+                embed=build_toast_embed(
+                    "Access Restricted",
+                    "You do not have permission to change captcha alerts.",
+                    COLOR_STOPPED,
+                ),
+                ephemeral=True,
+            )
+            return
+
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await ctx.defer(ephemeral=True)
+
+        choice = (action or "status").strip().lower()
+        if choice in ("on", "off"):
+            bot.captcha_dm_enabled = choice == "on"
+            embed = build_toast_embed(
+                "Captcha DM Alerts Updated",
+                f"Notifier is now **{'ON' if bot.captcha_dm_enabled else 'OFF'}** "
+                f"for <@{bot.captcha_dm_user_id}>.",
+                COLOR_ONLINE if bot.captcha_dm_enabled else COLOR_STANDBY,
+            )
+        elif choice == "test":
+            ok = await bot.send_captcha_dm(test=True)
+            embed = build_toast_embed(
+                "Test DM Sent" if ok else "Test DM Failed",
+                (
+                    f"Check your DMs from the bot. Live alerts target "
+                    f"`{bot.captcha_dm_user_id}`."
+                    if ok
+                    else "Could not DM the configured user id — check the bot's DM permissions / try again."
+                ),
+                COLOR_COMPLETED if ok else COLOR_STOPPED,
+            )
+        else:
+            embed = build_toast_embed(
+                "Captcha DM Notifier",
+                (
+                    f"Status: **{'ON ✅' if bot.captcha_dm_enabled else 'OFF ⛔'}**\n"
+                    f"Target user: `{bot.captcha_dm_user_id}`\n"
+                    f"Solves delivered: `{bot.captcha_dm_total}`\n"
+                    f"Watcher: `{'running' if bot.manager.is_running else 'idle (process stopped)'}`\n\n"
+                    "Every image captcha solve **and** every link/hCaptcha verification "
+                    "sends exactly one private DM — no spam, no duplicates.\n\n"
+                    "`/captchadm on` · `/captchadm off` · `/captchadm test`"
+                ),
+                COLOR_ONLINE if bot.captcha_dm_enabled else COLOR_STANDBY,
+            )
+
+        await ctx.send(embed=embed, ephemeral=True)
 
     @bot.tree.error
     async def on_app_command_error(
