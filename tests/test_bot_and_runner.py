@@ -32,6 +32,7 @@ from bot import (
     build_accounts_status_embed,
     build_pool_status_embed,
     create_bot_from_env,
+    extract_captcha_events,
 )
 from captchaly_manager import (
     CaptchalyConfigManager,
@@ -728,6 +729,128 @@ class TestCloudBackupAndMigration(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(restored_stats["captchas_solved"], 42)
                 finally:
                     await bot.close()
+
+
+class CaptchaDmNotifierTests(unittest.TestCase):
+    """Every captcha solve → exactly one DM, with no spam or duplicates."""
+
+    def test_extract_detects_image_solves(self):
+        lines = [
+            "[SUCCESS] Captcha solved: AbCdE",
+            "\x1b[32m[SUCCESS]\x1b[0m Captcha solved: vvhc",
+            "AI Solver Answer: qwerty. Sending to OwO...",
+        ]
+        events = extract_captcha_events(lines)
+        self.assertEqual([e["kind"] for e in events], ["image", "image", "image"])
+        self.assertEqual(events[0]["code"], "abcde")
+        self.assertEqual(events[1]["code"], "vvhc")
+        self.assertEqual(events[2]["code"], "qwerty")
+        self.assertNotIn("\x1b", events[1]["line"])
+
+    def test_extract_detects_link_solves(self):
+        lines = [
+            "[SUCCESS] Captchaly solved hCaptcha successfully",
+            "[SUCCESS] Verified detected in DM. Captcha solved successfully. Resuming...",
+            "Captcha verified successfully, resuming grind",
+        ]
+        events = extract_captcha_events(lines)
+        self.assertEqual(len(events), 3)
+        self.assertTrue(all(e["kind"] == "link" for e in events))
+        self.assertTrue(all(e["code"] is None for e in events))
+
+    def test_extract_ignores_noise_and_blank(self):
+        lines = [
+            "",
+            "Total solved captchas: 120",
+            "Success rate 98% (49/50)",
+            "Captcha solver loaded, waiting for captcha...",
+            "Not Enough Funds",
+        ]
+        self.assertEqual(extract_captcha_events(lines), [])
+
+    def test_buffer_tracks_new_lines_only(self):
+        buf = TerminalBuffer(max_lines=20)
+        buf.feed("booting\r\n")
+        first_lines, cursor = buf.get_new_lines(0)
+        self.assertEqual(first_lines, ["booting"])
+        self.assertEqual(buf.get_new_lines(cursor), ([], cursor))
+
+        buf.feed("[SUCCESS] Captcha solved: abcde\r\n")
+        new_lines, cursor2 = buf.get_new_lines(cursor)
+        self.assertEqual(new_lines, ["[SUCCESS] Captcha solved: abcde"])
+        self.assertGreater(cursor2, cursor)
+
+    def test_buffer_get_new_lines_safe_after_overflow(self):
+        buf = TerminalBuffer(max_lines=5)
+        for i in range(50):
+            buf.feed(f"line {i}\r\n")
+        lines, cursor = buf.get_new_lines(0)
+        self.assertEqual(len(lines), 5)
+        self.assertEqual(lines[-1], "line 49")
+        self.assertEqual(buf.total_lines, 50)
+        self.assertEqual(buf.get_new_lines(cursor)[0], [])
+
+    def test_send_captcha_dm_sends_once_and_counts(self):
+        async def runner():
+            with tempfile.TemporaryDirectory() as tmp:
+                old = os.environ.get("TARGET_COMMAND")
+                os.environ["TARGET_COMMAND"] = f"cd {tmp} && python3 -c pass"
+                os.environ["CHANNEL_ID"] = ""
+                try:
+                    bot = create_bot_from_env(enable_message_content=False)
+                finally:
+                    if old is None:
+                        os.environ.pop("TARGET_COMMAND", None)
+                    else:
+                        os.environ["TARGET_COMMAND"] = old
+                try:
+                    sent = []
+
+                    class _FakeUser:
+                        id = 1556361490456649798
+
+                        async def send(self, embed=None, **kwargs):
+                            sent.append(embed)
+
+                    bot.get_user = lambda uid: _FakeUser()
+                    bot.captcha_dm_enabled = True
+                    bot.captcha_dm_user_id = 1556361490456649798
+
+                    ok = await bot.send_captcha_dm(
+                        kind="image", code="abcde", raw_line="[SUCCESS] Captcha solved: abcde"
+                    )
+                    self.assertTrue(ok)
+                    self.assertEqual(len(sent), 1)
+                    self.assertEqual(bot.captcha_dm_total, 1)
+                    self.assertIn("ABCDE", sent[0].description)
+
+                    await bot.send_captcha_dm(kind="link")
+                    self.assertEqual(len(sent), 2)
+                    self.assertEqual(bot.captcha_dm_total, 2)
+                finally:
+                    await bot.close()
+
+        asyncio.run(runner())
+
+    def test_notifier_disabled_sends_nothing(self):
+        async def runner():
+            with tempfile.TemporaryDirectory() as tmp:
+                old = os.environ.get("TARGET_COMMAND")
+                os.environ["TARGET_COMMAND"] = f"cd {tmp} && python3 -c pass"
+                try:
+                    bot = create_bot_from_env(enable_message_content=False)
+                finally:
+                    if old is None:
+                        os.environ.pop("TARGET_COMMAND", None)
+                    else:
+                        os.environ["TARGET_COMMAND"] = old
+                try:
+                    bot.captcha_dm_enabled = False
+                    self.assertFalse(await bot.send_captcha_dm(kind="link"))
+                finally:
+                    await bot.close()
+
+        asyncio.run(runner())
 
 
 if __name__ == "__main__":

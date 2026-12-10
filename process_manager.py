@@ -65,11 +65,29 @@ class TerminalBuffer:
         self.lines: Deque[str] = deque(maxlen=max_lines)
         self.current_line: str = ""
         self._overwrite_next: bool = False
+        # Monotonic counter: never reset, so watchers can follow new output
+        # even after the deque drops old lines.
+        self.total_lines: int = 0
+
+    def _push(self, line: str) -> None:
+        self.lines.append(line)
+        self.total_lines += 1
 
     def clear(self) -> None:
         self.lines.clear()
         self.current_line = ""
         self._overwrite_next = False
+
+    def get_new_lines(self, since_total: int, max_lines: int = 300) -> tuple[List[str], int]:
+        """Return (new_lines, new_total) for everything appended after
+        `since_total`. Safe when the buffer overflowed: only the lines that
+        are still retained are returned, and `new_total` is always current."""
+        retained = min(self.total_lines - since_total, len(self.lines))
+        if retained <= 0:
+            return [], self.total_lines
+        retained = min(retained, max_lines)
+        new_lines = list(self.lines)[-retained:]
+        return new_lines, self.total_lines
 
     def feed(self, raw_text: str) -> None:
         if not raw_text:
@@ -84,7 +102,7 @@ class TerminalBuffer:
             ch = text[i]
             if ch == "\r":
                 if i + 1 < n and text[i + 1] == "\n":
-                    self.lines.append(self.current_line.rstrip())
+                    self._push(self.current_line.rstrip())
                     self.current_line = ""
                     self._overwrite_next = False
                     i += 2
@@ -92,7 +110,7 @@ class TerminalBuffer:
                 self._overwrite_next = True
                 i += 1
             elif ch == "\n":
-                self.lines.append(self.current_line.rstrip())
+                self._push(self.current_line.rstrip())
                 self.current_line = ""
                 self._overwrite_next = False
                 i += 1
@@ -113,10 +131,10 @@ class TerminalBuffer:
 
     def append_system_line(self, message: str) -> None:
         if self.current_line:
-            self.lines.append(self.current_line.rstrip())
+            self._push(self.current_line.rstrip())
             self.current_line = ""
             self._overwrite_next = False
-        self.lines.append(message)
+        self._push(message)
 
     def get_tail(self, max_lines: int = 18, max_chars: int = 1500) -> str:
         all_lines: List[str] = list(self.lines)
