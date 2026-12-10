@@ -31,6 +31,13 @@ from captchaly_manager import (
     parse_bulk_keys,
 )
 from dashboard_renderer import render_dashboard_png_bytes
+from owo_logger import (
+    OWO_BOT_ID,
+    OwologsStore,
+    normalise_dm_event,
+    parse_transfer,
+    read_dm_events,
+)
 from process_manager import (
     DEFAULT_TARGET_COMMAND,
     VPSProcessManager,
@@ -1108,6 +1115,215 @@ class VPSControllerBot(commands.Bot):
         self._captcha_dm_recent: dict = {}
         self.captcha_dm_total: int = 0
 
+        # OwO cowoncy transfer logger
+        self.owologs = OwologsStore(self.captchaly.base_dir)
+        self._owo_feed_task: Optional[asyncio.Task] = None
+        self._owo_seen: dict = {}
+        self._owo_ids_cache: Set[str] = set()
+        self._owo_ids_ts: float = 0.0
+
+    # ── OwO cowoncy transfer logger ─────────────────────────────────────────
+    def _our_account_ids(self) -> Set[str]:
+        """Discord user ids of every account stored in the vault (60s cache)."""
+        now = time.time()
+        if self._owo_ids_ts and (now - self._owo_ids_ts) < 60.0:
+            return self._owo_ids_cache
+        ids: Set[str] = set()
+        try:
+            for acc in self.accounts_mgr.load_accounts():
+                raw_id = acc.get("id") or acc.get("user_id")
+                if raw_id and str(raw_id).isdigit():
+                    ids.add(str(raw_id))
+                uid = extract_user_id_from_token(str(acc.get("token") or ""))
+                if uid:
+                    ids.add(str(uid))
+        except Exception:
+            pass
+        self._owo_ids_cache = ids
+        self._owo_ids_ts = now
+        return ids
+
+    def _our_account_names(self) -> Set[str]:
+        names: Set[str] = set()
+        try:
+            for acc in self.accounts_mgr.load_accounts():
+                name = str(acc.get("name") or "").strip().lower()
+                if name:
+                    names.add(name)
+        except Exception:
+            pass
+        return names
+
+    @staticmethod
+    def _resolve_party(message: Optional[discord.Message], name: str) -> tuple:
+        """Best-effort (display_name, user_id) for a name OwO printed."""
+        guild = getattr(message, "guild", None) if message is not None else None
+        if guild is not None:
+            try:
+                member = guild.get_member_named(name) or discord.utils.find(
+                    lambda m: m.name.lower() == name.lower()
+                    or (m.display_name or "").lower() == name.lower(),
+                    guild.members,
+                )
+            except Exception:
+                member = None
+            if member is not None:
+                return member.display_name or member.name, str(member.id)
+        return name, None
+
+    def _owo_direction(
+        self, sender: str, target: str, sender_id: Optional[str], target_id: Optional[str]
+    ) -> str:
+        ours = self._our_account_ids()
+        our_names = self._our_account_names()
+        sender_ours = (sender_id is not None and str(sender_id) in ours) or (
+            sender.lower() in our_names
+        )
+        target_ours = (target_id is not None and str(target_id) in ours) or (
+            target.lower() in our_names
+        )
+        if sender_ours and target_ours:
+            return "internal"
+        if sender_ours:
+            return "sent"
+        if target_ours:
+            return "received"
+        return "other"
+
+    OWO_TITLES = {
+        "sent": ("📤 Cowoncy Sent", COLOR_ONLINE),
+        "received": ("📥 Cowoncy Received", COLOR_COMPLETED),
+        "internal": ("🔁 Internal Transfer", COLOR_RESTARTING),
+        "other": ("👀 OwO Transfer", COLOR_STANDBY),
+        "test": ("🧪 OwO Logs Test", COLOR_ONLINE),
+    }
+
+    def _build_owo_embed(self, event: dict, direction: str) -> discord.Embed:
+        title, color = self.OWO_TITLES.get(direction, self.OWO_TITLES["other"])
+        sender = str(event.get("sender") or "unknown")
+        target = str(event.get("target") or "unknown")
+        amount = int(event.get("amount") or 0)
+        source = str(event.get("source") or "channel")
+
+        embed = discord.Embed(
+            title=title,
+            color=color,
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.set_author(name="NEXCORD DIGITAL SERVICE", icon_url=NEXCORD_LOGO_URL)
+        embed.add_field(name="From", value=f"`{sender[:60]}`", inline=True)
+        embed.add_field(name="To", value=f"`{target[:60]}`", inline=True)
+        embed.add_field(name="Amount", value=f"**{amount:,}** cowoncy", inline=True)
+        if source == "dm":
+            where = "OwO DM (account feed)"
+        else:
+            channel_name = event.get("channel") or "channel"
+            guild_name = event.get("guild") or ""
+            where = f"#{channel_name}" + (f" · {guild_name}" if guild_name else "")
+        embed.add_field(name="Where", value=f"`{where[:90]}`", inline=False)
+        embed.set_footer(text="OWO LOGS · NEXCORD VAULT", icon_url=NEXCORD_LOGO_URL)
+        return embed
+
+    async def _dispatch_owo_event(self, event: dict) -> bool:
+        """Post one transfer event into the configured channel."""
+        store = self.owologs
+        if not store.enabled or not store.channel_id:
+            return False
+        sender = str(event.get("sender") or "")
+        target = str(event.get("target") or "")
+        direction = event.get("direction") or self._owo_direction(
+            sender,
+            target,
+            event.get("sender_id"),
+            event.get("target_id"),
+        )
+        if store.mode == "mine" and direction == "other":
+            return False
+
+        channel = self.get_channel(int(store.channel_id))
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(int(store.channel_id))
+            except Exception as exc:
+                logger.warning("OwO logs channel %s not reachable: %s", store.channel_id, exc)
+                return False
+        if channel is None:
+            return False
+
+        try:
+            await channel.send(embed=self._build_owo_embed(event, direction))
+        except Exception as exc:
+            logger.warning("OwO log post failed: %s", exc)
+            return False
+
+        store.record_event()
+        return True
+
+    async def handle_owo_transfer_message(self, message: discord.Message) -> None:
+        """Mirror OwO's public transfer confirmations into the log channel."""
+        if not self.owologs.enabled or not self.owologs.channel_id:
+            return
+        author = getattr(message, "author", None)
+        if author is None or author.id != OWO_BOT_ID:
+            return
+        event = parse_transfer(message.content or "")
+        if not event:
+            return
+
+        key = f"msg:{message.id}"
+        now = time.time()
+        if key in self._owo_seen:
+            return
+        self._owo_seen[key] = now
+        if len(self._owo_seen) > 600:
+            cutoff = now - 3600.0
+            self._owo_seen = {k: v for k, v in self._owo_seen.items() if v >= cutoff}
+
+        sender_name, sender_id = self._resolve_party(message, event["sender"])
+        target_name, target_id = self._resolve_party(message, event["target"])
+        channel_name = getattr(message.channel, "name", "channel")
+        guild_name = getattr(getattr(message, "guild", None), "name", "")
+
+        await self._dispatch_owo_event(
+            {
+                **event,
+                "sender": sender_name,
+                "target": target_name,
+                "sender_id": sender_id,
+                "target_id": target_id,
+                "source": "channel",
+                "channel": channel_name,
+                "guild": guild_name,
+                "event_id": key,
+            }
+        )
+
+    async def _owo_feed_loop(self) -> None:
+        """Tail data/owo_transfers.jsonl so DM transfers reach the log channel."""
+        try:
+            await asyncio.sleep(4.0)
+            path = self.owologs.dm_feed_path
+            offset = path.stat().st_size if path.is_file() else 0
+            while not self.is_closed():
+                await asyncio.sleep(3.0)
+                events, offset = read_dm_events(self.owologs.dm_feed_path, offset)
+                if not events or not self.owologs.enabled:
+                    continue
+                for doc in events:
+                    event = normalise_dm_event(doc)
+                    if not event:
+                        continue
+                    key = str(event.get("event_id") or "")
+                    if key and key in self._owo_seen:
+                        continue
+                    if key:
+                        self._owo_seen[key] = time.time()
+                    await self._dispatch_owo_event(event)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception("OwO DM feed watcher crashed")
+
     # ── Captcha solve → private DM ──────────────────────────────────────────
     async def send_captcha_dm(
         self,
@@ -1632,6 +1848,7 @@ class VPSControllerBot(commands.Bot):
         self._pool_watchdog_task = asyncio.create_task(self._captchaly_watchdog_loop())
         self._auto_backup_task = asyncio.create_task(self._auto_backup_loop())
         self._captcha_dm_task = asyncio.create_task(self._captcha_dm_loop())
+        self._owo_feed_task = asyncio.create_task(self._owo_feed_loop())
 
     async def on_ready(self) -> None:
         logger.info("Logged in as %s (ID: %s)", self.user, self.user.id if self.user else "?")
@@ -2178,6 +2395,142 @@ def register_commands(bot: VPSControllerBot) -> None:
                     "`/captchadm on` · `/captchadm off` · `/captchadm test`"
                 ),
                 COLOR_ONLINE if bot.captcha_dm_enabled else COLOR_STANDBY,
+            )
+
+        await ctx.send(embed=embed, ephemeral=True)
+
+    @bot.listen("on_message")
+    async def _owo_transfer_listener(message: discord.Message) -> None:
+        try:
+            await bot.handle_owo_transfer_message(message)
+        except Exception:
+            logger.exception("OwO transfer listener failed")
+
+    @bot.hybrid_command(
+        name="owologs",
+        description="Log every OwO cowoncy transfer (sent + received) into a channel",
+    )
+    @app_commands.describe(
+        action="set | off | status | test | mode",
+        channel="Log channel — used with: /owologs set #channel",
+        value="For mode: all (everyone) or mine (sirf aapke accounts)",
+    )
+    async def owologs_cmd(
+        ctx: commands.Context,
+        action: Optional[str] = None,
+        channel: Optional[discord.TextChannel] = None,
+        value: Optional[str] = None,
+    ) -> None:
+        if not await bot.is_user_authorized(ctx.author):
+            await ctx.send(
+                embed=build_toast_embed(
+                    "Access Restricted",
+                    "You do not have permission to manage OwO logs.",
+                    COLOR_STOPPED,
+                ),
+                ephemeral=True,
+            )
+            return
+
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await ctx.defer(ephemeral=True)
+
+        store = bot.owologs
+        choice = (action or "status").strip().lower()
+
+        if choice in ("set", "channel", "on"):
+            target = channel or (ctx.channel if isinstance(ctx.channel, discord.TextChannel) else None)
+            if target is None:
+                embed = build_toast_embed(
+                    "Channel Chahiye",
+                    "Use: `/owologs set #logs` — jis channel me transfer logs chahiye.",
+                    COLOR_STOPPED,
+                )
+            else:
+                store.set_channel(target.id)
+                perms = target.permissions_for(target.guild.me) if target.guild else None
+                warn = ""
+                if perms is not None and not (
+                    perms.send_messages and perms.embed_links
+                ):
+                    warn = "\n\n⚠️ Is channel me bot ke paas **Send Messages + Embed Links** permission nahi hai — wahan kuch nahi aayega."
+                embed = build_toast_embed(
+                    "OwO Logs ON ✅",
+                    f"Ab har OwO cowoncy transfer **{target.mention}** me log hoga.\n"
+                    f"Mode: `{store.mode}` (all = sab, mine = sirf aapke accounts){warn}",
+                    COLOR_ONLINE,
+                )
+        elif choice in ("off", "disable", "stop"):
+            store.disable()
+            embed = build_toast_embed(
+                "OwO Logs OFF ⛔",
+                "Transfer logging band kar diya. Dobara on: `/owologs set #channel`.",
+                COLOR_STANDBY,
+            )
+        elif choice in ("mode", "filter"):
+            if not value:
+                embed = build_toast_embed(
+                    "Mode Chahiye",
+                    f"Abhi: `{store.mode}`\nUse: `/owologs mode all` ya `/owologs mode mine`",
+                    COLOR_STANDBY,
+                )
+            else:
+                mode = store.set_mode(value)
+                embed = build_toast_embed(
+                    "OwO Logs Mode",
+                    (
+                        f"Ab mode: `{mode}` — "
+                        + (
+                            "har visible transfer log hoga (sab members)."
+                            if mode == "all"
+                            else "sirf aapke accounts ki transfers log hongi."
+                        )
+                    ),
+                    COLOR_ONLINE,
+                )
+        elif choice in ("test", "check"):
+            if not store.enabled or not store.channel_id:
+                embed = build_toast_embed(
+                    "Pehle Channel Set Karo",
+                    "Use: `/owologs set #logs`",
+                    COLOR_STOPPED,
+                )
+            else:
+                ok = await bot._dispatch_owo_event(
+                    {
+                        "sender": "test_acc",
+                        "target": "test_target",
+                        "amount": 1000,
+                        "source": "channel",
+                        "channel": "logs",
+                        "guild": getattr(ctx.guild, "name", "") or "",
+                        "direction": "test",
+                    }
+                )
+                embed = build_toast_embed(
+                    "Test Log Sent ✅" if ok else "Test Log Failed",
+                    (
+                        f"Ek test embed bheja <#{store.channel_id}> me."
+                        if ok
+                        else "Post nahi hua — channel permissions check karo."
+                    ),
+                    COLOR_COMPLETED if ok else COLOR_STOPPED,
+                )
+        else:
+            ch = f"<#{store.channel_id}>" if store.channel_id else "set nahi hai"
+            embed = build_toast_embed(
+                "OwO Cowoncy Logs",
+                (
+                    f"Status: **{'ON ✅' if store.enabled else 'OFF ⛔'}**\n"
+                    f"Channel: {ch}\n"
+                    f"Mode: `{store.mode}` (all = sab members, mine = sirf aapke accounts)\n"
+                    f"Transfers logged: `{store.count}`\n"
+                    f"DM feed: `{'connected' if store.dm_feed_path.is_file() else 'not found (channel logs kaafi hain)'}`\n\n"
+                    "**Setup:** `/owologs set #logs`\n"
+                    "**Test:** `/owologs test` · **Off:** `/owologs off` · **Filter:** `/owologs mode mine`\n\n"
+                    "📤 Sent · 📥 Received · 🔁 Internal · 👀 Other members — sab alag embed me."
+                ),
+                COLOR_ONLINE if store.enabled else COLOR_STANDBY,
             )
 
         await ctx.send(embed=embed, ephemeral=True)
