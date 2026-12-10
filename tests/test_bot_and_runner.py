@@ -863,21 +863,42 @@ class CaptchaDmNotifierTests(unittest.TestCase):
 class OwologsTests(unittest.TestCase):
     """OwO cowoncy transfer logging (channel mirror + DM feed)."""
 
+    @staticmethod
+    def _names(event):
+        return {k: event[k] for k in ("sender", "target", "amount")}
+
     def test_parse_transfer_variants(self):
         self.assertEqual(
-            parse_transfer("**blue** sent **5,000** cowoncy to **tanziro**!"),
+            self._names(parse_transfer("**blue** sent **5,000** cowoncy to **tanziro**!")),
             {"sender": "blue", "target": "tanziro", "amount": 5000},
         )
         self.assertEqual(
-            parse_transfer(
-                "**r0han_verma** gave **250** <:cowoncy:416043450337853441> to **acc_1**"
+            self._names(
+                parse_transfer(
+                    "**r0han_verma** gave **250** <:cowoncy:416043450337853441> to **acc_1**"
+                )
             ),
             {"sender": "r0han_verma", "target": "acc_1", "amount": 250},
         )
         self.assertEqual(
-            parse_transfer("**acc_1** → **700** → **someone**"),
+            self._names(parse_transfer("**acc_1** → **700** → **someone**")),
             {"sender": "acc_1", "target": "someone", "amount": 700},
         )
+
+    def test_parse_transfer_with_mentions(self):
+        # Real OwO format: mentions + bold amount (see live channel logs).
+        event = parse_transfer(
+            "<@123456789012345678> sent **16,000** cowoncy to <@987654321001234567>! (edited)"
+        )
+        self.assertEqual(event["amount"], 16000)
+        self.assertEqual(event["sender_id"], "123456789012345678")
+        self.assertEqual(event["target_id"], "987654321001234567")
+
+        plain = parse_transfer(
+            "<@!123456789012345678> sent 700 cowoncy to <@987654321001234567>"
+        )
+        self.assertEqual(plain["amount"], 700)
+        self.assertEqual(plain["sender_id"], "123456789012345678")
 
     def test_parse_transfer_ignores_noise(self):
         for text in (
@@ -995,6 +1016,19 @@ class OwologsTests(unittest.TestCase):
 
                     await bot.handle_owo_transfer_message(_Msg2())
                     self.assertEqual(len(sent), 1)
+
+                    # Real live format: mentions + bold amount.
+                    bot.owologs.set_mode("all")
+                    class _Msg3(_Msg):
+                        id = 558
+                        content = (
+                            "<@123456789012345678> sent **16,000** cowoncy "
+                            "to <@987654321001234567>! (edited)"
+                        )
+
+                    await bot.handle_owo_transfer_message(_Msg3())
+                    self.assertEqual(len(sent), 2)
+                    self.assertIn("16,000", sent[1].fields[2].value)
                 finally:
                     await bot.close()
 

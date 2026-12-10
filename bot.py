@@ -1119,6 +1119,7 @@ class VPSControllerBot(commands.Bot):
         self.owologs = OwologsStore(self.captchaly.base_dir)
         self._owo_feed_task: Optional[asyncio.Task] = None
         self._owo_seen: dict = {}
+        self._owo_recent_msgs: list = []
         self._owo_ids_cache: Set[str] = set()
         self._owo_ids_ts: float = 0.0
 
@@ -1259,14 +1260,41 @@ class VPSControllerBot(commands.Bot):
         store.record_event()
         return True
 
+    @staticmethod
+    def _member_display_name(message: Optional[discord.Message], user_id) -> Optional[str]:
+        guild = getattr(message, "guild", None) if message is not None else None
+        if guild is None or not user_id:
+            return None
+        try:
+            member = guild.get_member(int(user_id))
+        except (TypeError, ValueError, AttributeError):
+            return None
+        if member is None:
+            return None
+        return member.display_name or member.name
+
     async def handle_owo_transfer_message(self, message: discord.Message) -> None:
         """Mirror OwO's public transfer confirmations into the log channel."""
-        if not self.owologs.enabled or not self.owologs.channel_id:
-            return
         author = getattr(message, "author", None)
         if author is None or author.id != OWO_BOT_ID:
             return
-        event = parse_transfer(message.content or "")
+
+        text = message.content or ""
+        try:
+            self._owo_recent_msgs.append(
+                {
+                    "channel": getattr(message.channel, "name", "dm"),
+                    "text": text.replace("\n", " ")[:120],
+                    "ts": datetime.now(timezone.utc).strftime("%H:%M"),
+                }
+            )
+            del self._owo_recent_msgs[:-6]
+        except Exception:
+            pass
+
+        if not self.owologs.enabled or not self.owologs.channel_id:
+            return
+        event = parse_transfer(text)
         if not event:
             return
 
@@ -1279,8 +1307,14 @@ class VPSControllerBot(commands.Bot):
             cutoff = now - 3600.0
             self._owo_seen = {k: v for k, v in self._owo_seen.items() if v >= cutoff}
 
-        sender_name, sender_id = self._resolve_party(message, event["sender"])
-        target_name, target_id = self._resolve_party(message, event["target"])
+        sender_id = event.get("sender_id")
+        target_id = event.get("target_id")
+        sender_name = self._member_display_name(message, sender_id)
+        target_name = self._member_display_name(message, target_id)
+        if sender_name is None:
+            sender_name, sender_id = self._resolve_party(message, event["sender"])
+        if target_name is None:
+            target_name, target_id = self._resolve_party(message, event["target"])
         channel_name = getattr(message.channel, "name", "channel")
         guild_name = getattr(getattr(message, "guild", None), "name", "")
 
@@ -2406,12 +2440,21 @@ def register_commands(bot: VPSControllerBot) -> None:
         except Exception:
             logger.exception("OwO transfer listener failed")
 
+    @bot.listen("on_message_edit")
+    async def _owo_transfer_edit_listener(
+        before: discord.Message, after: discord.Message
+    ) -> None:
+        try:
+            await bot.handle_owo_transfer_message(after)
+        except Exception:
+            logger.exception("OwO transfer edit listener failed")
+
     @bot.hybrid_command(
         name="owologs",
         description="Log every OwO cowoncy transfer (sent + received) into a channel",
     )
     @app_commands.describe(
-        action="set | off | status | test | mode",
+        action="set | off | status | test | debug | mode",
         channel="Log channel — used with: /owologs set #channel",
         value="For mode: all (everyone) or mine (sirf aapke accounts)",
     )
@@ -2488,6 +2531,24 @@ def register_commands(bot: VPSControllerBot) -> None:
                     ),
                     COLOR_ONLINE,
                 )
+        elif choice in ("debug", "last", "scan"):
+            recent = list(bot._owo_recent_msgs)[-5:]
+            if not recent:
+                body = (
+                    "Bot ko abhi tak **koi OwO message nahi dikha**.\n\n"
+                    "Iska matlab: ye channel bot ke access me nahi hai "
+                    "(ya OwO wale DM/group me hai jahan ye bot nahi hai).\n\n"
+                    "→ Bot ko us channel me add karo / permission do, ya mujhe batao "
+                    "ki transfer DM me hota hai — main DM hook laga dunga."
+                )
+            else:
+                body = "\n".join(
+                    f"`#{item['channel']}` · {item['ts']} · {item['text'][:70]}"
+                    for item in recent
+                )
+                body += "\n\n_Transfer match hone par `status` me count badhta hai._"
+            embed = build_toast_embed("OwO Message Debug (last 5)", body, COLOR_STANDBY)
+
         elif choice in ("test", "check"):
             if not store.enabled or not store.channel_id:
                 embed = build_toast_embed(
