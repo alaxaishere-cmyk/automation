@@ -35,11 +35,13 @@ import webbrowser
 import sys
 import os
 import subprocess
+from typing import Optional
 from urllib.parse import quote
 
 from modules.services.yescaptcha import YesCaptchaService
 from modules.services.nopecha import NopeCaptchaService
 from modules.services.anticaptcha import AntiCaptchaService
+from modules.captcha_keys import SOLVE_COST, load_pool, mask_key
 from modules.services.captchaly import CaptchalyService
 
 import core.state as state
@@ -82,6 +84,8 @@ class WebSolver:
         self.site_key = DEFAULT_SITEKEY
         self._sitekey_checked_at = 0.0
         self.auth_url = OAUTH_URL
+        self.key_pool = None
+        self.last_solve_error: Optional[str] = None
         self._reload_service()
 
     # ---------------------------------------------------------------- helpers
@@ -98,6 +102,10 @@ class WebSolver:
         self.enabled = cfg.get("enabled", True)
         self.browser_cfg = cfg.get("browser_config", {})
         self.solver_cfg = cfg
+        if self.key_pool is None:
+            base_dir = getattr(self.bot, "base_dir", None)
+            if base_dir:
+                self.key_pool = load_pool(base_dir)
         self._build_service(self.active_service_name)
 
     def _build_service(self, name):
@@ -204,6 +212,11 @@ class WebSolver:
             return False
 
         for service_name in services:
+            if service_name == "captchaly" and self.key_pool is not None:
+                if await self._auto_verify_captchaly(max(1, tries), page_url):
+                    return True
+                continue
+
             self._build_service(service_name)
             balance_ok = True
             try:
@@ -234,7 +247,76 @@ class WebSolver:
             self._log("WARN", f"{service_name.capitalize()} could not solve - failing over.")
         return False
 
+    async def _auto_verify_captchaly(self, tries: int, page_url=None) -> bool:
+        """Solve with the pooled keys, switching instantly when a key is spent.
+
+        A free key only holds ~$0.10, so "key out of credits" is the normal case,
+        not an error: mark it, take the next one and keep going on the *same*
+        challenge. Only when every key is empty do we report failure.
+        """
+        pool = self.key_pool
+        pool.sync_from_settings()
+        try:
+            await pool.refresh()
+        except Exception:
+            pass
+
+        seen = set()
+        for _ in range(max(1, len(pool.entries) + 2)):
+            entry = pool.current()
+            if entry is None:
+                self.last_solve_error = "keys_exhausted"
+                self._log(
+                    "ERROR",
+                    "Captchaly: saari API keys khatam (balance 0) — panel → API Keys me nayi key add karo.",
+                )
+                return False
+            key = entry["key"]
+            if key in seen and len(seen) >= len(pool.usable()):
+                self.last_solve_error = "keys_exhausted"
+                return False
+            seen.add(key)
+
+            self._build_service("captchaly")
+            self.service.api_key = key
+            self.service.site_key = self.site_key
+            self._log(
+                "SYS",
+                f"Auto-solve using Captchaly ({mask_key(key)}"
+                + (f", ${entry['balance']:.4f}" if entry.get("balance") is not None else "")
+                + ")...",
+            )
+
+            for attempt in range(1, tries + 1):
+                ok = await self._attempt_solve("captchaly", attempt)
+                if ok:
+                    pool.spend(key)
+                    pool.write_settings_key(key)
+                    return True
+
+                err = self.last_solve_error
+                if err in ("insufficient", "invalid_key"):
+                    pool.mark_exhausted(key, err)
+                    left = len(pool.usable())
+                    self._log(
+                        "WARN",
+                        f"Key {mask_key(key)} {'out of credits' if err == 'insufficient' else 'invalid'}"
+                        f" — switching to next key instantly ({left} usable left).",
+                    )
+                    break  # next key, no sleep
+                if attempt < tries:
+                    delay = 3 * attempt
+                    self._log(
+                        "SYS",
+                        f"Captchaly attempt {attempt} failed - retrying in {delay}s...",
+                    )
+                    await asyncio.sleep(delay)
+
+        self.last_solve_error = "keys_exhausted" if pool.exhausted() else self.last_solve_error
+        return False
+
     async def _attempt_solve(self, service_name, attempt):
+        self.last_solve_error = None
         headers = {
             "Authorization": self.bot.token,
             "Content-Type": "application/json",
@@ -297,6 +379,7 @@ class WebSolver:
                 self.service.site_key = self.site_key
                 token = await self.service.solve_hcaptcha(1)
                 if not token:
+                    self.last_solve_error = getattr(self.service, "last_error", None)
                     self._log("ERROR", f"{service_name.capitalize()} returned no token.")
                     return False
 

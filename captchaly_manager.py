@@ -531,6 +531,11 @@ class CaptchalyConfigManager:
             _atomic_write_json(self.pool_file, payload)
         except Exception as exc:
             logger.warning("Could not persist Captchaly pool file: %s", exc)
+        # Keep NeuraSelf's shared pool in sync (instant key switching there).
+        try:
+            self._sync_pool_files()
+        except Exception as exc:
+            logger.debug("Pool mirror failed: %s", exc)
 
     def list_settings_files(self) -> List[Path]:
         if not self.config_dir.is_dir():
@@ -640,6 +645,54 @@ class CaptchalyConfigManager:
             updated_count += 1
 
         return updated_count
+
+    def _sync_pool_files(self) -> int:
+        """Mirror the whole key pool into NeuraSelf's shared pool file.
+
+        NeuraSelf (blue-toolkit) reads ``config/captchaly_keys.json`` before every
+        solve, so writing all keys here is what makes "unlimited keys" work: when
+        one key runs out it instantly switches without a restart.
+        """
+        import os as _os
+        import time as _time
+
+        active_key = self.get_current_api_key() or ""
+        entries = []
+        for entry in self.pool:
+            entries.append(
+                {
+                    "key": entry.key,
+                    "email": getattr(entry, "email", "") or "",
+                    "balance": entry.balance,
+                    "status": "exhausted" if (entry.balance is not None and entry.balance <= self.min_balance) else ("active" if entry.key == active_key else "ready"),
+                    "last_checked": getattr(entry, "last_checked", 0.0) or 0.0,
+                }
+            )
+        if not entries and active_key:
+            entries = [{"key": active_key, "email": "", "balance": None, "status": "active", "last_checked": 0.0}]
+
+        payload = {
+            "active": active_key,
+            "updated_at": _time.time(),
+            "keys": entries,
+        }
+
+        written = 0
+        targets = [self.config_dir / "captchaly_keys.json"]
+        for fpath in self.list_settings_files():
+            partner = fpath.parent / "captchaly_keys.json"
+            if partner not in targets:
+                targets.append(partner)
+        for path in targets:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+                _os.replace(tmp, path)
+                written += 1
+            except Exception as exc:
+                logger.debug("Pool sync failed for %s: %s", path, exc)
+        return written
 
     async def add_keys_bulk(self, raw_keys: Sequence[str]) -> BulkSaveResult:
         """

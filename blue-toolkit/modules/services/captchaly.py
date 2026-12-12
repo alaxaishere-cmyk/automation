@@ -20,6 +20,7 @@ blue-toolkit - https://github.com/alaxaishere-cmyk/blue-toolkit
 
 import aiohttp
 import asyncio
+from typing import Optional
 
 
 class CaptchalyService:
@@ -38,6 +39,12 @@ class CaptchalyService:
         self.bot = bot
         self.api_key = api_key
         self.site_key = site_key
+        # Filled in by solve_hcaptcha/get_balance so the caller can rotate keys:
+        #   "insufficient" -> no funds (rotate), "invalid_key" -> 401 (drop),
+        #   "no_token" / "http_<code>" -> transient (keep the key).
+        self.last_error: Optional[str] = None
+        self.last_status: Optional[int] = None
+        self.email: str = ""
 
     def _log(self, level, message):
         try:
@@ -52,10 +59,17 @@ class CaptchalyService:
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                    self.last_status = resp.status
+                    if resp.status == 401:
+                        self.last_error = "invalid_key"
+                        self._log("WARN", "Captchaly balance HTTP 401 (invalid key)")
+                        return 0
                     if resp.status != 200:
                         self._log("WARN", f"Captchaly balance HTTP {resp.status}")
                         return 0
                     data = await resp.json(content_type=None)
+                    if isinstance(data, dict) and data.get("email"):
+                        self.email = str(data["email"])
                     for field in ("balance", "credits", "amount"):
                         if field in data:
                             try:
@@ -70,6 +84,8 @@ class CaptchalyService:
     @staticmethod
     def _extract_token(payload):
         if not isinstance(payload, dict):
+            if self.last_error is None:
+                self.last_error = "no_token"
             return None
         for field in ("token", "solution", "gRecaptchaResponse", "response", "captcha"):
             value = payload.get(field)
@@ -83,7 +99,10 @@ class CaptchalyService:
         return None
 
     async def solve_hcaptcha(self, retries=3):
+        self.last_error = None
+        self.last_status = None
         if not self.api_key:
+            self.last_error = "invalid_key"
             self._log("ERROR", "Captchaly API key missing.")
             return None
 
@@ -97,6 +116,7 @@ class CaptchalyService:
                 try:
                     self._log("SYS", f"Creating Captchaly task (Attempt {attempt + 1})...")
                     async with session.get(url, timeout=aiohttp.ClientTimeout(total=180)) as resp:
+                        self.last_status = resp.status
                         if resp.status == 200:
                             try:
                                 data = await resp.json(content_type=None)
@@ -109,15 +129,27 @@ class CaptchalyService:
                             message = ""
                             if isinstance(data, dict):
                                 message = str(data.get("error") or data.get("message") or data)[:160]
+                            lowered = message.lower()
+                            if any(
+                                word in lowered
+                                for word in ("insufficient", "no funds", "balance", "credit")
+                            ):
+                                self.last_error = "insufficient"
+                            elif any(word in lowered for word in ("invalid", "unauthorized", "key")):
+                                self.last_error = "invalid_key"
+                            else:
+                                self.last_error = "no_token"
                             self._log("ERROR", f"Captchaly response missing token: {message}")
                             await asyncio.sleep(2 * (attempt + 1))
                         elif resp.status == 429:
                             self._log("ERROR", "Captchaly: concurrency limit reached (429) - backing off.")
                             await asyncio.sleep(6 * (attempt + 1))
                         elif resp.status == 402:
+                            self.last_error = "insufficient"
                             self._log("ERROR", "Captchaly: not enough funds (402) - add balance.")
                             break
                         elif resp.status == 401:
+                            self.last_error = "invalid_key"
                             self._log("ERROR", "Captchaly: invalid API key (401).")
                             break
                         elif resp.status == 503:
@@ -129,6 +161,7 @@ class CaptchalyService:
                                 self._log("ERROR", f"Captchaly error {resp.status}: {str(data)[:160]}")
                             except Exception:
                                 self._log("ERROR", f"Captchaly error {resp.status}")
+                            self.last_error = f"http_{resp.status}"
                             await asyncio.sleep(3 * (attempt + 1))
                 except asyncio.TimeoutError:
                     self._log("ERROR", "Captchaly task timed out (180s limit).")

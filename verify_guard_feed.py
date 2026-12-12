@@ -24,6 +24,7 @@ EVENT_LABELS = {
     "solved": "Verified automatically",
     "failed": "Verification failed",
     "ban": "OwO ban notice",
+    "keys_exhausted": "Captchaly keys exhausted",
 }
 
 
@@ -50,6 +51,7 @@ class VerifyGuardStore:
         "solved_count": 0,
         "failed_count": 0,
         "ban_count": 0,
+        "keys_exhausted_count": 0,
         "last_event_ts": 0.0,
     }
     DEFAULTS: Dict[str, Any] = {**SETTINGS, **STATS}
@@ -125,6 +127,7 @@ class VerifyGuardStore:
             "solved": "solved_count",
             "failed": "failed_count",
             "ban": "ban_count",
+            "keys_exhausted": "keys_exhausted_count",
         }.get(event)
         if key:
             self.values[key] = int(self.values.get(key) or 0) + 1

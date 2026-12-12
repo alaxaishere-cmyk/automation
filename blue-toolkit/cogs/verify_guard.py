@@ -57,6 +57,7 @@ class VerifyGuard(commands.Cog):
         self._solved = False
         self._attempts = 0
         self._warning = (None, None)
+        self._keys_alerted_at = 0.0
 
     # ------------------------------------------------------------------ utils
     def _cfg(self):
@@ -69,6 +70,38 @@ class VerifyGuard(commands.Cog):
         return (
             getattr(self.bot, "username", None)
             or str(getattr(getattr(self.bot, "user", None), "id", "account"))
+        )
+
+    def _pool(self):
+        try:
+            return getattr(getattr(self.bot, "web_solver", None), "key_pool", None)
+        except Exception:
+            return None
+
+    def _pool_summary(self):
+        try:
+            pool = self._pool()
+            return pool.summary() if pool is not None else {}
+        except Exception:
+            return {}
+
+    def _emit_keys_exhausted(self, count=1):
+        """Alert (max once / 10 min) when every Captchaly key is empty."""
+        now = time.time()
+        if now - self._keys_alerted_at < 600:
+            return
+        self._keys_alerted_at = now
+        summary = self._pool_summary()
+        self._emit(
+            "keys_exhausted",
+            prompt=self._active_prompt,
+            count=count,
+            total_keys=summary.get("total_keys", 0),
+            usable_keys=summary.get("usable_keys", 0),
+        )
+        self.bot.log(
+            "ERROR",
+            "[GUARD] Saari Captchaly keys khatam (balance 0) — panel se nayi key add karo.",
         )
 
     def _emit(self, event, **fields):
@@ -176,6 +209,16 @@ class VerifyGuard(commands.Cog):
         max_attempts = max(1, int(cfg["max_attempts"]))
         escalate_after = deadline_sec * 0.45  # ping before the window closes
 
+        pool = self._pool()
+        if pool is not None:
+            try:
+                if pool.exhausted():
+                    self._emit_keys_exhausted(0)
+                    self._active_prompt = None
+                    return
+            except Exception:
+                pass
+
         started = time.monotonic()
         attempt = 0
         escalated = False
@@ -201,6 +244,16 @@ class VerifyGuard(commands.Cog):
                     self.bot.log(
                         "ERROR", f"[GUARD] auto_verify crashed (attempt {attempt}): {exc}"
                     )
+
+                if not ok:
+                    err = getattr(
+                        getattr(self.bot, "web_solver", None), "last_solve_error", None
+                    )
+                    if err == "keys_exhausted":
+                        # No funded key left: retrying cannot help, tell the operator.
+                        self._emit_keys_exhausted(attempt)
+                        self._active_prompt = None
+                        return
 
                 if ok or self._solved:
                     self._solved = True
