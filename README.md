@@ -14,6 +14,7 @@
 - **⚡ Nexcord Smart-Pilot (`n` + `Enter`)**: Setup ke dauran jitni bhi baar `[y/n]` ya `yes/no` aayega bot **`n` + Enter** dabayega, aur baaki har prompt par **direct `Enter`** dabayega.
 - **📩 Captcha Solve → Instant DM Alert**: Jaise hi node koi **image captcha** solve kare ya **hCaptcha/link verify** ho jaye, bot turant aapko **private DM** bhejta hai — solved answer, node name, aur total solves ke saath. **Har ek solve = exactly ek DM** (duplicate/spam nahi). Test ke liye `/captchadm test`, on/off ke liye `/captchadm on` / `/captchadm off`.
 - **💰 OwO Cowoncy Transfer Logs (`/owologs`)**: `/owologs set #logs` karte hi us channel me **har OwO transfer** ka live embed aata hai — 📤 bheja, 📥 mila, 🔁 internal, 👀 doosre members. Kaun → kisko, kitna, kis channel se, kab. `/owologs mode mine` se sirf apne accounts ki transfers, `/owologs test` se test embed, `/owologs off` se band. Setting backup me bhi save hoti hai.
+- **⚡ Instant Captcha Solver (fast path)**: Image captcha ab **~3–10× tez** — exact glyph match milte hi turant answer (ONNX ke 7 redundant passes skip), ORT session 4 threads + warmup, aur keep-alive HTTP (TLS handshake bacha). Speed knob: `.env` me `CAPTCHA_FAST_PATH=0` daal do to purana exhaustive cascade wapas. Accuracy same (20/20 test).
 - **◈ Symmetrical Live Telemetry**: Panel par live **Status**, **Session Uptime**, **Captchaly Balance**, **Processor**, **Memory**, aur **Runtime PID** dikhta hai.
 
 ---

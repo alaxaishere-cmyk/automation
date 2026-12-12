@@ -105,6 +105,29 @@ class TestCascadeSolver(unittest.TestCase):
         self.assertTrue(candidates)
         self.assertEqual(candidates[0][0], letters)
 
+    def test_fast_path_matches_full_cascade(self):
+        """FAST_PATH must never change the winning answer, only the time."""
+        from modules.captcha_solver import CaptchaSolver
+
+        random.seed(4242)
+        images = []
+        for _ in range(4):
+            letters = "".join(
+                random.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(5)
+            )
+            images.append((letters, build_captcha(letters)))
+        try:
+            CaptchaSolver.FAST_PATH = True
+            fast = [self.solver.solve_pil_candidates(img, 5) for _, img in images]
+            CaptchaSolver.FAST_PATH = False
+            full = [self.solver.solve_pil_candidates(img, 5) for _, img in images]
+        finally:
+            CaptchaSolver.FAST_PATH = True
+        for (letters, _), fast_res, full_res in zip(images, fast, full):
+            self.assertTrue(fast_res)
+            self.assertEqual(fast_res[0][0], letters)
+            self.assertEqual(fast_res[0][0], full_res[0][0])
+
     def test_letter_count_is_clamped(self):
         candidates = self.solver.solve_pil_candidates(build_captcha("abcde"), 999)
         self.assertTrue(candidates)

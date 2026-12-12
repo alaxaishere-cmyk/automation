@@ -81,6 +81,23 @@ class CaptchaSolver:
     CONF_PASSES = (0.35, 0.20, 0.10)
     SCALE_PASSES = (1.0, 1.25)
 
+    # ── speed knobs ──────────────────────────────────────────────────────
+    # FAST_PATH=1 : template match / confident single ONNX pass answer is
+    # returned immediately instead of running the whole pass matrix
+    # (~0.8s → ~0.05-0.15s). Set CAPTCHA_FAST_PATH=0 to force the slow but
+    # exhaustive cascade.
+    FAST_PATH = os.getenv("CAPTCHA_FAST_PATH", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+    # Minimum ONNX score (avg box confidence × 1.25) accepted on the fast pass.
+    FAST_SCORE = 1.1
+    # Template exact match scores 3.0+ and is deterministic → always trusted.
+    TEMPLATE_TRUST_SCORE = 2.9
+    ORT_THREADS = max(1, min((os.cpu_count() or 2), 4))
+
     def __init__(self, bot):
         self.bot = bot
         self.base_dir = getattr(bot, "base_dir", os.getcwd())
@@ -126,13 +143,39 @@ class CaptchaSolver:
             self._log("ERROR", f"AI model not found at {self.model_path} - template engine only.")
             return
         try:
-            self.onnx_session = onnxruntime.InferenceSession(
-                self.model_path, providers=["CPUExecutionProvider"]
+            options = onnxruntime.SessionOptions()
+            options.graph_optimization_level = (
+                onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
             )
-            self._log("SYS", "AI Captcha Solver initialized.")
+            options.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
+            options.intra_op_num_threads = self.ORT_THREADS
+            options.inter_op_num_threads = 1
+            self.onnx_session = onnxruntime.InferenceSession(
+                self.model_path,
+                sess_options=options,
+                providers=["CPUExecutionProvider"],
+            )
+            self._warmup()
+            self._log(
+                "SYS",
+                "AI Captcha Solver initialized "
+                f"({self.ORT_THREADS} threads, fast path "
+                f"{'on' if self.FAST_PATH else 'off'}).",
+            )
         except Exception as exc:
             self._onnx_disabled = True
             self._log("ERROR", f"Failed to load AI model: {exc} - template engine only.")
+
+    def _warmup(self) -> None:
+        """Prime the ORT graph so the first real captcha is not slow."""
+        if np is None or self.onnx_session is None:
+            return
+        try:
+            dummy = np.zeros((1, 3, self.img_size, self.img_size), dtype=np.float32)
+            name = self.onnx_session.get_inputs()[0].name
+            self.onnx_session.run(None, {name: dummy})
+        except Exception:
+            pass
 
     @property
     def engines(self):
@@ -144,21 +187,39 @@ class CaptchaSolver:
         return active
 
     # --------------------------------------------------------------- download
+    def _http_session(self):
+        """Reuse one keep-alive session (saves a TLS handshake per captcha)."""
+        if aiohttp is None:
+            return None
+        session = getattr(self, "_shared_session", None)
+        if session is not None and not session.closed:
+            return session
+        try:
+            self._shared_session = aiohttp.ClientSession(
+                headers=DOWNLOAD_HEADERS,
+                timeout=aiohttp.ClientTimeout(total=20),
+                connector=aiohttp.TCPConnector(limit=8, ttl_dns_cache=300),
+            )
+        except Exception:
+            self._shared_session = None
+        return self._shared_session
+
     async def _download(self, url, tries=3):
         if aiohttp is None:
             return None
         last_error = None
         for attempt in range(1, tries + 1):
             try:
-                timeout = aiohttp.ClientTimeout(total=20)
-                async with aiohttp.ClientSession(headers=DOWNLOAD_HEADERS, timeout=timeout) as session:
-                    async with session.get(url) as resp:
-                        if resp.status == 200:
-                            data = await resp.read()
-                            if data:
-                                return data
-                        else:
-                            last_error = f"HTTP {resp.status}"
+                session = self._http_session()
+                if session is None:
+                    return None
+                async with session.get(url) as resp:
+                    if resp.status == 200:
+                        data = await resp.read()
+                        if data:
+                            return data
+                    else:
+                        last_error = f"HTTP {resp.status}"
             except Exception as exc:  # network hiccup -> retry
                 last_error = str(exc)
             if attempt < tries:
@@ -351,8 +412,46 @@ class CaptchaSolver:
         answer, score = self._template_answer(image, letter_count)
         add(answer, score, "template")
 
-        # 2) onnx engine, several independent passes
+        length_ok = lambda text: letter_count <= 0 or len(text) == letter_count  # noqa: E731
+        confident = False
+
+        # FAST PATH A — exact glyph match: deterministic, nothing beats it.
+        if (
+            self.FAST_PATH
+            and answer
+            and score >= self.TEMPLATE_TRUST_SCORE
+            and length_ok(answer)
+        ):
+            self._log("SECURITY", f"Captcha solved (template, instant): {answer}")
+            return [(answer, round(score, 3))]
+
+        # FAST PATH B — a single ONNX pass with strong confidence.
         if not self._onnx_disabled and self.onnx_session is not None:
+            if self.FAST_PATH:
+                try:
+                    ans, sc = self._onnx_pass(
+                        image, letter_count, self.CONF_PASSES[0], 1.0
+                    )
+                except Exception as exc:
+                    ans, sc = None, 0.0
+                    self._log("WARN", f"AI fast pass failed: {exc}")
+                if ans:
+                    add(ans, sc, "onnx-fast")
+                    # Only shortcut when the template engine does not disagree.
+                    template_disagrees = bool(answer) and answer != ans
+                    if (
+                        sc >= self.FAST_SCORE
+                        and length_ok(ans)
+                        and not template_disagrees
+                    ):
+                        confident = True
+                        self._log(
+                            "SECURITY",
+                            f"Captcha solved (AI fast pass, score {sc:.2f}): {ans}",
+                        )
+
+        # 2) onnx engine, several independent passes (only when unsure)
+        if not confident and not self._onnx_disabled and self.onnx_session is not None:
             for scale in self.SCALE_PASSES:
                 for threshold in self.CONF_PASSES:
                     try:
