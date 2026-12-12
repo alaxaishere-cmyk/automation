@@ -1,0 +1,346 @@
+"""Tests for the Verify Guard (NeuraSelf detection + controller DM feed)."""
+
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "blue-toolkit"))
+
+from bot import create_bot_from_env  # noqa: E402
+from owo_logger import read_dm_events  # noqa: E402
+from verify_guard_feed import (  # noqa: E402
+    VerifyGuardStore,
+    event_key,
+    normalise_event,
+)
+
+from modules.verify_guard import (  # noqa: E402
+    VerifyGuardConfig,
+    collect_urls,
+    compact,
+    emit_event,
+    is_ban_notice,
+    is_verified_notice,
+    is_verify_prompt,
+    pick_verify_url,
+    prompt_id,
+    strip_invisible,
+)
+
+# The exact wording OwO used on the live server, invisible characters included.
+LIVE_PROMPT = (
+    "<@1344685549176225912>, ar\u200be y\u200bou a\u200b rea\u200bl human\u200b? "
+    "Pleas\u200be us\u200be t\u200bhe lin\u200bk be\u200blow s\u200bo I\u200b ca\u200bn c\u200bheck!\n"
+    "<:blank:427371936482328596> **|** Plea\u200bse com\u200bplete th\u200bis w\u200bithin 1\u200b0 "
+    "minute\u200bs o\u200br i\u200bt ma\u200by res\u200bult i\u200bn a\u200b ban!"
+)
+
+
+class _Author:
+    id = 408785106942164992
+
+
+class _Component:
+    def __init__(self, url):
+        self.url = url
+        self.children = []
+
+
+class _Message:
+    def __init__(self, content="", components=None, embeds=None):
+        self.content = content
+        self.components = components or []
+        self.embeds = embeds or []
+
+
+class VerifyGuardDetectionTests(unittest.TestCase):
+    def test_zero_width_prompt_detected(self):
+        self.assertTrue(is_verify_prompt(LIVE_PROMPT))
+        # Proves the old plain-text match would have failed.
+        self.assertNotIn("are you a real human", LIVE_PROMPT)
+
+    def test_plain_and_partial_prompts(self):
+        self.assertTrue(is_verify_prompt("are you a real human? Please use the link below"))
+        self.assertTrue(is_verify_prompt("Please complete this within 10 minutes"))
+        self.assertTrue(is_verify_prompt("AR E YOU A REAL HUMAN"))
+
+    def test_unrelated_messages_ignored(self):
+        for text in ("owo cash", "owo send @x 100", "", None, "you currently have 284,137 cowoncy"):
+            self.assertFalse(is_verify_prompt(text))
+
+    def test_verified_and_ban_notices(self):
+        self.assertTrue(is_verified_notice("You have been successfully verified!"))
+        self.assertTrue(is_verified_notice("Verification complete, have fun"))
+        self.assertFalse(is_verified_notice("are you a real human?"))
+        self.assertTrue(is_ban_notice("You have been banned for 1H for macros or botting!"))
+        self.assertTrue(is_ban_notice("temporarily banned"))
+        self.assertFalse(is_ban_notice("owo cash"))
+
+    def test_strip_and_compact(self):
+        self.assertEqual(strip_invisible("a\u200bb\u00adc\ufeffd"), "abcd")
+        self.assertEqual(compact("Ar\u200be You A Real Human?"), "areyouarealhuman")
+
+    def test_collect_urls_prefers_owobot(self):
+        message = _Message(
+            content="Verify <https://example.com/x>",
+            components=[_Component("https://owobot.com/verify?token=abc")],
+        )
+        urls = collect_urls(message)
+        self.assertIn("https://owobot.com/verify?token=abc", urls)
+        self.assertEqual(
+            pick_verify_url(urls), "https://owobot.com/verify?token=abc"
+        )
+        self.assertEqual(pick_verify_url([]), "https://owobot.com/captcha")
+
+    def test_prompt_id_is_stable_within_window(self):
+        a = prompt_id("acc_1", "https://owobot.com/x", ts=1000.0)
+        b = prompt_id("acc_1", "https://owobot.com/x", ts=1100.0)
+        c = prompt_id("acc_1", "https://owobot.com/x", ts=5000.0)
+        self.assertEqual(a, b)
+        self.assertNotEqual(a, c)
+
+
+class VerifyGuardConfigTests(unittest.TestCase):
+    def test_config_roundtrip_and_shared_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg = VerifyGuardConfig(base)
+            self.assertTrue(cfg["enabled"])
+            cfg.set("enabled", False)
+            cfg.set("retry_sec", 15)
+
+            # The controller reads/writes the very same file.
+            store = VerifyGuardStore(base)
+            self.assertFalse(store["enabled"])
+            self.assertEqual(store["retry_sec"], 15)
+            store.set("enabled", True)
+            self.assertTrue(VerifyGuardConfig(base)["enabled"])
+
+    def test_event_feed_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            emit_event(base, {"event": "detected", "account": "acc_1", "url": "u"})
+            emit_event(base, {"event": "solved", "account": "acc_1", "attempt": 2})
+            path = base / "data" / "verify_events.jsonl"
+            events, _ = read_dm_events(path, 0)
+            self.assertEqual([e["event"] for e in events], ["detected", "solved"])
+            normalised = [normalise_event(e) for e in events]
+            self.assertEqual(normalised[0]["account"], "acc_1")
+            self.assertNotEqual(event_key(normalised[0]), event_key(normalised[1]))
+
+    def test_normalise_rejects_unknown_events(self):
+        self.assertIsNone(normalise_event({"event": "weird", "ts": 1.0}))
+        self.assertIsNone(normalise_event({"event": "detected"}))
+        self.assertEqual(normalise_event({"event": "ban", "ts": 1.0})["account"], "account")
+
+
+class VerifyGuardControllerTests(unittest.TestCase):
+    def _make_bot(self, tmp):
+        old = os.environ.get("TARGET_COMMAND")
+        os.environ["TARGET_COMMAND"] = f"cd {tmp} && python3 -c pass"
+        try:
+            return create_bot_from_env(enable_message_content=False)
+        finally:
+            if old is None:
+                os.environ.pop("TARGET_COMMAND", None)
+            else:
+                os.environ["TARGET_COMMAND"] = old
+
+    def test_each_stage_sends_one_dm(self):
+        async def runner():
+            with tempfile.TemporaryDirectory() as tmp:
+                bot = self._make_bot(tmp)
+                try:
+                    sent = []
+
+                    class _FakeUser:
+                        async def send(self, embed=None, **kwargs):
+                            sent.append(embed)
+
+                    bot.get_user = lambda uid: _FakeUser()
+                    bot.vguard.set("enabled", True)
+
+                    for event in (
+                        {"event": "detected", "account": "acc_1", "url": "https://owobot.com/captcha"},
+                        {"event": "escalate", "account": "acc_1", "attempt": 7, "minutes_left": 7},
+                        {"event": "solved", "account": "acc_1", "attempt": 2},
+                        {"event": "failed", "account": "acc_1"},
+                        {"event": "ban", "account": "acc_1", "text": "banned for 1H"},
+                    ):
+                        await bot.send_verify_dm(event)
+
+                    self.assertEqual(len(sent), 5)
+                    titles = [e.title for e in sent]
+                    self.assertIn("⚠️ Real-Human Check Detected", titles[0])
+                    self.assertIn("❗ Still Unsolved", titles[1])
+                    self.assertIn("✅ Verified Automatically", titles[2])
+                    self.assertIn("❌ Verification Failed", titles[3])
+                    self.assertIn("⛔ OwO Ban Notice", titles[4])
+                    # A verify link is always reachable from the DM.
+                    self.assertTrue(sent[0].fields[3].value.startswith("[Open link]"))
+                finally:
+                    await bot.close()
+
+        asyncio.run(runner())
+
+    def test_disabled_guard_sends_nothing_but_test_works(self):
+        async def runner():
+            with tempfile.TemporaryDirectory() as tmp:
+                bot = self._make_bot(tmp)
+                try:
+                    sent = []
+
+                    class _FakeUser:
+                        async def send(self, embed=None, **kwargs):
+                            sent.append(embed)
+
+                    bot.get_user = lambda uid: _FakeUser()
+                    bot.vguard.set("enabled", False)
+                    self.assertFalse(
+                        await bot.send_verify_dm({"event": "detected", "account": "a"})
+                    )
+                    self.assertTrue(
+                        await bot.send_verify_dm({"event": "detected", "account": "a"}, test=True)
+                    )
+                    self.assertEqual(len(sent), 1)
+                    self.assertIn("Test", sent[0].title)
+                finally:
+                    await bot.close()
+
+        asyncio.run(runner())
+
+    def test_toggle_writes_shared_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = VerifyGuardStore(base)
+            store.set("enabled", False)
+            self.assertFalse(VerifyGuardConfig(base)["enabled"])
+            self.assertGreater(store["max_attempts"], 0)
+            self.assertEqual(store.dm_user_id, 1556361490456649798)
+
+
+class VerifyGuardCogTests(unittest.TestCase):
+    """The NeuraSelf-side cog: retry until solved, never stop the process."""
+
+    def test_retries_until_solved_and_emits_events(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "verify_guard_cog",
+            ROOT / "blue-toolkit" / "cogs" / "verify_guard.py",
+        )
+        cog_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cog_module)
+
+        class _FakeSolver:
+            def __init__(self):
+                self.calls = 0
+
+            async def auto_verify(self, tries=2, page_url=None):
+                self.calls += 1
+                self.last_page = page_url
+                return self.calls >= 2
+
+        class _FakeBot:
+            username = "acc_1"
+
+            class _User:
+                id = 999
+
+            user = _User()
+
+            def __init__(self, base):
+                self.base_dir = str(base)
+                self.config = {"core": {"monitor_bot_id": "408785106942164992"}}
+                self.web_solver = _FakeSolver()
+                self.logs = []
+                self.stopped = False
+
+            def log(self, level, message):
+                self.logs.append((level, message))
+
+            async def stop(self):  # must never be called by the guard
+                self.stopped = True
+
+        async def runner():
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                cfg = VerifyGuardConfig(base)
+                cfg.set("retry_sec", 1)
+                cfg.set("max_attempts", 3)
+                cfg.set("notify_after_attempt", 1)
+
+                bot = _FakeBot(base)
+                cog = cog_module.VerifyGuard(bot)
+
+                msg = _Message(content=LIVE_PROMPT, components=[_Component("https://owobot.com/verify?t=1")])
+                msg.author = _Author()
+                msg.created_at = None
+                msg.channel = type("C", (), {"name": "bluearmy1"})()
+
+                await cog.on_message(msg)
+                for _ in range(40):
+                    if cog._task is not None and cog._task.done():
+                        break
+                    await asyncio.sleep(0.2)
+
+                events, _ = read_dm_events(base / "data" / "verify_events.jsonl", 0)
+                kinds = [e["event"] for e in events]
+                self.assertIn("detected", kinds)
+                self.assertIn("escalate", kinds)
+                self.assertIn("solved", kinds)
+                self.assertEqual(bot.web_solver.last_page, "https://owobot.com/verify?t=1")
+                self.assertEqual(bot.web_solver.calls, 2)
+                self.assertFalse(bot.stopped)
+
+                # Same challenge twice -> no duplicate work.
+                calls_before = bot.web_solver.calls
+                await cog.on_message(msg)
+                self.assertEqual(bot.web_solver.calls, calls_before)
+
+        asyncio.run(runner())
+
+    def test_ban_notice_emits_alert(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "verify_guard_cog2",
+            ROOT / "blue-toolkit" / "cogs" / "verify_guard.py",
+        )
+        cog_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cog_module)
+
+        class _FakeBot:
+            username = "acc_1"
+
+            def __init__(self, base):
+                self.base_dir = str(base)
+                self.config = {"core": {"monitor_bot_id": "408785106942164992"}}
+                self.logs = []
+
+            def log(self, level, message):
+                self.logs.append((level, message))
+
+        async def runner():
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                bot = _FakeBot(base)
+                cog = cog_module.VerifyGuard(bot)
+                msg = _Message(content="You have been banned for 1H for macros or botting!")
+                msg.author = _Author()
+                msg.channel = type("C", (), {"name": "bluearmy1"})()
+                await cog.on_message(msg)
+                events, _ = read_dm_events(base / "data" / "verify_events.jsonl", 0)
+                self.assertEqual([e["event"] for e in events], ["ban"])
+
+        asyncio.run(runner())
+
+
+if __name__ == "__main__":
+    unittest.main()

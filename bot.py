@@ -43,6 +43,12 @@ from process_manager import (
     VPSProcessManager,
     ANSI_ESCAPE_RE,
 )
+from verify_guard_feed import (
+    EVENT_LABELS,
+    VerifyGuardStore,
+    event_key,
+    normalise_event,
+)
 
 load_dotenv()
 
@@ -1120,8 +1126,154 @@ class VPSControllerBot(commands.Bot):
         self._owo_feed_task: Optional[asyncio.Task] = None
         self._owo_seen: dict = {}
         self._owo_recent_msgs: list = []
+
+        # Verify Guard (real-human challenge feed)
+        self.vguard = VerifyGuardStore(self.captchaly.base_dir)
+        self._vguard_task: Optional[asyncio.Task] = None
+        self._vguard_seen: dict = {}
+        self.vguard_dm_total: int = 0
         self._owo_ids_cache: Set[str] = set()
         self._owo_ids_ts: float = 0.0
+
+    # ── Verify Guard (OwO "are you a real human?") ──────────────────────────
+    def _build_verify_embed(self, event: dict) -> discord.Embed:
+        kind = event.get("event") or "detected"
+        account = str(event.get("account") or "account")[:40]
+        url = str(event.get("url") or "")
+        attempt = event.get("attempt")
+
+        if kind == "detected":
+            title = "⚠️ Real-Human Check Detected"
+            color = COLOR_STANDBY
+            if event.get("enabled") is False or event.get("auto") is False:
+                desc = (
+                    f"**{account}** par OwO ka verify challenge aaya hai aur "
+                    "**auto-solve OFF** hai.\n"
+                    "Turant link kholo aur solve karo — 10 minute ke andar, "
+                    "warna ban lagega."
+                )
+            else:
+                desc = (
+                    f"**{account}** par OwO ka verify challenge aaya.\n"
+                    "Guard **khud solve kar raha hai** (hCaptcha via Captchaly, "
+                    "25 sec retry) — tumhe kuch karne ki zarurat nahi.\n"
+                    "_Sirf tab kuch karna jab neeche `❌ Failed` ya "
+                    "`❗ Still unsolved` aaye._"
+                )
+        elif kind == "escalate":
+            title = "❗ Still Unsolved — Your Help Needed"
+            color = COLOR_RESTARTING
+            minutes = event.get("minutes_left")
+            desc = (
+                f"**{account}** ka verify challenge abhi tak solve nahi hua "
+                f"({attempt} attempts).\n"
+                + (f"**~{minutes} minute bache hain.**\n" if minutes else "")
+                + "Ab link khol ke khud solve kar do, warna ban ho sakta hai."
+            )
+        elif kind == "solved":
+            title = "✅ Verified Automatically"
+            color = COLOR_COMPLETED
+            desc = (
+                f"**{account}** ka real-human check pass ho gaya"
+                + (f" (attempt {attempt})." if attempt else ".")
+                + "\nGrind chalu hai, kuch karne ki zarurat nahi."
+            )
+        elif kind == "failed":
+            title = "❌ Verification Failed — Act Now"
+            color = COLOR_STOPPED
+            desc = (
+                f"**{account}** ka verify challenge solve **nahi** ho paya.\n"
+                "**Turant** link khol ke manually solve karo (10 min window), "
+                "warna OwO ban kar dega."
+            )
+        else:  # ban
+            title = "⛔ OwO Ban Notice"
+            color = COLOR_STOPPED
+            desc = (
+                f"**{account}** ke liye OwO ne ban notice bheja hai.\n"
+                "Us account par commands bhejna band karo (auto-pause recommended) "
+                "— ban escalate hota hai."
+            )
+            raw = str(event.get("text") or "")
+            if raw:
+                desc += f"\n\n> {raw[:200]}"
+
+        embed = discord.Embed(
+            title=title,
+            description=desc,
+            color=color,
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.set_author(name="NEXCORD DIGITAL SERVICE", icon_url=NEXCORD_LOGO_URL)
+        embed.add_field(name="Account", value=f"`{account}`", inline=True)
+        embed.add_field(
+            name="Attempt",
+            value=f"`{attempt}`" if attempt else "`—`",
+            inline=True,
+        )
+        embed.add_field(
+            name="Mode",
+            value="`auto-solve ON`" if self.vguard["enabled"] and self.vguard["auto_solve"] else "`auto-solve OFF`",
+            inline=True,
+        )
+        if url:
+            embed.add_field(name="Verify Link", value=f"[Open link]({url})"[:1000], inline=False)
+        embed.set_footer(text="VERIFY GUARD · NEXCORD VAULT", icon_url=NEXCORD_LOGO_URL)
+        return embed
+
+    async def send_verify_dm(self, event: dict, test: bool = False) -> bool:
+        """DM the operator about one verify-guard stage."""
+        if not self.vguard["enabled"] and not test:
+            return False
+        embed = self._build_verify_embed(event)
+        if test:
+            embed.title = "🧪 Verify Guard Test"
+            embed.description = (
+                "Aisa DM har baar aayega jab kisi bhi account par OwO ka "
+                "real-human check aayega, solve hone par, ya fail hone par."
+            )
+        try:
+            target = self.get_user(self.vguard.dm_user_id)
+            if target is None:
+                target = await self.fetch_user(self.vguard.dm_user_id)
+            await target.send(embed=embed)
+        except Exception as exc:
+            logger.warning("Verify guard DM failed: %s", exc)
+            return False
+        if not test and event.get("event") != "escalate":
+            self.vguard_dm_total += 1
+        return True
+
+    async def _verify_guard_loop(self) -> None:
+        """Tail data/verify_events.jsonl written by the NeuraSelf Verify Guard."""
+        try:
+            await asyncio.sleep(4.0)
+            path = self.vguard.feed_path
+            offset = path.stat().st_size if path.is_file() else 0
+            while not self.is_closed():
+                await asyncio.sleep(3.0)
+                events, offset = read_dm_events(self.vguard.feed_path, offset)
+                if not events:
+                    continue
+                for doc in events:
+                    event = normalise_event(doc)
+                    if not event:
+                        continue
+                    key = event_key(event)
+                    if key in self._vguard_seen:
+                        continue
+                    self._vguard_seen[key] = time.time()
+                    if len(self._vguard_seen) > 500:
+                        cutoff = time.time() - 7200.0
+                        self._vguard_seen = {
+                            k: v for k, v in self._vguard_seen.items() if v >= cutoff
+                        }
+                    self.vguard.bump(event["event"])
+                    await self.send_verify_dm(event)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception("Verify guard feed watcher crashed")
 
     # ── OwO cowoncy transfer logger ─────────────────────────────────────────
     def _our_account_ids(self) -> Set[str]:
@@ -1883,6 +2035,7 @@ class VPSControllerBot(commands.Bot):
         self._auto_backup_task = asyncio.create_task(self._auto_backup_loop())
         self._captcha_dm_task = asyncio.create_task(self._captcha_dm_loop())
         self._owo_feed_task = asyncio.create_task(self._owo_feed_loop())
+        self._vguard_task = asyncio.create_task(self._verify_guard_loop())
 
     async def on_ready(self) -> None:
         logger.info("Logged in as %s (ID: %s)", self.user, self.user.id if self.user else "?")
@@ -2429,6 +2582,96 @@ def register_commands(bot: VPSControllerBot) -> None:
                     "`/captchadm on` · `/captchadm off` · `/captchadm test`"
                 ),
                 COLOR_ONLINE if bot.captcha_dm_enabled else COLOR_STANDBY,
+            )
+
+        await ctx.send(embed=embed, ephemeral=True)
+
+    @bot.hybrid_command(
+        name="verifyguard",
+        description="OwO real-human (verify) guard — status, on/off, test DM",
+    )
+    @app_commands.describe(action="status | on | off | test | auto")
+    async def verifyguard_cmd(
+        ctx: commands.Context,
+        action: Optional[str] = None,
+        value: Optional[str] = None,
+    ) -> None:
+        if not await bot.is_user_authorized(ctx.author):
+            await ctx.send(
+                embed=build_toast_embed(
+                    "Access Restricted",
+                    "You do not have permission to manage the verify guard.",
+                    COLOR_STOPPED,
+                ),
+                ephemeral=True,
+            )
+            return
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await ctx.defer(ephemeral=True)
+
+        store = bot.vguard
+        choice = (action or "status").strip().lower()
+
+        if choice in ("on", "enable"):
+            store.set("enabled", True)
+            embed = build_toast_embed(
+                "Verify Guard ON ✅",
+                "Har account ke real-human check par auto-solve + DM alert chalu.",
+                COLOR_ONLINE,
+            )
+        elif choice in ("off", "disable"):
+            store.set("enabled", False)
+            embed = build_toast_embed(
+                "Verify Guard OFF ⛔",
+                "Auto-solve aur DMs band. (Ye recommended nahi — ban ka risk rehta hai.)",
+                COLOR_STOPPED,
+            )
+        elif choice in ("auto", "auto_solve"):
+            new_state = str(value or "").strip().lower() not in ("off", "0", "false", "no")
+            store.set("auto_solve", new_state)
+            embed = build_toast_embed(
+                "Auto-Solve Updated",
+                (
+                    "hCaptcha khud solve hoga (Captchaly)."
+                    if new_state
+                    else "Sirf DM alert aayega, solve tum karoge."
+                ),
+                COLOR_ONLINE if new_state else COLOR_STANDBY,
+            )
+        elif choice in ("test", "check"):
+            ok = await bot.send_verify_dm(
+                {"event": "detected", "account": "test_acc", "url": "https://owobot.com/captcha"},
+                test=True,
+            )
+            embed = build_toast_embed(
+                "Test DM Sent ✅" if ok else "Test DM Failed",
+                (
+                    f"Check your DMs (target id `{store.dm_user_id}`)."
+                    if ok
+                    else "DM nahi gaya — bot ki DM permission check karo."
+                ),
+                COLOR_COMPLETED if ok else COLOR_STOPPED,
+            )
+        else:
+            last = store["last_event_ts"]
+            last_txt = (
+                f"<t:{int(last)}:R>" if isinstance(last, (int, float)) and last else "`—`"
+            )
+            embed = build_toast_embed(
+                "Verify Guard Status",
+                (
+                    f"Guard: **{'ON ✅' if store['enabled'] else 'OFF ⛔'}**\n"
+                    f"Auto-solve: **{'ON' if store['auto_solve'] else 'OFF'}** "
+                    f"(retry every `{store['retry_sec']}s`, max `{store['max_attempts']}`)\n"
+                    f"DM target: `{store.dm_user_id}`\n"
+                    f"Feed: `{'connected' if store.feed_path.is_file() else 'not found (NeuraSelf guard abhi trigger nahi hua)'}`\n\n"
+                    f"Challenges: `{store['detected_count']}` · Solved: `{store['solved_count']}` · "
+                    f"Failed: `{store['failed_count']}` · Bans: `{store['ban_count']}`\n"
+                    f"Last event: {last_txt}\n\n"
+                    "**`/verifyguard test`** → test DM · **`/verifyguard off`** → band · "
+                    "**`/verifyguard auto off`** → sirf alert, solve khud karo"
+                ),
+                COLOR_ONLINE if store["enabled"] else COLOR_STANDBY,
             )
 
         await ctx.send(embed=embed, ephemeral=True)
