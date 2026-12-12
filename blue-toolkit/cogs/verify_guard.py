@@ -61,6 +61,7 @@ HARD_FAIL_REASONS = {
     "verify_unauthorized",
     "no_account_token",
     "no_captcha_token",
+    "no_active_challenge",
     "verify_rejected",
     "click_verify_exception",
 }
@@ -285,6 +286,15 @@ class VerifyGuard(commands.Cog):
                     err = getattr(
                         getattr(self.bot, "web_solver", None), "last_solve_error", None
                     )
+                    if err == "no_active_challenge":
+                        # OwO says there is nothing pending (already solved/expired).
+                        self.bot.log(
+                            "SUCCESS",
+                            "[GUARD] Koi active challenge nahi mila — challenge already "
+                            "solved/expired. Guard ruk raha hai (koi DM nahi).",
+                        )
+                        self._active_prompt = None
+                        return
                     if err:
                         self._emit_error(err, attempt)
                     if err in HARD_FAIL_REASONS:

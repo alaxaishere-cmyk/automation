@@ -32,6 +32,7 @@ can use it for `/verifyguard diag` too.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import random
@@ -141,9 +142,22 @@ class OwOVerifier:
     def _note(self, text: str) -> None:
         self.steps.append(text)
 
+    @staticmethod
+    def uid_from_token(token: str) -> str:
+        """Discord token = base64(user_id).base64(ts).hmac -> decode the id."""
+        try:
+            segment = (token or "").split(".")[0]
+            if not segment:
+                return ""
+            padded = segment + "=" * (-len(segment) % 4)
+            value = base64.b64decode(padded).decode("utf-8", "ignore").strip()
+            return value if value.isdigit() else ""
+        except Exception:
+            return ""
+
     def _headers(self) -> Dict[str, str]:
+        """Browser-like headers only — owobot.com rejects the Discord token."""
         headers = dict(BROWSER_HEADERS)
-        headers["Authorization"] = self.token
         headers["Content-Type"] = "application/json"
         return headers
 
@@ -210,7 +224,14 @@ class OwOVerifier:
         last_reason = "oauth_failed"
         for url in OAUTH_URLS:
             try:
-                async with session.post(url, json=payload, headers=self._headers()) as resp:
+                auth_headers = {
+                    **self._headers(),
+                    "Authorization": self.token,
+                    "Origin": "https://discord.com",
+                }
+                async with session.post(
+                    url, json=payload, headers=auth_headers
+                ) as resp:
                     if resp.status == 429:
                         last_reason = "oauth_429"
                         self._note("authorize 429")
@@ -295,12 +316,26 @@ class OwOVerifier:
                 continue
         return None, html, False
 
+    async def get_state(self, session: aiohttp.ClientSession) -> Dict[str, Any]:
+        """``GET /api/auth`` -> full user object incl. ``captcha{active,uuid}``.
+
+        Verified live: this is where OwO exposes the pending challenge; the
+        public ``/api/util/get-user/<id>`` payload has no ``captcha`` field.
+        """
+        try:
+            async with session.get(AUTH_CHECK_URL, headers=BROWSER_HEADERS) as resp:
+                self._note(f"auth {resp.status}")
+                if resp.status != 200:
+                    return {}
+                data = await resp.json(content_type=None)
+        except Exception as exc:
+            self._note(f"auth error: {exc}")
+            return {}
+        return data if isinstance(data, dict) else {}
+
     async def get_user(self, session: aiohttp.ClientSession) -> Dict[str, Any]:
         """``GET /api/util/get-user/<id>`` -> user object (incl. ``captcha``)."""
-        uid = self.user_id
-        if not uid:
-            match = re.search(r"\d{15,25}", self.token)
-            uid = match.group(0) if match else ""
+        uid = self.user_id or self.uid_from_token(self.token)
         if not uid:
             return {}
         try:
@@ -373,10 +408,11 @@ class OwOVerifier:
 
     # ---------------------------------------------------------------- public API
     async def solve(self, token_provider=None) -> Dict[str, Any]:
-        """login -> user -> (uuid fast path) -> captcha token -> verify POST.
+        """login -> /api/auth captcha state -> hCaptcha token -> verify POST.
 
-        ``token_provider`` is an async callable ``(sitekey) -> token|None``; the
-        caller wires Captchaly there. Without it only the free uuid attempt runs.
+        ``token_provider`` is an async callable ``(sitekey, page_url) -> token``;
+        the caller wires Captchaly there with the *captcha page* URL — passing
+        the site root makes hCaptcha answer 503 (verified live).
         """
         if not self.token:
             return {"ok": False, "reason": "no_account_token", "steps": self.steps}
@@ -390,28 +426,28 @@ class OwOVerifier:
             if not logged_in:
                 return {"ok": False, "reason": reason, "steps": self.steps}
 
-            user = await self.get_user(session)
-            captcha = (user or {}).get("captcha") or {}
+            state = await self.get_state(session)
+            captcha = (state or {}).get("captcha") or {}
             uuid = str(captcha.get("uuid") or "") or None
-            active = bool(captcha.get("active"))
+            active = bool(captcha.get("active")) or bool(uuid)
             self._note(f"captcha active={active} uuid={uuid}")
+            if not active:
+                return {"ok": False, "reason": "no_active_challenge", "steps": self.steps}
 
+            # OwO hardcodes this sitekey client-side ("hcaptchaKey()"); the
+            # challenge payload may carry its own, which wins when present.
             sitekey = (
                 str(captcha.get("sitekey") or captcha.get("siteKey") or "")
-                or str((user or {}).get("sitekey") or "")
                 or DEFAULT_SITEKEY
             )
 
-            # 1) free attempt: OwO may accept the challenge id as the token
-            if uuid:
-                ok, why = await self.post_verify(session, uuid)
-                if ok:
-                    return {"ok": True, "reason": "ok", "via": "uuid", "steps": self.steps}
-
-            # 2) hCaptcha token (Captchaly) -> same endpoint
+            # hCaptcha token (Captchaly, correct page URL) -> verify endpoint
             if token_provider is not None:
                 try:
-                    htoken = await token_provider(sitekey)
+                    try:
+                        htoken = await token_provider(sitekey, CAPTCHA_PAGE)
+                    except TypeError:
+                        htoken = await token_provider(sitekey)
                 except Exception as exc:
                     self._note(f"token provider error: {exc}")
                     htoken = None
@@ -427,8 +463,6 @@ class OwOVerifier:
                     return {"ok": True, "reason": "ok", "via": "hcaptcha", "steps": self.steps}
                 return {"ok": False, "reason": why, "active": active, "steps": self.steps}
 
-            if not uuid and not active:
-                return {"ok": False, "reason": "no_challenge", "steps": self.steps}
             return {"ok": False, "reason": "no_captcha_token", "steps": self.steps}
 
     # -------------------------------------------------------------- diagnostics
@@ -441,12 +475,11 @@ class OwOVerifier:
             ok, reason = await self._login(session)
             report["login_ok"] = ok
             report["login_reason"] = reason
-            user = await self.get_user(session)
-            captcha = (user or {}).get("captcha") or {}
+            state = await self.get_state(session)
+            captcha = (state or {}).get("captcha") or {}
             report["captcha"] = captcha
-            if captcha.get("uuid"):
-                ok_uuid, why_uuid = await self.post_verify(session, str(captcha["uuid"]))
-                report["uuid_attempt"] = f"{ok_uuid} ({why_uuid})"
+            report["username"] = (state or {}).get("username")
+            report["challenge_page"] = CAPTCHA_PAGE
 
             challenge, html, is_hcaptcha = await self._challenge(session)
             report["hcaptcha_page"] = is_hcaptcha
