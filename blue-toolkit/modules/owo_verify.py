@@ -56,6 +56,13 @@ OAUTH_URLS = (
     "&scope=identify guilds",
 )
 
+# Confirmed from OwO's live bundle (Dec 2026):
+#   verifyCaptcha: axios.post("https://owobot.com/api/captcha/verify", {token}, {withCredentials:true})
+#   get-user     : https://owobot.com/api/util/get-user/<discord_id>
+VERIFY_URL = f"{OWO_BASE}/api/captcha/verify"
+USER_URL = f"{OWO_BASE}/api/util/get-user/"
+DEFAULT_SITEKEY = "a6a1d5ce-612d-472d-8e37-7601408fbc09"
+
 # Candidate endpoints for the "I have verified that you're a human!" button.
 # We probe them in order with a few payload shapes until one accepts the id.
 VERIFY_ENDPOINTS = (
@@ -123,9 +130,10 @@ def jitter(seconds: float = 8.0) -> float:
 class OwOVerifier:
     """Login -> challenge id -> click verify."""
 
-    def __init__(self, token: str, cookie: str = "", logger=None):
+    def __init__(self, token: str, cookie: str = "", logger=None, user_id: str = ""):
         self.token = (token or "").strip()
         self.cookie = (cookie or "").strip()
+        self.user_id = str(user_id or "")
         self._log = logger or (lambda level, msg: None)
         self.steps: List[str] = []
 
@@ -287,6 +295,57 @@ class OwOVerifier:
                 continue
         return None, html, False
 
+    async def get_user(self, session: aiohttp.ClientSession) -> Dict[str, Any]:
+        """``GET /api/util/get-user/<id>`` -> user object (incl. ``captcha``)."""
+        uid = self.user_id
+        if not uid:
+            match = re.search(r"\d{15,25}", self.token)
+            uid = match.group(0) if match else ""
+        if not uid:
+            return {}
+        try:
+            async with session.get(
+                f"{USER_URL}{uid}", headers=BROWSER_HEADERS
+            ) as resp:
+                self._note(f"user {resp.status}")
+                if resp.status != 200:
+                    return {}
+                data = await resp.json(content_type=None)
+        except Exception as exc:
+            self._note(f"user error: {exc}")
+            return {}
+        if isinstance(data, dict) and isinstance(data.get("user"), dict):
+            return data["user"]
+        return data if isinstance(data, dict) else {}
+
+    async def post_verify(self, session: aiohttp.ClientSession, token: str) -> Tuple[bool, str]:
+        """The button itself: ``POST /api/captcha/verify {"token": token}``."""
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/plain, */*",
+            "Origin": OWO_BASE,
+            "Referer": CAPTCHA_PAGE,
+        }
+        for payload in ({"token": token}, {"captcha": token}, {"uuid": token}):
+            try:
+                async with session.post(VERIFY_URL, json=payload, headers=headers) as resp:
+                    body = (await resp.text())[:220]
+                    self._note(f"verify {list(payload)[0]} -> {resp.status}")
+                    if resp.status in (200, 201, 204):
+                        lowered = body.lower()
+                        if '"success":false' in lowered or '"error"' in lowered:
+                            return False, "verify_rejected"
+                        return True, "ok"
+                    if resp.status in (401, 403):
+                        return False, "verify_unauthorized"
+                    if resp.status == 400:
+                        # Token shape rejected -> try the next payload key.
+                        continue
+                    return False, f"verify_{resp.status}"
+            except Exception as exc:
+                self._note(f"verify error: {exc}")
+        return False, "verify_failed"
+
     async def _submit(self, session: aiohttp.ClientSession, challenge: str) -> Tuple[bool, str]:
         headers = {
             **BROWSER_HEADERS,
@@ -313,38 +372,64 @@ class OwOVerifier:
         return False, "verify_failed"
 
     # ---------------------------------------------------------------- public API
-    async def solve(self) -> Dict[str, Any]:
+    async def solve(self, token_provider=None) -> Dict[str, Any]:
+        """login -> user -> (uuid fast path) -> captcha token -> verify POST.
+
+        ``token_provider`` is an async callable ``(sitekey) -> token|None``; the
+        caller wires Captchaly there. Without it only the free uuid attempt runs.
+        """
         if not self.token:
             return {"ok": False, "reason": "no_account_token", "steps": self.steps}
-        timeout = aiohttp.ClientTimeout(total=45)
+        timeout = aiohttp.ClientTimeout(total=60)
         async with aiohttp.ClientSession(headers=self._headers(), timeout=timeout) as session:
             self._seed_cookie(session)
-            hijacked = bool(self.cookie)
-            ok, reason = await self._login(session) if not hijacked else (True, "cookie")
-            if not ok:
+            if self.cookie:
+                logged_in = True
+            else:
+                logged_in, reason = await self._login(session)
+            if not logged_in:
                 return {"ok": False, "reason": reason, "steps": self.steps}
 
-            challenge, html, is_hcaptcha = await self._challenge(session)
-            if is_hcaptcha:
-                return {
-                    "ok": False,
-                    "reason": "hcaptcha_page",
-                    "mode": "hcaptcha",
-                    "steps": self.steps,
-                }
-            if not challenge:
-                return {"ok": False, "reason": "no_challenge", "steps": self.steps}
+            user = await self.get_user(session)
+            captcha = (user or {}).get("captcha") or {}
+            uuid = str(captcha.get("uuid") or "") or None
+            active = bool(captcha.get("active"))
+            self._note(f"captcha active={active} uuid={uuid}")
 
-            ok, reason = await self._submit(session, challenge)
-            if ok:
-                # OwO returns "verified" and stops sending warnings; confirm anyway.
+            sitekey = (
+                str(captcha.get("sitekey") or captcha.get("siteKey") or "")
+                or str((user or {}).get("sitekey") or "")
+                or DEFAULT_SITEKEY
+            )
+
+            # 1) free attempt: OwO may accept the challenge id as the token
+            if uuid:
+                ok, why = await self.post_verify(session, uuid)
+                if ok:
+                    return {"ok": True, "reason": "ok", "via": "uuid", "steps": self.steps}
+
+            # 2) hCaptcha token (Captchaly) -> same endpoint
+            if token_provider is not None:
                 try:
-                    async with session.get(AUTH_CHECK_URL, headers=BROWSER_HEADERS) as chk:
-                        self._note(f"post-auth {chk.status}")
-                except Exception:
-                    pass
-                return {"ok": True, "reason": "ok", "challenge": challenge, "steps": self.steps}
-            return {"ok": False, "reason": reason, "challenge": challenge, "steps": self.steps}
+                    htoken = await token_provider(sitekey)
+                except Exception as exc:
+                    self._note(f"token provider error: {exc}")
+                    htoken = None
+                if not htoken:
+                    return {
+                        "ok": False,
+                        "reason": "no_captcha_token",
+                        "active": active,
+                        "steps": self.steps,
+                    }
+                ok, why = await self.post_verify(session, htoken)
+                if ok:
+                    return {"ok": True, "reason": "ok", "via": "hcaptcha", "steps": self.steps}
+                return {"ok": False, "reason": why, "active": active, "steps": self.steps}
+
+            if not uuid and not active:
+                return {"ok": False, "reason": "no_challenge", "steps": self.steps}
+            return {"ok": False, "reason": "no_captcha_token", "steps": self.steps}
 
     # -------------------------------------------------------------- diagnostics
     async def diagnose(self) -> Dict[str, Any]:
@@ -356,6 +441,13 @@ class OwOVerifier:
             ok, reason = await self._login(session)
             report["login_ok"] = ok
             report["login_reason"] = reason
+            user = await self.get_user(session)
+            captcha = (user or {}).get("captcha") or {}
+            report["captcha"] = captcha
+            if captcha.get("uuid"):
+                ok_uuid, why_uuid = await self.post_verify(session, str(captcha["uuid"]))
+                report["uuid_attempt"] = f"{ok_uuid} ({why_uuid})"
+
             challenge, html, is_hcaptcha = await self._challenge(session)
             report["hcaptcha_page"] = is_hcaptcha
             report["challenge"] = challenge

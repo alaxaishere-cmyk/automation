@@ -132,6 +132,55 @@ class ChallengeFetchTests(unittest.TestCase):
         self.assertTrue(is_hcaptcha)
 
 
+class RealEndpointTests(unittest.TestCase):
+    """Endpoints confirmed from OwO's live bundle."""
+
+    def test_get_user_reads_captcha_state(self):
+        verifier = OwOVerifier("MTM0ND token", user_id="123456789012345678")
+        session = _StubSession(
+            get_routes={
+                "https://owobot.com/api/util/get-user/123456789012345678": (
+                    200,
+                    json.dumps({"user": {"id": "1", "captcha": {"active": True, "uuid": CHALLENGE}}}),
+                )
+            }
+        )
+
+        async def run():
+            return await verifier.get_user(session)
+
+        user = asyncio.run(run())
+        self.assertEqual(user["captcha"]["uuid"], CHALLENGE)
+        self.assertTrue(user["captcha"]["active"])
+
+    def test_post_verify_uses_real_endpoint(self):
+        session = _StubSession(
+            post_routes={"https://owobot.com/api/captcha/verify": (200, '{"success":true}')}
+        )
+
+        async def run():
+            return await OwOVerifier("t").post_verify(session, CHALLENGE)
+
+        ok, reason = asyncio.run(run())
+        self.assertTrue(ok)
+        self.assertEqual(reason, "ok")
+        posts = [c for c in session.calls if c[0] == "POST"]
+        self.assertEqual(posts[0][1], "https://owobot.com/api/captcha/verify")
+        self.assertEqual(posts[0][2], {"token": CHALLENGE})
+
+    def test_post_verify_reports_unauthorized(self):
+        session = _StubSession(
+            post_routes={"https://owobot.com/api/captcha/verify": (401, '{"msg":"Unauthorized"}')}
+        )
+
+        async def run():
+            return await OwOVerifier("t").post_verify(session, CHALLENGE)
+
+        ok, reason = asyncio.run(run())
+        self.assertFalse(ok)
+        self.assertEqual(reason, "verify_unauthorized")
+
+
 class SubmitTests(unittest.TestCase):
     def test_submit_tries_endpoints_until_success(self):
         session = _StubSession(

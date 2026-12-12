@@ -223,7 +223,7 @@ class WebSolver:
                 f"Click-verify failed ({self.last_solve_error})"
                 + (f" — {result.get('steps')[-3:]}" if result.get("steps") else ""),
             )
-            if result.get("reason") == "no_challenge":
+            if result.get("reason") in ("no_challenge", "no_captcha_token"):
                 # Nothing to solve server-side; asking a captcha service cannot help.
                 return False
 
@@ -271,6 +271,44 @@ class WebSolver:
             self._log("WARN", f"{service_name.capitalize()} could not solve - failing over.")
         return False
 
+    async def _captchaly_token(self, sitekey: str) -> Optional[str]:
+        """hCaptcha token for ``sitekey`` using the pooled Captchaly keys."""
+        pool = self.key_pool
+        if pool is not None:
+            pool.sync_from_settings()
+            try:
+                await pool.refresh()
+            except Exception:
+                pass
+            keys = [pool.current()] if pool.current() else []
+            keys += [e for e in pool.usable() if e not in keys]
+        else:
+            keys = []
+
+        def _fallback_keys():
+            key = (self.solver_cfg or {}).get("captchaly_api_key", "")
+            return [{"key": key, "balance": None}] if key else []
+
+        for entry in (keys or _fallback_keys()):
+            try:
+                self._build_service("captchaly")
+                self.service.api_key = entry["key"]
+                self.service.site_key = sitekey
+                token = await self.service.solve_hcaptcha(1)
+            except Exception as exc:
+                self._log("ERROR", f"Captchaly token error: {exc}")
+                token = None
+            if token:
+                if pool is not None:
+                    pool.spend(entry["key"])
+                return token
+            if getattr(self.service, "last_error", None) in ("insufficient", "invalid_key"):
+                if pool is not None:
+                    pool.mark_exhausted(entry["key"], self.service.last_error)
+                self._log("WARN", f"Key {mask_key(entry['key'])} exhausted — next key.")
+                continue
+        return None
+
     async def click_verify(self, wait_for_slot: bool = True) -> dict:
         """Solve OwO's button-only human check (no captcha service needed).
 
@@ -292,9 +330,14 @@ class WebSolver:
 
         token = getattr(self.bot, "token", "") or ""
         cookie = str(cfg.get("owo_cookie") or "")
-        verifier = OwOVerifier(token, cookie, logger=self._log)
         try:
-            return await verifier.solve()
+            user_id = str(self.bot.user.id)
+        except Exception:
+            user_id = ""
+        verifier = OwOVerifier(token, cookie, logger=self._log, user_id=user_id)
+        provider = self._captchaly_token if bool(cfg.get("owo_captcha_fallback", True)) else None
+        try:
+            return await verifier.solve(token_provider=provider)
         except Exception as exc:
             self._log("ERROR", f"Click-verify crashed: {exc}")
             return {"ok": False, "reason": "click_verify_exception"}

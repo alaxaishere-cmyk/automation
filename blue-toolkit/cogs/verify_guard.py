@@ -60,6 +60,8 @@ HARD_FAIL_REASONS = {
     "auth_403",
     "verify_unauthorized",
     "no_account_token",
+    "no_captcha_token",
+    "verify_rejected",
     "click_verify_exception",
 }
 

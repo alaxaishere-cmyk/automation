@@ -1249,6 +1249,8 @@ class VPSControllerBot(commands.Bot):
                 "verify_unauthorized": "Verify ke liye login chahiye (session expired).",
                 "no_account_token": "Account token missing.",
                 "keys_exhausted": "Saari captcha keys khatam.",
+                "no_captcha_token": "Captchaly se hCaptcha token nahi mila (key/balance dekho).",
+                "verify_rejected": "OwO ne verify token reject kiya (sitekey/shape galat).",
             }
             desc = (
                 f"**{account}** ka auto-solve fail hua.\n"
