@@ -1101,6 +1101,9 @@ class VPSControllerBot(commands.Bot):
         self._debounced_backup_task: Optional[asyncio.Task] = None
         self._reload_lock = asyncio.Lock()
         self._synced_once: bool = False
+        self.auto_start = _parse_bool(os.getenv("AUTO_START"), default=True)
+        self._target_task: Optional[asyncio.Task] = None
+        self._target_alerts = 0
         self._branding_checked: bool = False
         self._exhausted_alerted: bool = False
         self._cached_owner_ids: Set[int] = set()
@@ -1136,6 +1139,43 @@ class VPSControllerBot(commands.Bot):
         self._owo_ids_ts: float = 0.0
 
     # ── Verify Guard (OwO "are you a real human?") ──────────────────────────
+    def _captcha_pool_summary(self) -> dict:
+        """Best-effort read of the shared key pool (for status + DMs)."""
+        try:
+            base = detect_neuraself_dir(os.getenv("TARGET_COMMAND", "") or DEFAULT_TARGET_COMMAND)
+            path = Path(base) / "config" / "captchaly_keys.json"
+            if not path.is_file():
+                return {}
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        keys = doc.get("keys") or []
+        usable, total_bal = [], 0.0
+        for entry in keys:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("status") in ("exhausted", "invalid"):
+                continue
+            try:
+                bal = float(entry.get("balance") or 0)
+            except (TypeError, ValueError):
+                bal = 0.0
+            if entry.get("balance") is None or bal > 0.0015:
+                usable.append(entry)
+                total_bal += bal
+        active = next(
+            (e for e in usable if e.get("key") == doc.get("active")),
+            usable[0] if usable else {},
+        )
+        return {
+            "total_keys": len(keys),
+            "usable_keys": len(usable),
+            "active_email": active.get("email") or "",
+            "active_balance": active.get("balance"),
+            "total_balance": round(total_bal, 4),
+            "solves_left": int(total_bal / 0.0027) if total_bal else 0,
+        }
+
     def _build_verify_embed(self, event: dict) -> discord.Embed:
         kind = event.get("event") or "detected"
         account = str(event.get("account") or "account")[:40]
@@ -1196,6 +1236,21 @@ class VPSControllerBot(commands.Bot):
                 "**Turant** link khol ke manually solve karo (10 min window), "
                 "warna OwO ban kar dega."
             )
+        elif kind == "keys_exhausted":
+            title = "💰 Captchaly Keys Khatam — Add Karein"
+            color = COLOR_STOPPED
+            total = event.get("total_keys")
+            usable = event.get("usable_keys")
+            desc = (
+                "**Saari Captchaly API keys ka balance khatam** ho gaya hai, "
+                "isliye auto-solve nahi ho payega.\n"
+                f"Keys: `{usable if usable is not None else '?'}` usable / "
+                f"`{total if total is not None else '?'}` total\n"
+                "**Panel → 🔑 API Keys** me nayi key paste karo (free $0.10 = "
+                "~35 solves).\n"
+                "Agar koi account abhi challenge par hai to link khol ke "
+                "**manually solve** kar do."
+            )
         else:  # ban
             title = "⛔ OwO Ban Notice"
             color = COLOR_STOPPED
@@ -1228,6 +1283,21 @@ class VPSControllerBot(commands.Bot):
         )
         if warning:
             embed.add_field(name="Warning", value=warn_txt, inline=True)
+        if kind == "keys_exhausted":
+            try:
+                summary = self._captcha_pool_summary()
+            except Exception:
+                summary = {}
+            if summary:
+                embed.add_field(
+                    name="Pool",
+                    value=(
+                        f"`{summary.get('usable_keys', 0)}` usable / "
+                        f"`{summary.get('total_keys', 0)}` total · "
+                        f"~`{summary.get('solves_left', 0)}` solves left"
+                    ),
+                    inline=False,
+                )
         if url:
             embed.add_field(name="Verify Link", value=f"[Open link]({url})"[:1000], inline=False)
         embed.set_footer(text="VERIFY GUARD · NEXCORD VAULT", icon_url=NEXCORD_LOGO_URL)
@@ -2048,9 +2118,79 @@ class VPSControllerBot(commands.Bot):
         self._captcha_dm_task = asyncio.create_task(self._captcha_dm_loop())
         self._owo_feed_task = asyncio.create_task(self._owo_feed_loop())
         self._vguard_task = asyncio.create_task(self._verify_guard_loop())
+        self._target_task = asyncio.create_task(self._target_watchdog_loop())
+
+    async def _target_watchdog_loop(self) -> None:
+        """Keep the cloud instance alive: agar process mar jaye to wapas uthao."""
+        await asyncio.sleep(20)
+        failures = 0
+        while not self.is_closed():
+            await asyncio.sleep(30)
+            try:
+                if self.manager.is_running:
+                    failures = 0
+                    continue
+                if getattr(self.manager, "stopped_by_user", False):
+                    continue
+                if not self.auto_start:
+                    continue
+
+                logger.warning("Target process is down — auto-restarting (attempt %d).", failures + 1)
+                ok = await self.manager.start()
+                if ok:
+                    failures = 0
+                    logger.info("Auto-restart: target process is back up.")
+                    continue
+
+                failures += 1
+                if failures == 3 and self._target_alerts < 3:
+                    self._target_alerts += 1
+                    await self._send_ops_dm(
+                        "♻️ Cloud Instance Down",
+                        (
+                            "Target process teen baar restart karne ki koshish ki par "
+                            "nahi chala.\nGrind abhi **band** hai — `/panel` khol ke "
+                            "**▶ Start** dabao, ya `journalctl -u neuraself-bot -n 80` "
+                            "dekh ke error batao."
+                        ),
+                    )
+                elif failures >= 3:
+                    await asyncio.sleep(150)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Target watchdog error: %s", exc)
+
+    async def _send_ops_dm(self, title: str, description: str) -> bool:
+        """Small helper: DM the operator (used by watchdogs)."""
+        try:
+            target = self.get_user(self.vguard.dm_user_id)
+            if target is None:
+                target = await self.fetch_user(self.vguard.dm_user_id)
+            embed = discord.Embed(
+                title=title,
+                description=description,
+                color=COLOR_STOPPED,
+                timestamp=datetime.now(timezone.utc),
+            )
+            embed.set_author(name="NEXCORD DIGITAL SERVICE", icon_url=NEXCORD_LOGO_URL)
+            embed.set_footer(text="NEXCORD VAULT · WATCHDOG", icon_url=NEXCORD_LOGO_URL)
+            await target.send(embed=embed)
+            return True
+        except Exception as exc:
+            logger.warning("Ops DM failed: %s", exc)
+            return False
 
     async def on_ready(self) -> None:
         logger.info("Logged in as %s (ID: %s)", self.user, self.user.id if self.user else "?")
+
+        # Bot restart hone par grind apne aap wapas chalu ho (accounts band na rahein).
+        if self.auto_start and not self.manager.is_running and not self.manager.stopped_by_user:
+            try:
+                await self.manager.start()
+                logger.info("Auto-start: target process launched after restart.")
+            except Exception as exc:
+                logger.warning("Auto-start failed: %s", exc)
 
         try:
             rot = await self.captchaly.refresh_all_balances()
@@ -2681,12 +2821,29 @@ def register_commands(bot: VPSControllerBot) -> None:
             last_txt = (
                 f"<t:{int(last)}:R>" if isinstance(last, (int, float)) and last else "`—`"
             )
+            pool = bot._captcha_pool_summary()
+            if pool:
+                bal = pool.get("active_balance")
+                pool_txt = (
+                    f"Captchaly keys: `{pool.get('usable_keys', 0)}` usable / "
+                    f"`{pool.get('total_keys', 0)}` total · "
+                    f"~`{pool.get('solves_left', 0)}` solves left\n"
+                    f"Active key: `{pool.get('active_email') or '—'}` "
+                    f"(${bal:.4f}) · total `${pool.get('total_balance', 0):.2f}`\n"
+                    if bal is not None
+                    else f"Captchaly keys: `{pool.get('usable_keys', 0)}` usable / "
+                    f"`{pool.get('total_keys', 0)}` total\n"
+                )
+            else:
+                pool_txt = "Captchaly keys: `no pool found` (config/captchaly_keys.json)\n"
             embed = build_toast_embed(
                 "Verify Guard Status",
                 (
                     f"Guard: **{'ON ✅' if store['enabled'] else 'OFF ⛔'}**\n"
                     f"Auto-solve: **{'ON' if store['auto_solve'] else 'OFF'}** "
                     f"(retry `{store['retry_sec']}s`, time-box `{store['deadline_sec']}s` ≈ 9 min)\n"
+                    f"{pool_txt}"
+                    f"Keys exhausted alerts: `{store['keys_exhausted_count']}`\n"
                     f"DM target: `{store.dm_user_id}`\n"
                     f"Feed: `{'connected' if store.feed_path.is_file() else 'not found (NeuraSelf guard abhi trigger nahi hua)'}`\n\n"
                     f"Challenges: `{store['detected_count']}` · Solved: `{store['solved_count']}` · "
