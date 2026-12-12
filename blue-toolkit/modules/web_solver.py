@@ -188,8 +188,12 @@ class WebSolver:
             return None
 
     # ------------------------------------------------------------- auto solve
-    async def auto_verify(self, tries=3):
-        """Solve and submit the hCaptcha. True only when OwO confirms it."""
+    async def auto_verify(self, tries=3, page_url=None):
+        """Solve and submit the hCaptcha. True only when OwO confirms it.
+
+        ``page_url`` lets the Verify Guard hand over the exact link OwO sent
+        (e.g. https://owobot.com/captcha/abc) instead of the generic page.
+        """
         self._reload_service()
         services = self._configured_services()
         if not services:
@@ -265,7 +269,8 @@ class WebSolver:
                         self._log("WARN", f"OAuth redirect returned HTTP {r.status} (continuing).")
 
                 # 3) load the captcha page (also refreshes the sitekey)
-                async with session.get(CAPTCHA_PAGE, headers=BROWSER_HEADERS) as captcha_resp:
+                target_page = page_url or CAPTCHA_PAGE
+                async with session.get(target_page, headers=BROWSER_HEADERS) as captcha_resp:
                     if captcha_resp.status != 200:
                         self._log("ERROR", f"Captcha page returned HTTP {captcha_resp.status}.")
                         return False
@@ -297,7 +302,7 @@ class WebSolver:
 
                 # 6) submit it
                 verify_headers = {
-                    "Referer": CAPTCHA_PAGE,
+                    "Referer": target_page,
                     "Origin": "https://owobot.com",
                     "Accept": "application/json, text/plain, */*",
                     "Content-Type": "application/json",

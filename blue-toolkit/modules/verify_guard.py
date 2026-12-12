@@ -1,0 +1,230 @@
+"""Verify Guard — automatic "are you a real human?" handling for OwO.
+
+OwO occasionally asks an account to verify itself with a link + hCaptcha and
+bans it if nothing happens within 10 minutes.  Plain keyword matching fails
+because OwO sprinkles zero-width characters into the sentence::
+
+    "ar\u200be y\u200bou a\u200b rea\u200bl human?"   ->  "are you a real human?"
+
+This module holds the pure logic (normalisation + detection + config + the
+event feed that the Nexcord controller turns into Discord DMs) so it can be
+unit-tested without a live Discord session.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+# Zero-width / bidi / soft-hyphen characters OwO hides inside its message.
+_INVISIBLE_RE = re.compile(
+    "[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u00ad\ufeff\u180e\u061c]"
+)
+
+VERIFY_MARKERS = (
+    "areyouarealhuman",
+    "pleasecompletethiswithin10minutes",
+    "verifyyourself",
+    "youneedtoverify",
+    "completeverification",
+)
+VERIFIED_MARKERS = (
+    "successfullyverified",
+    "youareverified",
+    "verificationcomplete",
+    "thankyouforverifying",
+    "youhavebeenverified",
+)
+BAN_MARKERS = (
+    "youhavebeenbanned",
+    "temporarilybanned",
+    "bannedfor1h",
+    "bannedfor1d",
+    "bannedfor1hour",
+    "bannedfor1day",
+)
+
+CONFIG_FILENAME = "verifyguard.json"
+FEED_FILENAME = "verify_events.jsonl"
+MAX_FEED_BYTES = 1_000_000
+DEFAULT_CAPTCHA_URL = "https://owobot.com/captcha"
+
+
+def strip_invisible(text: str) -> str:
+    """Remove zero-width/bidi/soft-hyphen junk OwO inserts."""
+    if not text:
+        return ""
+    return _INVISIBLE_RE.sub("", str(text))
+
+
+def compact(text: str) -> str:
+    """Lowercase, invisible-free, whitespace-free form used for matching."""
+    cleaned = strip_invisible(text).lower()
+    return re.sub(r"[^a-z0-9]", "", cleaned)
+
+
+def is_verify_prompt(text: str) -> bool:
+    """True when a message is OwO's 'are you a real human?' challenge."""
+    body = compact(text)
+    if not body:
+        return False
+    return any(marker in body for marker in VERIFY_MARKERS)
+
+
+def is_verified_notice(text: str) -> bool:
+    body = compact(text)
+    if not body:
+        return False
+    return any(marker in body for marker in VERIFIED_MARKERS)
+
+
+def is_ban_notice(text: str) -> bool:
+    body = compact(text)
+    if not body:
+        return False
+    return any(marker in body for marker in BAN_MARKERS)
+
+
+_URL_RE = re.compile(r"https?://[^\s<>()\]\"']+", re.IGNORECASE)
+
+
+def _urls_from_component(component: Any) -> List[str]:
+    urls: List[str] = []
+    try:
+        url = getattr(component, "url", None)
+        if isinstance(url, str) and url.startswith("http"):
+            urls.append(url)
+        for child in getattr(component, "children", []) or []:
+            urls.extend(_urls_from_component(child))
+    except Exception:
+        pass
+    return urls
+
+
+def collect_urls(message: Any) -> List[str]:
+    """Every URL we can find in a Discord message (buttons, embeds, text)."""
+    urls: List[str] = []
+    try:
+        for component in getattr(message, "components", []) or []:
+            urls.extend(_urls_from_component(component))
+    except Exception:
+        pass
+    try:
+        for embed in getattr(message, "embeds", []) or []:
+            for attr in ("url", "image", "thumbnail"):
+                value = getattr(embed, attr, None)
+                url = getattr(value, "url", value) if value is not None else None
+                if isinstance(url, str) and url.startswith("http"):
+                    urls.append(url)
+    except Exception:
+        pass
+    try:
+        urls.extend(_URL_RE.findall(strip_invisible(getattr(message, "content", "") or "")))
+    except Exception:
+        pass
+
+    cleaned: List[str] = []
+    for url in urls:
+        url = url.rstrip(").,>")
+        if url not in cleaned:
+            cleaned.append(url)
+    return cleaned
+
+
+def pick_verify_url(urls: List[str]) -> str:
+    """Prefer an owobot.com link, else the first URL, else the generic page."""
+    for url in urls or []:
+        if "owobot.com" in url.lower():
+            return url
+    if urls:
+        return urls[0]
+    return DEFAULT_CAPTCHA_URL
+
+
+class VerifyGuardConfig:
+    """Shared config (``config/verifyguard.json``) read by NeuraSelf + Nexcord."""
+
+    DEFAULTS: Dict[str, Any] = {
+        "enabled": True,
+        "auto_solve": True,
+        "retry_sec": 25,
+        "max_attempts": 24,
+        "notify_after_attempt": 7,
+        "dm_user_id": 1556361490456649798,
+        "ban_alerts": True,
+    }
+
+    def __init__(self, base_dir: Path) -> None:
+        self.base_dir = Path(base_dir)
+        self.path = self.base_dir / "config" / CONFIG_FILENAME
+        self.values: Dict[str, Any] = dict(self.DEFAULTS)
+        self.load()
+
+    def load(self) -> None:
+        if not self.path.is_file():
+            return
+        try:
+            doc = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if isinstance(doc, dict):
+            for key, default in self.DEFAULTS.items():
+                value = doc.get(key, default)
+                if isinstance(default, bool):
+                    self.values[key] = bool(value)
+                elif isinstance(default, int):
+                    try:
+                        self.values[key] = int(value)
+                    except (TypeError, ValueError):
+                        self.values[key] = default
+                else:
+                    self.values[key] = value
+
+    def save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(
+                json.dumps(self.values, indent=2) + "\n", encoding="utf-8"
+            )
+        except Exception:
+            pass
+
+    def __getitem__(self, key: str) -> Any:
+        return self.values.get(key, self.DEFAULTS.get(key))
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        self.values[key] = value
+
+    def set(self, key: str, value: Any) -> None:
+        self.values[key] = value
+        self.save()
+
+    @property
+    def feed_path(self) -> Path:
+        return self.base_dir / "data" / FEED_FILENAME
+
+
+def emit_event(base_dir: Path, event: Dict[str, Any]) -> None:
+    """Append one event for the controller to pick up (and DM the operator)."""
+    path = Path(base_dir) / "data" / FEED_FILENAME
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_file() and path.stat().st_size > MAX_FEED_BYTES:
+            tail = path.read_bytes()[-200_000:]
+            cut = tail.find(b"\n")
+            path.write_bytes(tail[cut + 1 :] if cut != -1 else b"")
+        payload = dict(event)
+        payload.setdefault("ts", time.time())
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def prompt_id(account: str, url: str, ts: Optional[float] = None) -> str:
+    bucket = int((ts or time.time()) // 600)  # 10-minute windows
+    return f"{account}:{bucket}:{abs(hash(url)) % 10_000_000}"
