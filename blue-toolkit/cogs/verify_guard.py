@@ -49,6 +49,21 @@ from modules.verify_guard import (
 )
 
 
+# OwO's new flow fails in ways that retrying cannot fix (wrong page, no session,
+# challenge not exposed to us). For these we alert early instead of burning the
+# whole 9-minute window.
+HARD_FAIL_REASONS = {
+    "no_challenge",
+    "hcaptcha_page",
+    "auth_unauthorized",
+    "auth_401",
+    "auth_403",
+    "verify_unauthorized",
+    "no_account_token",
+    "click_verify_exception",
+}
+
+
 class VerifyGuard(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -58,6 +73,8 @@ class VerifyGuard(commands.Cog):
         self._attempts = 0
         self._warning = (None, None)
         self._keys_alerted_at = 0.0
+        self._last_error_emit = 0.0
+        self._hard_reason_hits = 0
 
     # ------------------------------------------------------------------ utils
     def _cfg(self):
@@ -102,6 +119,22 @@ class VerifyGuard(commands.Cog):
         self.bot.log(
             "ERROR",
             "[GUARD] Saari Captchaly keys khatam (balance 0) — panel se nayi key add karo.",
+        )
+
+    def _emit_error(self, reason, attempt=0):
+        """Durable, per-account failure reason (never deduped away by the logger)."""
+        now = time.time()
+        if now - self._last_error_emit < 120:
+            return
+        self._last_error_emit = now
+        self._emit(
+            "error",
+            reason=reason or "unknown",
+            attempt=attempt,
+            url="https://owobot.com/captcha",
+            prompt=self._active_prompt,
+            warning=self._warning[0],
+            warning_max=self._warning[1],
         )
 
     def _emit(self, event, **fields):
@@ -209,6 +242,7 @@ class VerifyGuard(commands.Cog):
         max_attempts = max(1, int(cfg["max_attempts"]))
         escalate_after = deadline_sec * 0.45  # ping before the window closes
 
+        self._hard_reason_hits = 0
         pool = self._pool()
         if pool is not None:
             try:
@@ -249,6 +283,27 @@ class VerifyGuard(commands.Cog):
                     err = getattr(
                         getattr(self.bot, "web_solver", None), "last_solve_error", None
                     )
+                    if err:
+                        self._emit_error(err, attempt)
+                    if err in HARD_FAIL_REASONS:
+                        self._hard_reason_hits += 1
+                        if self._hard_reason_hits >= 2:
+                            self._emit(
+                                "failed",
+                                prompt=pid,
+                                url=url,
+                                attempts=attempt,
+                                reason=err,
+                                warning=self._warning[0],
+                                warning_max=self._warning[1],
+                            )
+                            self.bot.log(
+                                "ERROR",
+                                f"[GUARD] Auto-solve is not possible for this challenge ({err}) "
+                                "— manual click needed.",
+                            )
+                            self._active_prompt = None
+                            return
                     if err == "keys_exhausted":
                         # No funded key left: retrying cannot help, tell the operator.
                         self._emit_keys_exhausted(attempt)

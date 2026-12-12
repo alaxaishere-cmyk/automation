@@ -42,6 +42,7 @@ from modules.services.yescaptcha import YesCaptchaService
 from modules.services.nopecha import NopeCaptchaService
 from modules.services.anticaptcha import AntiCaptchaService
 from modules.captcha_keys import SOLVE_COST, load_pool, mask_key
+from modules.owo_verify import OwOVerifier, acquire_solve_slot, jitter
 from modules.services.captchaly import CaptchalyService
 
 import core.state as state
@@ -203,6 +204,29 @@ class WebSolver:
         (e.g. https://owobot.com/captcha/abc) instead of the generic page.
         """
         self._reload_service()
+
+        # ── OwO's new flow: just click "I have verified that you're a human!" ──
+        # (no captcha service, no money — runs before any key checks)
+        click_first = bool(self.solver_cfg.get("owo_click_verify", True))
+        if click_first:
+            result = await self.click_verify()
+            if result.get("ok"):
+                try:
+                    self.mark_verification_done(str(self.bot.user.id))
+                except Exception:
+                    pass
+                self.last_solve_error = "ok"
+                return True
+            self.last_solve_error = result.get("reason") or "click_verify_failed"
+            self._log(
+                "WARN",
+                f"Click-verify failed ({self.last_solve_error})"
+                + (f" — {result.get('steps')[-3:]}" if result.get("steps") else ""),
+            )
+            if result.get("reason") == "no_challenge":
+                # Nothing to solve server-side; asking a captcha service cannot help.
+                return False
+
         services = self._configured_services()
         if not services:
             self._log(
@@ -246,6 +270,34 @@ class WebSolver:
 
             self._log("WARN", f"{service_name.capitalize()} could not solve - failing over.")
         return False
+
+    async def click_verify(self, wait_for_slot: bool = True) -> dict:
+        """Solve OwO's button-only human check (no captcha service needed).
+
+        Uses a cross-process slot file so 8 accounts do not hit OwO at the same
+        second, plus a small jitter to avoid a thundering herd.
+        """
+        cfg = self.solver_cfg if hasattr(self, "solver_cfg") else {}
+        base_dir = getattr(self.bot, "base_dir", None)
+        max_concurrent = int(cfg.get("max_concurrent_solves", 2) or 2)
+
+        if wait_for_slot and base_dir:
+            for _ in range(6):
+                if acquire_solve_slot(base_dir, max_concurrent=max_concurrent):
+                    break
+                await asyncio.sleep(3)
+                await asyncio.sleep(jitter(1.5))
+
+        await asyncio.sleep(jitter(float(cfg.get("solve_jitter_sec", 4) or 0)))
+
+        token = getattr(self.bot, "token", "") or ""
+        cookie = str(cfg.get("owo_cookie") or "")
+        verifier = OwOVerifier(token, cookie, logger=self._log)
+        try:
+            return await verifier.solve()
+        except Exception as exc:
+            self._log("ERROR", f"Click-verify crashed: {exc}")
+            return {"ok": False, "reason": "click_verify_exception"}
 
     async def _auto_verify_captchaly(self, tries: int, page_url=None) -> bool:
         """Solve with the pooled keys, switching instantly when a key is spent.
