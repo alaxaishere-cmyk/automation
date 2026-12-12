@@ -149,8 +149,12 @@ class VerifyGuard(commands.Cog):
             if not (cfg["enabled"] and cfg["auto_solve"]):
                 return
 
-            if self._task is None or self._task.done():
-                self._task = asyncio.create_task(self._run(pid, url))
+            # A brand-new challenge must never be ignored because an older
+            # solve loop is still sleeping — cancel it and start fresh.
+            if self._task is not None and not self._task.done():
+                self._task.cancel()
+                self.bot.log("SYS", "[GUARD] New challenge — restarting the solve loop.")
+            self._task = asyncio.create_task(self._run(pid, url))
         except Exception as exc:
             try:
                 self.bot.log("ERROR", f"[GUARD] listener error: {exc}")
@@ -159,68 +163,100 @@ class VerifyGuard(commands.Cog):
 
     # ----------------------------------------------------------------- solver
     async def _run(self, pid, url):
+        """Retry until verified or until the OwO window is nearly over.
+
+        Time-boxed (``deadline_sec``, default 9 min) instead of a fixed attempt
+        count: one hCaptcha round can take several minutes, and a count-based
+        loop could silently overshoot OwO's 10 minute window.
+        """
         cfg = self._cfg()
         retry = max(1, int(cfg["retry_sec"]))
+        # clamp: at least 5s (tests/manual) and never past OwO's 10 min window
+        deadline_sec = max(2, min(570, int(cfg["deadline_sec"])))
         max_attempts = max(1, int(cfg["max_attempts"]))
-        notify_after = max(1, int(cfg["notify_after_attempt"]))
+        escalate_after = deadline_sec * 0.45  # ping before the window closes
 
-        for attempt in range(1, max_attempts + 1):
-            if self._solved or self._active_prompt != pid:
-                return
-            self._attempts = attempt
+        started = time.monotonic()
+        attempt = 0
+        escalated = False
+        try:
+            while True:
+                if self._solved or self._active_prompt != pid:
+                    return
+                elapsed = time.monotonic() - started
+                remaining = deadline_sec - elapsed
+                if remaining <= 0 or attempt >= max_attempts:
+                    break
 
-            ok = False
-            try:
-                ok = await self.bot.web_solver.auto_verify(2, page_url=url)
-            except Exception as exc:
-                self.bot.log("ERROR", f"[GUARD] auto_verify crashed (attempt {attempt}): {exc}")
+                attempt += 1
+                self._attempts = attempt
 
-            if ok or self._solved:
-                self._solved = True
-                self._emit("solved", prompt=pid, attempt=attempt, url=url)
-                self.bot.log(
-                    "SUCCESS", f"[GUARD] Verified automatically (attempt {attempt})."
-                )
-                return
+                ok = False
+                try:
+                    # tries=1 keeps the 25s cadence under our control.
+                    ok = await self.bot.web_solver.auto_verify(1, page_url=url)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.bot.log(
+                        "ERROR", f"[GUARD] auto_verify crashed (attempt {attempt}): {exc}"
+                    )
 
-            self.bot.log(
-                "WARN",
-                f"[GUARD] attempt {attempt}/{max_attempts} failed — retrying in {retry}s.",
-            )
+                if ok or self._solved:
+                    self._solved = True
+                    self._emit("solved", prompt=pid, attempt=attempt, url=url)
+                    self.bot.log(
+                        "SUCCESS", f"[GUARD] Verified automatically (attempt {attempt})."
+                    )
+                    self._active_prompt = None
+                    return
 
-            if attempt == notify_after:
-                minutes_left = int(((max_attempts - attempt) * retry) / 60)
-                self._emit(
-                    "escalate",
-                    prompt=pid,
-                    url=url,
-                    attempt=attempt,
-                    minutes_left=minutes_left,
-                    warning=self._warning[0],
-                    warning_max=self._warning[1],
-                )
+                elapsed = time.monotonic() - started
+                minutes_left = max(1, int((deadline_sec - elapsed) // 60))
                 self.bot.log(
                     "WARN",
-                    f"[GUARD] Still unsolved after {attempt} attempts — operator pinged "
-                    f"(~{minutes_left} min left).",
+                    f"[GUARD] attempt {attempt} failed ({int(elapsed)}s elapsed, "
+                    f"~{minutes_left} min left) — retrying in {retry}s.",
                 )
 
-            await asyncio.sleep(retry)
+                if not escalated and elapsed >= escalate_after:
+                    escalated = True
+                    self._emit(
+                        "escalate",
+                        prompt=pid,
+                        url=url,
+                        attempt=attempt,
+                        minutes_left=minutes_left,
+                        warning=self._warning[0],
+                        warning_max=self._warning[1],
+                    )
+                    self.bot.log(
+                        "WARN",
+                        f"[GUARD] Still unsolved after {int(elapsed)}s — operator pinged "
+                        f"(~{minutes_left} min left).",
+                    )
+
+                wait = min(retry, max(1.0, deadline_sec - (time.monotonic() - started)))
+                await asyncio.sleep(wait)
+        except asyncio.CancelledError:
+            self.bot.log("SYS", "[GUARD] Solve loop cancelled (newer challenge arrived).")
+            raise
 
         if not self._solved:
             self._emit(
                 "failed",
                 prompt=pid,
                 url=url,
-                attempts=max_attempts,
+                attempts=attempt,
                 warning=self._warning[0],
                 warning_max=self._warning[1],
             )
             self.bot.log(
                 "ERROR",
-                "[GUARD] Could not verify automatically — manual help needed before the "
-                "10 minute window closes.",
+                "[GUARD] Could not verify automatically in time — manual help needed "
+                "before the 10 minute window closes.",
             )
+            self._active_prompt = None
 
 
 async def setup(bot):

@@ -1280,7 +1280,7 @@ class VPSControllerBot(commands.Bot):
                         self._vguard_seen = {
                             k: v for k, v in self._vguard_seen.items() if v >= cutoff
                         }
-                    self.vguard.bump(event["event"])
+                    self.vguard.record(event["event"], event.get("ts"))
                     await self.send_verify_dm(event)
         except asyncio.CancelledError:
             pass
@@ -2650,17 +2650,29 @@ def register_commands(bot: VPSControllerBot) -> None:
                 ),
                 COLOR_ONLINE if new_state else COLOR_STANDBY,
             )
-        elif choice in ("test", "check"):
+        elif choice in ("test", "check", "dm"):
             ok = await bot.send_verify_dm(
-                {"event": "detected", "account": "test_acc", "url": "https://owobot.com/captcha"},
+                {
+                    "event": "detected",
+                    "account": "test_acc",
+                    "url": "https://owobot.com/captcha",
+                    "warning": 2,
+                    "warning_max": 5,
+                },
                 test=True,
+            )
+            logger.info(
+                "Verify guard test DM -> ok=%s target=%s", ok, store.dm_user_id
             )
             embed = build_toast_embed(
                 "Test DM Sent ✅" if ok else "Test DM Failed",
                 (
-                    f"Check your DMs (target id `{store.dm_user_id}`)."
+                    f"Check your DMs from **{bot.user.name if bot.user else 'the bot'}** "
+                    f"(user id `{store.dm_user_id}`).\n"
+                    "DM list me bot ka thread kholo — notification miss ho jata hai."
                     if ok
-                    else "DM nahi gaya — bot ki DM permission check karo."
+                    else "DM nahi gaya — detail: `journalctl -u neuraself-bot | grep "
+                    "\"Verify guard DM\"`"
                 ),
                 COLOR_COMPLETED if ok else COLOR_STOPPED,
             )
@@ -2674,7 +2686,7 @@ def register_commands(bot: VPSControllerBot) -> None:
                 (
                     f"Guard: **{'ON ✅' if store['enabled'] else 'OFF ⛔'}**\n"
                     f"Auto-solve: **{'ON' if store['auto_solve'] else 'OFF'}** "
-                    f"(retry every `{store['retry_sec']}s`, max `{store['max_attempts']}`)\n"
+                    f"(retry `{store['retry_sec']}s`, time-box `{store['deadline_sec']}s` ≈ 9 min)\n"
                     f"DM target: `{store.dm_user_id}`\n"
                     f"Feed: `{'connected' if store.feed_path.is_file() else 'not found (NeuraSelf guard abhi trigger nahi hua)'}`\n\n"
                     f"Challenges: `{store['detected_count']}` · Solved: `{store['solved_count']}` · "
