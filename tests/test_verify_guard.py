@@ -564,6 +564,70 @@ class VerifyGuardCogTests(unittest.TestCase):
 
         asyncio.run(runner())
 
+    def test_hard_failure_alerts_early_with_reason(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "verify_guard_cog_hard",
+            ROOT / "blue-toolkit" / "cogs" / "verify_guard.py",
+        )
+        cog_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cog_module)
+
+        class _NoChallenge:
+            calls = 0
+
+            async def auto_verify(self, tries=1, page_url=None):
+                _NoChallenge.calls += 1
+                self.last_solve_error = "no_challenge"
+                return False
+
+        class _FakeBot:
+            username = "acc_1"
+
+            def __init__(self, base):
+                self.base_dir = str(base)
+                self.config = {"core": {"monitor_bot_id": "408785106942164992"}}
+                self.web_solver = _NoChallenge()
+                self.logs = []
+
+            def log(self, level, message):
+                self.logs.append((level, message))
+
+        async def runner():
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                cfg = VerifyGuardConfig(base)
+                cfg.set("retry_sec", 1)
+                cfg.set("deadline_sec", 540)  # long window; must NOT be used up
+
+                bot = _FakeBot(base)
+                cog = cog_module.VerifyGuard(bot)
+                msg = _Message(content=LIVE_PROMPT, components=[_Component("https://owobot.com/captcha")])
+                msg.author = _Author()
+                msg.created_at = None
+                msg.channel = type("C", (), {"name": "ch"})()
+
+                started = __import__("time").monotonic()
+                await cog.on_message(msg)
+                for _ in range(80):
+                    if cog._task is not None and cog._task.done():
+                        break
+                    await asyncio.sleep(0.1)
+                elapsed = __import__("time").monotonic() - started
+
+                events, _ = read_dm_events(base / "data" / "verify_events.jsonl", 0)
+                kinds = [e["event"] for e in events]
+                self.assertIn("error", kinds)
+                self.assertIn("failed", kinds)
+                reason = next(e for e in events if e["event"] == "error").get("reason")
+                self.assertEqual(reason, "no_challenge")
+                # Two quick attempts, not the full 9 minutes.
+                self.assertLess(elapsed, 20)
+                self.assertLessEqual(_NoChallenge.calls, 3)
+
+        asyncio.run(runner())
+
     def test_ban_notice_emits_alert(self):
         import importlib.util
 

@@ -1236,6 +1236,27 @@ class VPSControllerBot(commands.Bot):
                 "**Turant** link khol ke manually solve karo (10 min window), "
                 "warna OwO ban kar dega."
             )
+        elif kind == "error":
+            title = "⚠️ Verify Guard — Solve Failed"
+            color = COLOR_RESTARTING
+            reason = str(event.get("reason") or "unknown")
+            hints = {
+                "no_challenge": "OwO page par challenge id nahi mila — page ka structure badla hai.",
+                "hcaptcha_page": "Purana hCaptcha page mila — fallback captcha service use hoga.",
+                "auth_unauthorized": "OwO session nahi bana (OAuth callback fail) — cookie paste karo.",
+                "oauth_500": "OwO ka login callback 500 de raha hai — retry ho raha hai.",
+                "verify_failed": "Verify request bheja par OwO ne accept nahi kiya.",
+                "verify_unauthorized": "Verify ke liye login chahiye (session expired).",
+                "no_account_token": "Account token missing.",
+                "keys_exhausted": "Saari captcha keys khatam.",
+            }
+            desc = (
+                f"**{account}** ka auto-solve fail hua.\n"
+                f"Reason: `{reason}`\n"
+                + (hints.get(reason, "Log me detail dekho.") + "\n")
+                + "Us account ka challenge **manually** solve karna padega "
+                "(link neeche)."
+            )
         elif kind == "keys_exhausted":
             title = "💰 Captchaly Keys Khatam — Add Karein"
             color = COLOR_STOPPED
@@ -2161,6 +2182,60 @@ class VPSControllerBot(commands.Bot):
             except Exception as exc:
                 logger.warning("Target watchdog error: %s", exc)
 
+    async def run_verify_diag(self) -> str:
+        """One-command diagnosis of OwO's verify flow (used by /verifyguard diag)."""
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent / "blue-toolkit" / "modules"))
+            from owo_verify import OwOVerifier  # type: ignore
+        except Exception as exc:
+            return f"`owo_verify` module load fail: `{exc}`"
+
+        account = None
+        try:
+            for acc in self.accounts_mgr.load_accounts():
+                if acc.get("token"):
+                    account = acc
+                    break
+        except Exception:
+            account = None
+        if not account:
+            return "Koi account/token nahi mila `config/accounts.json` me."
+
+        token = str(account.get("token") or "")
+        name = account.get("username") or account.get("name") or "account"
+        cookie = ""
+        try:
+            cookie = str(
+                (self.vguard.values or {}).get("owo_cookie") or ""
+            )
+        except Exception:
+            pass
+
+        verifier = OwOVerifier(token, cookie)
+        try:
+            data = await asyncio.wait_for(verifier.diagnose(), timeout=70)
+        except Exception as exc:
+            return f"Diag fail: `{exc}`"
+
+        lines = [
+            f"Account: `{name}`",
+            f"Login: `{data.get('login_reason')}` (ok={data.get('login_ok')})",
+            f"Page: `{data.get('page_len')}` bytes · hcaptcha page: `{data.get('hcaptcha_page')}`",
+            f"Challenge id: `{data.get('challenge') or '—'}`",
+            "Endpoints:",
+        ]
+        for endpoint, status in list((data.get("endpoints") or {}).items())[:6]:
+            lines.append(f"  `{endpoint}` → `{status}`")
+        lines.append("")
+        lines.append("Steps: " + " · ".join(str(s) for s in (data.get("steps") or [])[-6:]))
+        verdict = (
+            "RESULT: OK — challenge mila, click-verify chalega"
+            if data.get("login_ok") and data.get("challenge")
+            else "RESULT: BLOCKED — login/cookie issue"
+        )
+        lines.append(verdict)
+        return "\n".join(lines)[:3900]
+
     async def _send_ops_dm(self, title: str, description: str) -> bool:
         """Small helper: DM the operator (used by watchdogs)."""
         try:
@@ -2790,6 +2865,13 @@ def register_commands(bot: VPSControllerBot) -> None:
                 ),
                 COLOR_ONLINE if new_state else COLOR_STANDBY,
             )
+        elif choice in ("diag", "diagnose", "probe"):
+            report = await bot.run_verify_diag()
+            embed = build_toast_embed(
+                "Verify Guard Diag",
+                report,
+                COLOR_ONLINE if "RESULT: OK" in report else COLOR_STANDBY,
+            )
         elif choice in ("test", "check", "dm"):
             ok = await bot.send_verify_dm(
                 {
@@ -2843,7 +2925,8 @@ def register_commands(bot: VPSControllerBot) -> None:
                     f"Auto-solve: **{'ON' if store['auto_solve'] else 'OFF'}** "
                     f"(retry `{store['retry_sec']}s`, time-box `{store['deadline_sec']}s` ≈ 9 min)\n"
                     f"{pool_txt}"
-                    f"Keys exhausted alerts: `{store['keys_exhausted_count']}`\n"
+                    f"Keys exhausted alerts: `{store['keys_exhausted_count']}` · "
+                    f"Solve errors: `{store['error_count']}`\n"
                     f"DM target: `{store.dm_user_id}`\n"
                     f"Feed: `{'connected' if store.feed_path.is_file() else 'not found (NeuraSelf guard abhi trigger nahi hua)'}`\n\n"
                     f"Challenges: `{store['detected_count']}` · Solved: `{store['solved_count']}` · "

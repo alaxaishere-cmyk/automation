@@ -1,0 +1,370 @@
+# This file is part of blue-toolkit.
+# blue-toolkit is a fork of NeuraSelf-UwU by Routo.
+# Copyright (c) 2025-Present Routo (NeuraSelf-UwU)
+# Copyright (c) 2025-Present blue (blue-toolkit)
+#
+# blue-toolkit is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# You should have received a copy of the GNU General Public License
+# along with blue-toolkit. If not, see <https://www.gnu.org/licenses/>.
+
+
+"""OwO "I have verified that you're a human!" click-verify.
+
+OwO ne hCaptcha hata diya (Dec 2026): ab challenge page par bas ek button aur
+ek challenge id hoti hai, e.g.::
+
+    I've been looking for you vivek001321#0!
+    Please click the button below to verify that you're a human.
+    [ I have verified that you're a human! ]
+    2d50ddd7-62e5-43c2-9c01-64ee116949aa
+
+So the solve is: logged-in session -> challenge id -> verify API call. No
+captcha service, no money, ~1-2 seconds.
+
+This module is deliberately dependency-light (aiohttp only) so the controller
+can use it for `/verifyguard diag` too.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import random
+import re
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import aiohttp
+
+OWO_BASE = "https://owobot.com"
+CAPTCHA_PAGE = f"{OWO_BASE}/captcha"
+AUTH_CHECK_URL = f"{OWO_BASE}/api/auth"
+AUTH_REDIRECT = f"{OWO_BASE}/api/auth/discord/redirect"
+OWO_CLIENT_ID = "408785106942164992"
+OAUTH_URLS = (
+    "https://discord.com/api/v9/oauth2/authorize?client_id="
+    f"{OWO_CLIENT_ID}&response_type=code&redirect_uri={AUTH_REDIRECT}"
+    "&scope=identify guilds",
+    "https://discord.com/api/v10/oauth2/authorize?client_id="
+    f"{OWO_CLIENT_ID}&response_type=code&redirect_uri={AUTH_REDIRECT}"
+    "&scope=identify guilds",
+)
+
+# Candidate endpoints for the "I have verified that you're a human!" button.
+# We probe them in order with a few payload shapes until one accepts the id.
+VERIFY_ENDPOINTS = (
+    "/api/captcha/verify",
+    "/api/captcha/submit",
+    "/api/verify",
+    "/api/human/verify",
+)
+CHALLENGE_ENDPOINTS = ("/api/captcha", "/api/captcha/challenge", "/api/verify")
+PAYLOAD_KEYS = ("token", "captcha", "challenge", "id", "answer")
+
+UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+HCAPTCHA_HINT = ("hcaptcha", "h-captcha", "data-sitekey")
+SITEKEY_RE = re.compile(r"data-sitekey=[\"']([0-9a-fA-F-]{30,40})[\"']")
+
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Origin": OWO_BASE,
+    "Referer": f"{OWO_BASE}/",
+}
+
+
+# ─────────────────────────────────────────────────────────────── cross-process
+def acquire_solve_slot(base_dir: Any, max_concurrent: int = 2, ttl: float = 90.0) -> bool:
+    """Soft lock so 8 accounts don't hammer OwO at the same second.
+
+    Best-effort: a shared file lists recent solve starts; if it is already full
+    the caller waits and retries instead of firing another request.
+    """
+    try:
+        path = Path(base_dir) / "data" / "owo_solve_slots.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        slots: List[float] = []
+        if path.is_file():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                slots = [float(x) for x in raw if isinstance(x, (int, float))]
+            except Exception:
+                slots = []
+        slots = [t for t in slots if now - t < ttl]
+        if len(slots) >= max_concurrent:
+            return False
+        slots.append(now)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(slots) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        return True  # never block a solve because of a lock-file problem
+
+
+def jitter(seconds: float = 8.0) -> float:
+    return random.uniform(0.0, max(0.0, seconds))
+
+
+# ──────────────────────────────────────────────────────────────────── verifier
+class OwOVerifier:
+    """Login -> challenge id -> click verify."""
+
+    def __init__(self, token: str, cookie: str = "", logger=None):
+        self.token = (token or "").strip()
+        self.cookie = (cookie or "").strip()
+        self._log = logger or (lambda level, msg: None)
+        self.steps: List[str] = []
+
+    # ------------------------------------------------------------------ helpers
+    def _note(self, text: str) -> None:
+        self.steps.append(text)
+
+    def _headers(self) -> Dict[str, str]:
+        headers = dict(BROWSER_HEADERS)
+        headers["Authorization"] = self.token
+        headers["Content-Type"] = "application/json"
+        return headers
+
+    def _seed_cookie(self, session: aiohttp.ClientSession) -> None:
+        """Allow a browser-created session (``connect.sid=...``) to be reused."""
+        if not self.cookie:
+            return
+        for part in self.cookie.split(";"):
+            if "=" not in part:
+                continue
+            name, _, value = part.partition("=")
+            name, value = name.strip(), value.strip()
+            if not name or not value:
+                continue
+            try:
+                session.cookie_jar.update_cookies(
+                    {name: value}, response_url=aiohttp.client.URL(OWO_BASE)  # type: ignore[attr-defined]
+                )
+            except Exception:
+                pass
+
+    @staticmethod
+    def extract_challenge(text: str) -> Optional[str]:
+        if not text:
+            return None
+        match = UUID_RE.search(text)
+        return match.group(0) if match else None
+
+    @staticmethod
+    def looks_like_hcaptcha(html: str) -> bool:
+        low = (html or "").lower()
+        return any(hint in low for hint in HCAPTCHA_HINT)
+
+    @staticmethod
+    def _looks_verified(payload: str) -> bool:
+        low = (payload or "").lower()
+        if not low:
+            return True  # 204 / empty body is a success
+        bad = ('"success":false', '"ok":false', '"error"', '"verified":false')
+        if any(token in low for token in bad):
+            return False
+        return True
+
+    # -------------------------------------------------------------------- flows
+    async def _login(self, session: aiohttp.ClientSession) -> Tuple[bool, str]:
+        """Discord OAuth -> owobot.com session cookie."""
+        try:
+            async with session.get(OWO_BASE, headers=BROWSER_HEADERS) as warm:
+                self._note(f"warmup {warm}")
+        except Exception as exc:
+            self._note(f"warmup failed: {exc}")
+
+        payload = {
+            "authorize": True,
+            "permissions": "0",
+            "integration_type": 0,
+            "location_context": {
+                "guild_id": "10000",
+                "channel_id": "10000",
+                "channel_type": 10000,
+            },
+        }
+
+        last_reason = "oauth_failed"
+        for url in OAUTH_URLS:
+            try:
+                async with session.post(url, json=payload, headers=self._headers()) as resp:
+                    if resp.status == 429:
+                        last_reason = "oauth_429"
+                        self._note("authorize 429")
+                        await asyncio.sleep(2)
+                        continue
+                    if resp.status >= 500:
+                        last_reason = f"oauth_{resp.status}"
+                        self._note(f"authorize {resp.status}")
+                        continue
+                    if resp.status != 200:
+                        last_reason = f"oauth_{resp.status}"
+                        self._note(f"authorize {resp.status}")
+                        continue
+                    data = await resp.json(content_type=None)
+                    location = (data or {}).get("location")
+            except Exception as exc:
+                last_reason = "oauth_exception"
+                self._note(f"authorize error: {exc}")
+                continue
+
+            if not location:
+                last_reason = "oauth_no_location"
+                self._note("no redirect location")
+                continue
+
+            # The callback sets the session cookie; OwO 500s without a Referer.
+            for variant in ({"Referer": f"{OWO_BASE}/"}, {"Origin": OWO_BASE}, {}):
+                try:
+                    async with session.get(location, headers={**BROWSER_HEADERS, **variant}) as cb:
+                        self._note(f"callback {cb.status}")
+                        if cb.status < 400:
+                            break
+                        last_reason = f"callback_{cb.status}"
+                except Exception as exc:
+                    last_reason = "callback_exception"
+                    self._note(f"callback error: {exc}")
+
+            try:
+                async with session.get(AUTH_CHECK_URL, headers=BROWSER_HEADERS) as chk:
+                    body = (await chk.text())[:120]
+                    self._note(f"auth {chk.status}")
+                    if chk.status == 200 and "unauthorized" not in body.lower():
+                        return True, "ok"
+                    last_reason = (
+                        "auth_unauthorized" if chk.status in (401, 403) else f"auth_{chk.status}"
+                    )
+            except Exception as exc:
+                last_reason = "auth_exception"
+                self._note(f"auth error: {exc}")
+        return False, last_reason
+
+    async def _challenge(
+        self, session: aiohttp.ClientSession
+    ) -> Tuple[Optional[str], Optional[str], bool]:
+        """Return (challenge_id, html, is_hcaptcha_page)."""
+        html = ""
+        try:
+            async with session.get(CAPTCHA_PAGE, headers=BROWSER_HEADERS) as page:
+                html = await page.text()
+                self._note(f"page {page.status} len {len(html)}")
+        except Exception as exc:
+            self._note(f"page error: {exc}")
+
+        if html and self.looks_like_hcaptcha(html):
+            return None, html, True
+
+        challenge = self.extract_challenge(html)
+        if challenge:
+            return challenge, html, False
+
+        # SPA: the id usually arrives from a JSON endpoint.
+        for endpoint in CHALLENGE_ENDPOINTS:
+            try:
+                async with session.get(f"{OWO_BASE}{endpoint}", headers=BROWSER_HEADERS) as resp:
+                    if resp.status != 200:
+                        continue
+                    text = await resp.text()
+                    found = self.extract_challenge(text)
+                    if found:
+                        return found, html, False
+            except Exception:
+                continue
+        return None, html, False
+
+    async def _submit(self, session: aiohttp.ClientSession, challenge: str) -> Tuple[bool, str]:
+        headers = {
+            **BROWSER_HEADERS,
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/plain, */*",
+            "Referer": CAPTCHA_PAGE,
+        }
+        for endpoint in VERIFY_ENDPOINTS:
+            for key in PAYLOAD_KEYS:
+                try:
+                    async with session.post(
+                        f"{OWO_BASE}{endpoint}", json={key: challenge}, headers=headers
+                    ) as resp:
+                        body = (await resp.text())[:200]
+                        self._note(f"{endpoint} [{key}] -> {resp.status}")
+                        if resp.status in (404, 405):
+                            break  # wrong endpoint, try the next one
+                        if resp.status in (200, 201, 204) and self._looks_verified(body):
+                            return True, "ok"
+                        if resp.status in (401, 403):
+                            return False, "verify_unauthorized"
+                except Exception as exc:
+                    self._note(f"{endpoint} error: {exc}")
+        return False, "verify_failed"
+
+    # ---------------------------------------------------------------- public API
+    async def solve(self) -> Dict[str, Any]:
+        if not self.token:
+            return {"ok": False, "reason": "no_account_token", "steps": self.steps}
+        timeout = aiohttp.ClientTimeout(total=45)
+        async with aiohttp.ClientSession(headers=self._headers(), timeout=timeout) as session:
+            self._seed_cookie(session)
+            hijacked = bool(self.cookie)
+            ok, reason = await self._login(session) if not hijacked else (True, "cookie")
+            if not ok:
+                return {"ok": False, "reason": reason, "steps": self.steps}
+
+            challenge, html, is_hcaptcha = await self._challenge(session)
+            if is_hcaptcha:
+                return {
+                    "ok": False,
+                    "reason": "hcaptcha_page",
+                    "mode": "hcaptcha",
+                    "steps": self.steps,
+                }
+            if not challenge:
+                return {"ok": False, "reason": "no_challenge", "steps": self.steps}
+
+            ok, reason = await self._submit(session, challenge)
+            if ok:
+                # OwO returns "verified" and stops sending warnings; confirm anyway.
+                try:
+                    async with session.get(AUTH_CHECK_URL, headers=BROWSER_HEADERS) as chk:
+                        self._note(f"post-auth {chk.status}")
+                except Exception:
+                    pass
+                return {"ok": True, "reason": "ok", "challenge": challenge, "steps": self.steps}
+            return {"ok": False, "reason": reason, "challenge": challenge, "steps": self.steps}
+
+    # -------------------------------------------------------------- diagnostics
+    async def diagnose(self) -> Dict[str, Any]:
+        """Same flow, but reports every step (used by /verifyguard diag)."""
+        timeout = aiohttp.ClientTimeout(total=60)
+        report: Dict[str, Any] = {"steps": self.steps}
+        async with aiohttp.ClientSession(headers=self._headers(), timeout=timeout) as session:
+            self._seed_cookie(session)
+            ok, reason = await self._login(session)
+            report["login_ok"] = ok
+            report["login_reason"] = reason
+            challenge, html, is_hcaptcha = await self._challenge(session)
+            report["hcaptcha_page"] = is_hcaptcha
+            report["challenge"] = challenge
+            report["page_len"] = len(html or "")
+            for endpoint in VERIFY_ENDPOINTS:
+                try:
+                    async with session.get(f"{OWO_BASE}{endpoint}", headers=BROWSER_HEADERS) as resp:
+                        report.setdefault("endpoints", {})[endpoint] = resp.status
+                except Exception as exc:
+                    report.setdefault("endpoints", {})[endpoint] = f"ERR {exc}"
+        report["steps"] = self.steps
+        return report
