@@ -1141,6 +1141,16 @@ class VPSControllerBot(commands.Bot):
         account = str(event.get("account") or "account")[:40]
         url = str(event.get("url") or "")
         attempt = event.get("attempt")
+        try:
+            warning = int(event.get("warning")) if event.get("warning") else None
+            warning_max = int(event.get("warning_max")) if event.get("warning_max") else None
+        except (TypeError, ValueError):
+            warning, warning_max = None, None
+        warn_txt = (
+            f"**Warning {warning}/{warning_max}**"
+            if warning and warning_max
+            else "`—`"
+        )
 
         if kind == "detected":
             title = "⚠️ Real-Human Check Detected"
@@ -1216,6 +1226,8 @@ class VPSControllerBot(commands.Bot):
             value="`auto-solve ON`" if self.vguard["enabled"] and self.vguard["auto_solve"] else "`auto-solve OFF`",
             inline=True,
         )
+        if warning:
+            embed.add_field(name="Warning", value=warn_txt, inline=True)
         if url:
             embed.add_field(name="Verify Link", value=f"[Open link]({url})"[:1000], inline=False)
         embed.set_footer(text="VERIFY GUARD · NEXCORD VAULT", icon_url=NEXCORD_LOGO_URL)

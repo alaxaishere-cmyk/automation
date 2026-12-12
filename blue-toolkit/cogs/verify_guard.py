@@ -43,6 +43,7 @@ from modules.verify_guard import (
     is_ban_notice,
     is_verified_notice,
     is_verify_prompt,
+    parse_warning_counter,
     pick_verify_url,
     prompt_id,
 )
@@ -55,6 +56,7 @@ class VerifyGuard(commands.Cog):
         self._active_prompt = None
         self._solved = False
         self._attempts = 0
+        self._warning = (None, None)
 
     # ------------------------------------------------------------------ utils
     def _cfg(self):
@@ -107,12 +109,15 @@ class VerifyGuard(commands.Cog):
                     self.bot.log("SUCCESS", "[GUARD] Verified confirmed by OwO.")
                 return
 
-            if not is_verify_prompt(text):
+            urls = collect_urls(message)
+            if not is_verify_prompt(text, has_url=bool(urls)):
                 return
 
             cfg = self._cfg()
-            urls = collect_urls(message)
             url = pick_verify_url(urls)
+            counter = parse_warning_counter(text)
+            warning = counter[0] if counter else None
+            warning_max = counter[1] if counter else None
             created = getattr(message, "created_at", None)
             stamp = created.timestamp() if created is not None else time.time()
             pid = prompt_id(self._account(), url, stamp)
@@ -123,6 +128,7 @@ class VerifyGuard(commands.Cog):
             self._active_prompt = pid
             self._solved = False
             self._attempts = 0
+            self._warning = (warning, warning_max)
             channel_name = getattr(message.channel, "name", "dm")
             self._emit(
                 "detected",
@@ -131,6 +137,8 @@ class VerifyGuard(commands.Cog):
                 channel=str(channel_name),
                 auto=bool(cfg["auto_solve"]),
                 enabled=bool(cfg["enabled"]),
+                warning=warning,
+                warning_max=warning_max,
             )
             self.bot.log(
                 "SECURITY",
@@ -188,6 +196,8 @@ class VerifyGuard(commands.Cog):
                     url=url,
                     attempt=attempt,
                     minutes_left=minutes_left,
+                    warning=self._warning[0],
+                    warning_max=self._warning[1],
                 )
                 self.bot.log(
                     "WARN",
@@ -198,7 +208,14 @@ class VerifyGuard(commands.Cog):
             await asyncio.sleep(retry)
 
         if not self._solved:
-            self._emit("failed", prompt=pid, url=url, attempts=max_attempts)
+            self._emit(
+                "failed",
+                prompt=pid,
+                url=url,
+                attempts=max_attempts,
+                warning=self._warning[0],
+                warning_max=self._warning[1],
+            )
             self.bot.log(
                 "ERROR",
                 "[GUARD] Could not verify automatically — manual help needed before the "
