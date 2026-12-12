@@ -223,6 +223,13 @@ class WebSolver:
                 f"Click-verify failed ({self.last_solve_error})"
                 + (f" — {result.get('steps')[-3:]}" if result.get("steps") else ""),
             )
+            if result.get("reason") == "no_active_challenge":
+                self._log(
+                    "SYS",
+                    "Click-verify: OwO par koi active challenge nahi "
+                    "(already solved/expired) — kuch karne ki zaroorat nahi.",
+                )
+                return False
             if result.get("reason") in ("no_challenge", "no_captcha_token"):
                 # Nothing to solve server-side; asking a captcha service cannot help.
                 return False
@@ -271,7 +278,7 @@ class WebSolver:
             self._log("WARN", f"{service_name.capitalize()} could not solve - failing over.")
         return False
 
-    async def _captchaly_token(self, sitekey: str) -> Optional[str]:
+    async def _captchaly_token(self, sitekey: str, page_url: str = "") -> Optional[str]:
         """hCaptcha token for ``sitekey`` using the pooled Captchaly keys."""
         pool = self.key_pool
         if pool is not None:
@@ -294,7 +301,7 @@ class WebSolver:
                 self._build_service("captchaly")
                 self.service.api_key = entry["key"]
                 self.service.site_key = sitekey
-                token = await self.service.solve_hcaptcha(1)
+                token = await self.service.solve_hcaptcha(1, page_url=page_url or None)
             except Exception as exc:
                 self._log("ERROR", f"Captchaly token error: {exc}")
                 token = None

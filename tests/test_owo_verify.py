@@ -132,6 +132,94 @@ class ChallengeFetchTests(unittest.TestCase):
         self.assertTrue(is_hcaptcha)
 
 
+class TokenAndStateTests(unittest.TestCase):
+    def test_uid_decoded_from_discord_token(self):
+        import base64 as b64
+
+        uid = "1344685549176225912"
+        seg = b64.b64encode(uid.encode()).decode().rstrip("=")
+        token = f"{seg}.Gh1234.abcdefghijklmnopqrstuvwxyz012345"
+        self.assertEqual(OwOVerifier.uid_from_token(token), uid)
+
+    def test_uid_decode_garbage(self):
+        self.assertEqual(OwOVerifier.uid_from_token("not-a-token"), "")
+
+    def test_state_comes_from_api_auth(self):
+        verifier = OwOVerifier("t")
+        session = _StubSession(
+            get_routes={
+                "https://owobot.com/api/auth": (
+                    200,
+                    json.dumps({"username": "acc", "captcha": {"active": True, "uuid": CHALLENGE}}),
+                )
+            }
+        )
+
+        async def run():
+            return await verifier.get_state(session)
+
+        state = asyncio.run(run())
+        self.assertEqual(state["captcha"]["uuid"], CHALLENGE)
+
+    def test_headers_never_leak_discord_token(self):
+        headers = OwOVerifier("secret-token")._headers()
+        self.assertNotIn("Authorization", headers)
+
+
+class ProviderPageTests(unittest.TestCase):
+    # web_solver imports core.state (sqlite at ./data) -> isolate the CWD.
+    def setUp(self):
+        self._cwd = os.getcwd()
+        self._workdir = tempfile.mkdtemp()
+        os.makedirs(os.path.join(self._workdir, "data"), exist_ok=True)
+        os.chdir(self._workdir)
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+        shutil.rmtree(self._workdir, ignore_errors=True)
+
+    def test_solver_passes_captcha_page_to_captchaly(self):
+        from modules.web_solver import WebSolver
+
+        class _Bot:
+            base_dir = "/tmp"
+            token = "tok"
+            username = "acc"
+            user = type("U", (), {"id": 1})()
+
+            def __init__(self):
+                self.config = {"security": {"captcha_solver": {"service": "captchaly",
+                                                              "captchaly_api_key": "k"}}}
+                self.logs = []
+
+            def log(self, level, msg):
+                self.logs.append((level, msg))
+
+        async def run():
+            solver = WebSolver(_Bot())
+            seen = {}
+
+            class _Svc:
+                api_key = "k"
+                site_key = ""
+                last_error = None
+
+                async def solve_hcaptcha(self, retries=1, page_url=None):
+                    seen["page"] = page_url
+                    seen["sitekey"] = self.site_key
+                    return "P1_token"
+
+            solver._build_service = lambda name: setattr(solver, "service", _Svc())
+            solver.service = _Svc()
+            token = await solver._captchaly_token("site-key", "https://owobot.com/captcha")
+            return token, seen
+
+        token, seen = asyncio.run(run())
+        self.assertEqual(token, "P1_token")
+        self.assertEqual(seen["page"], "https://owobot.com/captcha")
+        self.assertEqual(seen["sitekey"], "site-key")
+
+
 class RealEndpointTests(unittest.TestCase):
     """Endpoints confirmed from OwO's live bundle."""
 

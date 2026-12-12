@@ -1249,7 +1249,8 @@ class VPSControllerBot(commands.Bot):
                 "verify_unauthorized": "Verify ke liye login chahiye (session expired).",
                 "no_account_token": "Account token missing.",
                 "keys_exhausted": "Saari captcha keys khatam.",
-                "no_captcha_token": "Captchaly se hCaptcha token nahi mila (key/balance dekho).",
+                "no_captcha_token": "Captchaly se hCaptcha token nahi mila (key/balance/page URL dekho).",
+                "no_active_challenge": "OwO kehta hai koi pending challenge nahi (already solved/expired).",
                 "verify_rejected": "OwO ne verify token reject kiya (sitekey/shape galat).",
             }
             desc = (

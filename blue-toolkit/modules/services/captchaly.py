@@ -45,6 +45,8 @@ class CaptchalyService:
         self.last_error: Optional[str] = None
         self.last_status: Optional[int] = None
         self.email: str = ""
+        # The page OwO serves the widget on; the root URL makes hCaptcha 503.
+        self.page_url: str = "https://owobot.com/captcha"
 
     def _log(self, level, message):
         try:
@@ -98,7 +100,13 @@ class CaptchalyService:
                         return nested_value
         return None
 
-    async def solve_hcaptcha(self, retries=3):
+    async def solve_hcaptcha(self, retries=3, page_url: Optional[str] = None):
+        """Solve hCaptcha for ``page_url`` (must be the REAL page, not the root).
+
+        hCaptcha validation is host+page sensitive: submitting
+        ``https://owobot.com`` instead of ``https://owobot.com/captcha`` makes
+        the provider return 503 "Failed to solve the captcha" (verified live).
+        """
         self.last_error = None
         self.last_status = None
         if not self.api_key:
@@ -106,9 +114,12 @@ class CaptchalyService:
             self._log("ERROR", "Captchaly API key missing.")
             return None
 
+        from urllib.parse import quote
+
+        target_page = page_url or self.page_url or "https://owobot.com/captcha"
         url = (
-            f"{self.BASE}/hcaptcha?url=https://owobot.com&sitekey={self.site_key}"
-            f"&apikey={self.api_key}"
+            f"{self.BASE}/hcaptcha?url={quote(target_page, safe='')}"
+            f"&sitekey={self.site_key}&apikey={self.api_key}"
         )
 
         async with aiohttp.ClientSession() as session:
