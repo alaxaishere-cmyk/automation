@@ -26,11 +26,18 @@ _INVISIBLE_RE = re.compile(
 )
 
 VERIFY_MARKERS = (
+    # "are you a real human? Please use the link below"
     "areyouarealhuman",
     "pleasecompletethiswithin10minutes",
     "verifyyourself",
     "youneedtoverify",
     "completeverification",
+    # "Please complete your captcha to verify that you are human! (2/5)"
+    "pleasecompleteyourcaptcha",
+    "completeyourcaptcha",
+    "verifythatyouarehuman",
+    "verifythatyouareahuman",
+    "verifyyouarehuman",
 )
 VERIFIED_MARKERS = (
     "successfullyverified",
@@ -67,12 +74,42 @@ def compact(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", cleaned)
 
 
-def is_verify_prompt(text: str) -> bool:
-    """True when a message is OwO's 'are you a real human?' challenge."""
+def is_verify_prompt(text: str, has_url: bool = False) -> bool:
+    """True when a message is an OwO human-verification challenge.
+
+    OwO keeps rewording the prompt ("are you a real human?", "Please complete
+    your captcha to verify that you are human!"), so besides known markers we
+    also accept any OwO message that ships a Verify link/button *and* talks
+    about captcha + human/verify. That keeps the guard future-proof.
+    """
     body = compact(text)
     if not body:
         return False
-    return any(marker in body for marker in VERIFY_MARKERS)
+    if any(marker in body for marker in VERIFY_MARKERS):
+        return True
+    if has_url and "captcha" in body and ("human" in body or "verify" in body):
+        return True
+    return False
+
+
+_WARNING_RE = re.compile(r"\(\s*(\d{1,2})\s*/\s*(\d{1,2})\s*\)")
+
+
+def parse_warning_counter(text: str):
+    """Return ``(current, total)`` from "(2/5)" style warnings, else None."""
+    try:
+        match = _WARNING_RE.search(strip_invisible(str(text or "")))
+    except Exception:
+        return None
+    if not match:
+        return None
+    try:
+        current, total = int(match.group(1)), int(match.group(2))
+    except (TypeError, ValueError):
+        return None
+    if total <= 0 or current <= 0:
+        return None
+    return current, total
 
 
 def is_verified_notice(text: str) -> bool:

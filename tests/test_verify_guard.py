@@ -28,6 +28,7 @@ from modules.verify_guard import (  # noqa: E402
     is_ban_notice,
     is_verified_notice,
     is_verify_prompt,
+    parse_warning_counter,
     pick_verify_url,
     prompt_id,
     strip_invisible,
@@ -64,6 +65,30 @@ class VerifyGuardDetectionTests(unittest.TestCase):
         self.assertTrue(is_verify_prompt(LIVE_PROMPT))
         # Proves the old plain-text match would have failed.
         self.assertNotIn("are you a real human", LIVE_PROMPT)
+
+    def test_second_wording_variant_detected(self):
+        # Live wording on #bluearmy4 (has a Verify button → has_url=True).
+        live = "⚠️ | @Annoying 😊 ! Please complete your captcha to verify that you are human! (2/5)"
+        self.assertTrue(is_verify_prompt(live))
+        self.assertTrue(is_verify_prompt(live, has_url=True))
+        self.assertEqual(parse_warning_counter(live), (2, 5))
+
+    def test_generic_link_plus_captcha_rule(self):
+        # Unknown future wording but OwO ships a Verify link and mentions captcha.
+        self.assertTrue(
+            is_verify_prompt("please finish the check to prove you are a person", has_url=True)
+            is False
+        )
+        self.assertTrue(
+            is_verify_prompt("complete the captcha so we can verify you", has_url=True)
+        )
+        # Same text without a link must not trigger (avoid false positives).
+        self.assertFalse(is_verify_prompt("complete the captcha so we can verify you"))
+
+    def test_warning_counter_absent(self):
+        self.assertIsNone(parse_warning_counter("are you a real human?"))
+        self.assertIsNone(parse_warning_counter("(0/5)"))
+        self.assertIsNone(parse_warning_counter(None))
 
     def test_plain_and_partial_prompts(self):
         self.assertTrue(is_verify_prompt("are you a real human? Please use the link below"))
@@ -182,6 +207,15 @@ class VerifyGuardControllerTests(unittest.TestCase):
                     self.assertIn("✅ Verified Automatically", titles[2])
                     self.assertIn("❌ Verification Failed", titles[3])
                     self.assertIn("⛔ OwO Ban Notice", titles[4])
+
+                    # Warning counter surfaces in the DM.
+                    await bot.send_verify_dm(
+                        {"event": "detected", "account": "acc_1", "warning": 3, "warning_max": 5}
+                    )
+                    warn_embed = sent[-1]
+                    self.assertTrue(
+                        any("3/5" in field.value for field in warn_embed.fields)
+                    )
                     # A verify link is always reachable from the DM.
                     self.assertTrue(sent[0].fields[3].value.startswith("[Open link]"))
                 finally:
@@ -303,6 +337,66 @@ class VerifyGuardCogTests(unittest.TestCase):
                 calls_before = bot.web_solver.calls
                 await cog.on_message(msg)
                 self.assertEqual(bot.web_solver.calls, calls_before)
+
+        asyncio.run(runner())
+
+    def test_second_wording_triggers_guard(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "verify_guard_cog3",
+            ROOT / "blue-toolkit" / "cogs" / "verify_guard.py",
+        )
+        cog_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cog_module)
+
+        class _FakeSolver:
+            calls = 0
+
+            async def auto_verify(self, tries=2, page_url=None):
+                _FakeSolver.calls += 1
+                return True
+
+        class _FakeBot:
+            username = "acc_1"
+
+            def __init__(self, base):
+                self.base_dir = str(base)
+                self.config = {"core": {"monitor_bot_id": "408785106942164992"}}
+                self.web_solver = _FakeSolver()
+                self.logs = []
+
+            def log(self, level, message):
+                self.logs.append((level, message))
+
+        async def runner():
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                cfg = VerifyGuardConfig(base)
+                cfg.set("retry_sec", 1)
+
+                bot = _FakeBot(base)
+                cog = cog_module.VerifyGuard(bot)
+                msg = _Message(
+                    content="⚠️ | @Annoying ! Please complete your captcha to verify that you are human! (2/5)",
+                    components=[_Component("https://owobot.com/verify?t=2")],
+                )
+                msg.author = _Author()
+                msg.created_at = None
+                msg.channel = type("C", (), {"name": "bluearmy4"})()
+
+                await cog.on_message(msg)
+                for _ in range(30):
+                    if cog._task is not None and cog._task.done():
+                        break
+                    await asyncio.sleep(0.1)
+
+                events, _ = read_dm_events(base / "data" / "verify_events.jsonl", 0)
+                detected = [e for e in events if e["event"] == "detected"][0]
+                self.assertEqual(detected["warning"], 2)
+                self.assertEqual(detected["warning_max"], 5)
+                self.assertEqual(_FakeSolver.calls, 1)
+                self.assertIn("solved", [e["event"] for e in events])
 
         asyncio.run(runner())
 
