@@ -123,6 +123,21 @@ class VerifyGuardDetectionTests(unittest.TestCase):
         )
         self.assertEqual(pick_verify_url([]), "https://owobot.com/captcha")
 
+    def test_prompt_id_survives_restart(self):
+        # crc32 based: must not depend on the process hash seed.
+        import subprocess
+
+        code = (
+            "import sys; sys.path.insert(0, %r);"
+            "from modules.verify_guard import prompt_id;"
+            "print(prompt_id('acc', 'https://owobot.com/x', ts=1000.0))"
+            % str(ROOT / "blue-toolkit")
+        )
+        out1 = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        out2 = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(out1.stdout.strip(), out2.stdout.strip())
+        self.assertTrue(out1.stdout.strip().startswith("acc:"))
+
     def test_prompt_id_is_stable_within_window(self):
         a = prompt_id("acc_1", "https://owobot.com/x", ts=1000.0)
         b = prompt_id("acc_1", "https://owobot.com/x", ts=1100.0)
@@ -158,6 +173,27 @@ class VerifyGuardConfigTests(unittest.TestCase):
             normalised = [normalise_event(e) for e in events]
             self.assertEqual(normalised[0]["account"], "acc_1")
             self.assertNotEqual(event_key(normalised[0]), event_key(normalised[1]))
+
+    def test_counters_live_in_their_own_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = VerifyGuardStore(base)
+            store.set("enabled", False)
+            store.record("detected", ts=1700000000.0)
+            store.record("solved", ts=1700000100.0)
+
+            settings = json.loads((base / "config" / "verifyguard.json").read_text())
+            stats = json.loads((base / "config" / "verifyguard_stats.json").read_text())
+            # Saving a counter must never rewrite the settings the NeuraSelf side reads.
+            self.assertNotIn("detected_count", settings)
+            self.assertFalse(settings["enabled"])
+            self.assertEqual(stats["detected_count"], 1)
+            self.assertEqual(stats["solved_count"], 1)
+
+            fresh = VerifyGuardStore(base)
+            self.assertFalse(fresh["enabled"])
+            self.assertEqual(fresh["last_event_ts"], 1700000100.0)
+            self.assertEqual(VerifyGuardConfig(base)["enabled"], False)
 
     def test_normalise_rejects_unknown_events(self):
         self.assertIsNone(normalise_event({"event": "weird", "ts": 1.0}))
@@ -276,10 +312,10 @@ class VerifyGuardCogTests(unittest.TestCase):
             def __init__(self):
                 self.calls = 0
 
-            async def auto_verify(self, tries=2, page_url=None):
+            async def auto_verify(self, tries=1, page_url=None):
                 self.calls += 1
                 self.last_page = page_url
-                return self.calls >= 2
+                return self.calls >= 4
 
         class _FakeBot:
             username = "acc_1"
@@ -307,8 +343,8 @@ class VerifyGuardCogTests(unittest.TestCase):
                 base = Path(tmp)
                 cfg = VerifyGuardConfig(base)
                 cfg.set("retry_sec", 1)
-                cfg.set("max_attempts", 3)
-                cfg.set("notify_after_attempt", 1)
+                cfg.set("deadline_sec", 4)
+                cfg.set("max_attempts", 10)
 
                 bot = _FakeBot(base)
                 cog = cog_module.VerifyGuard(bot)
@@ -330,7 +366,7 @@ class VerifyGuardCogTests(unittest.TestCase):
                 self.assertIn("escalate", kinds)
                 self.assertIn("solved", kinds)
                 self.assertEqual(bot.web_solver.last_page, "https://owobot.com/verify?t=1")
-                self.assertEqual(bot.web_solver.calls, 2)
+                self.assertGreaterEqual(bot.web_solver.calls, 4)
                 self.assertFalse(bot.stopped)
 
                 # Same challenge twice -> no duplicate work.
@@ -397,6 +433,134 @@ class VerifyGuardCogTests(unittest.TestCase):
                 self.assertEqual(detected["warning_max"], 5)
                 self.assertEqual(_FakeSolver.calls, 1)
                 self.assertIn("solved", [e["event"] for e in events])
+
+        asyncio.run(runner())
+
+    def test_deadline_stops_the_loop(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "verify_guard_cog_dl",
+            ROOT / "blue-toolkit" / "cogs" / "verify_guard.py",
+        )
+        cog_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cog_module)
+
+        class _NeverSolves:
+            calls = 0
+
+            async def auto_verify(self, tries=1, page_url=None):
+                _NeverSolves.calls += 1
+                self.last_tries = tries
+                return False
+
+        class _FakeBot:
+            username = "acc_1"
+
+            def __init__(self, base):
+                self.base_dir = str(base)
+                self.config = {"core": {"monitor_bot_id": "408785106942164992"}}
+                self.web_solver = _NeverSolves()
+                self.logs = []
+
+            def log(self, level, message):
+                self.logs.append((level, message))
+
+        async def runner():
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                cfg = VerifyGuardConfig(base)
+                cfg.set("retry_sec", 1)
+                cfg.set("deadline_sec", 2)  # smallest allowed window
+                cfg.set("max_attempts", 40)
+
+                bot = _FakeBot(base)
+                cog = cog_module.VerifyGuard(bot)
+                msg = _Message(content=LIVE_PROMPT, components=[_Component("https://owobot.com/verify?t=dl")])
+                msg.author = _Author()
+                msg.created_at = None
+                msg.channel = type("C", (), {"name": "bluearmy4"})()
+
+                await cog.on_message(msg)
+                for _ in range(80):
+                    if cog._task is not None and cog._task.done():
+                        break
+                    await asyncio.sleep(0.1)
+
+                events, _ = read_dm_events(base / "data" / "verify_events.jsonl", 0)
+                kinds = [e["event"] for e in events]
+                self.assertIn("failed", kinds)
+                self.assertIsNone(cog._active_prompt)  # reset for the next challenge
+                # tries=1 per cycle keeps our 25s cadence in control.
+                self.assertEqual(bot.web_solver.last_tries, 1)
+
+        asyncio.run(runner())
+
+    def test_new_challenge_restarts_the_loop(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "verify_guard_cog_new",
+            ROOT / "blue-toolkit" / "cogs" / "verify_guard.py",
+        )
+        cog_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cog_module)
+
+        class _Solver:
+            def __init__(self):
+                self.urls = []
+
+            async def auto_verify(self, tries=1, page_url=None):
+                self.urls.append(page_url)
+                return "second" in (page_url or "")
+
+        class _FakeBot:
+            username = "acc_1"
+
+            def __init__(self, base):
+                self.base_dir = str(base)
+                self.config = {"core": {"monitor_bot_id": "408785106942164992"}}
+                self.web_solver = _Solver()
+                self.logs = []
+
+            def log(self, level, message):
+                self.logs.append((level, message))
+
+        async def runner():
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                cfg = VerifyGuardConfig(base)
+                cfg.set("retry_sec", 1)
+                cfg.set("deadline_sec", 30)
+
+                bot = _FakeBot(base)
+                cog = cog_module.VerifyGuard(bot)
+
+                def make(url):
+                    msg = _Message(content=LIVE_PROMPT, components=[_Component(url)])
+                    msg.author = _Author()
+                    msg.created_at = None
+                    msg.channel = type("C", (), {"name": "ch"})()
+                    return msg
+
+                await cog.on_message(make("https://owobot.com/verify?first"))
+                await asyncio.sleep(0.3)  # first loop is now sleeping between attempts
+                first_task = cog._task
+                await cog.on_message(make("https://owobot.com/verify?second"))
+
+                for _ in range(60):
+                    if cog._task is not None and cog._task.done():
+                        break
+                    await asyncio.sleep(0.1)
+
+                self.assertNotEqual(first_task, cog._task)
+                self.assertTrue(cog._solved)
+                self.assertIn("https://owobot.com/verify?second", bot.web_solver.urls)
+
+                events, _ = read_dm_events(base / "data" / "verify_events.jsonl", 0)
+                kinds = [e["event"] for e in events]
+                self.assertEqual(kinds.count("detected"), 2)
+                self.assertIn("solved", kinds)
 
         asyncio.run(runner())
 

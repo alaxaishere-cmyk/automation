@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import zlib
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -189,7 +190,8 @@ class VerifyGuardConfig:
         "enabled": True,
         "auto_solve": True,
         "retry_sec": 25,
-        "max_attempts": 24,
+        "max_attempts": 40,
+        "deadline_sec": 540,  # 9 minutes — OwO's window is 10
         "notify_after_attempt": 7,
         "dm_user_id": 1556361490456649798,
         "ban_alerts": True,
@@ -222,11 +224,13 @@ class VerifyGuardConfig:
                     self.values[key] = value
 
     def save(self) -> None:
+        """Write atomically so a reader never sees a half-written file."""
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(
-                json.dumps(self.values, indent=2) + "\n", encoding="utf-8"
-            )
+            payload = json.dumps(self.values, indent=2) + "\n"
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, self.path)
         except Exception:
             pass
 
@@ -263,5 +267,10 @@ def emit_event(base_dir: Path, event: Dict[str, Any]) -> None:
 
 
 def prompt_id(account: str, url: str, ts: Optional[float] = None) -> str:
+    """Stable id for one challenge (survives process restarts).
+
+    ``hash()`` is salted per process, so it must never be used for this.
+    """
     bucket = int((ts or time.time()) // 600)  # 10-minute windows
-    return f"{account}:{bucket}:{abs(hash(url)) % 10_000_000}"
+    digest = zlib.crc32(str(url or "").encode("utf-8")) & 0xFFFFFFFF
+    return f"{account}:{bucket}:{digest}"
