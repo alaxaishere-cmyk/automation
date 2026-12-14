@@ -16,6 +16,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 CANVAS_W = 1280
 CANVAS_H = 560
+UPTIME_H = 584
 SCALE = 2
 
 RGBA = Tuple[int, int, int, int]
@@ -398,19 +399,19 @@ ICONS = {
 }
 
 
-def _background(theme: Dict[str, Any]) -> Image.Image:
-    canvas = Image.new("RGBA", (CANVAS_W * SCALE, CANVAS_H * SCALE), (0, 0, 0, 255))
+def _background(theme: Dict[str, Any], height: int = CANVAS_H) -> Image.Image:
+    canvas = Image.new("RGBA", (CANVAS_W * SCALE, height * SCALE), (0, 0, 0, 255))
     top, bottom = theme["bg"]
     canvas.paste(
         _linear_gradient(
-            (CANVAS_W * SCALE, CANVAS_H * SCALE),
+            (CANVAS_W * SCALE, height * SCALE),
             (*top, 255),
             (*bottom, 255),
         ),
         (0, 0),
     )
     for cx, cy, radius, colour in theme["glows"]:
-        glow = Image.new("RGBA", (CANVAS_W * SCALE, CANVAS_H * SCALE), (0, 0, 0, 0))
+        glow = Image.new("RGBA", (CANVAS_W * SCALE, height * SCALE), (0, 0, 0, 0))
         ImageDraw.Draw(glow).ellipse(
             (
                 (cx - radius) * SCALE,
@@ -421,7 +422,7 @@ def _background(theme: Dict[str, Any]) -> Image.Image:
             fill=colour,
         )
         canvas.alpha_composite(glow.filter(ImageFilter.GaussianBlur(120)))
-    return canvas.resize((CANVAS_W, CANVAS_H), Image.Resampling.LANCZOS)
+    return canvas.resize((CANVAS_W, height), Image.Resampling.LANCZOS)
 
 
 def _fmt_credits(value: float) -> str:
@@ -631,6 +632,185 @@ def _finalise(canvas: Image.Image) -> bytes:
     buffer = io.BytesIO()
     out.save(buffer, format="PNG", optimize=True)
     return buffer.getvalue()
+
+
+def render_uptime_card(
+    *,
+    session_text: str = "0s",
+    session_parts: Optional[Dict[str, str]] = None,
+    session_started_text: str = "—",
+    total_text: str = "0s",
+    sessions: int = 0,
+    pid: Optional[int] = None,
+    running: bool = True,
+    restarting: bool = False,
+    days: Optional[List[Dict[str, Any]]] = None,
+    uptime_pct: float = 0.0,
+    theme: str = DEFAULT_THEME,
+    node_id: str = "",
+    build: str = "",
+) -> bytes:
+    """Render the `/uptime` card — one big session clock + supporting stats."""
+    conf = THEMES.get(str(theme or "").lower(), THEMES[DEFAULT_THEME])
+    canvas = _background(conf, UPTIME_H)
+    _sparkles(canvas, conf, count=12)
+    draw = ImageDraw.Draw(canvas)
+
+    # header
+    f_brand = _font("bold", 22)
+    f_sub = _font("bold", 9)
+    f_pill = _font("bold", 12)
+    halo = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
+    ImageDraw.Draw(halo).ellipse((52, 30, 100, 78), fill=(*conf["border"][0], 90))
+    canvas.alpha_composite(halo.filter(ImageFilter.GaussianBlur(9)))
+    crest = _diag_gradient((48, 48), (*conf["border"][0], 255), (*conf["border"][1], 255))
+    canvas.paste(crest, (52, 30), _rounded_mask((48, 48), 16))
+    draw.text((66, 41), "N", font=_font("bold", 22), fill=(255, 255, 255, 245))
+    _tracked(draw, (116, 34), "N E X C O R D", f_brand, (*conf["text"], 255), 0.5)
+    _tracked(draw, (118, 62), "U P T I M E   ·   N O D E   S T A T U S", f_sub, (*conf["muted"], 235), 0.6)
+
+    if restarting:
+        label, dot = "CYCLING", (251, 191, 36)
+    elif running:
+        label, dot = "ONLINE", (52, 211, 153)
+    else:
+        label, dot = "OFFLINE", (248, 113, 113)
+    pill_w = int(_tracked_width(label, f_pill, 1.6) + 62)
+    pill_box = (CANVAS_W - 56 - pill_w, 36, CANVAS_W - 56, 74)
+    _pill(canvas, pill_box, (255, 255, 255, 26), (*dot, 150), 19)
+    glow = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).ellipse((pill_box[0] + 16, 47, pill_box[0] + 32, 63), fill=(*dot, 120))
+    canvas.alpha_composite(glow.filter(ImageFilter.GaussianBlur(5)))
+    ImageDraw.Draw(canvas).ellipse((pill_box[0] + 20, 51, pill_box[0] + 28, 59), fill=(*dot, 255))
+    _tracked(draw, (pill_box[0] + 38, 47), label, f_pill, (*conf["text"], 245), 1.6)
+
+    # ── hero card: session clock ─────────────────────────────────────────────
+    hero = (56, 104, CANVAS_W - 56, 296)
+    _glass_card(canvas, hero, conf, radius=28, border_width=2)
+
+    parts = session_parts or {"days": "00", "hours": "00", "minutes": "00", "seconds": "00"}
+    blocks = [
+        ("DAYS", parts["days"]),
+        ("HOURS", parts["hours"]),
+        ("MINUTES", parts["minutes"]),
+        ("SECONDS", parts["seconds"]),
+    ]
+    f_big = _font("bold", 62)
+    f_unit = _font("bold", 10)
+    inner_w = hero[2] - hero[0]
+    cell = inner_w // len(blocks)
+    for index, (unit, value) in enumerate(blocks):
+        cx = hero[0] + index * cell + cell // 2
+        value_w = ImageDraw.Draw(Image.new("L", (4, 4))).textlength(value, font=f_big)
+        _gradient_text(
+            canvas,
+            (int(cx - value_w / 2), 132),
+            value,
+            f_big,
+            (*(conf["pink_num"][0] if index % 2 == 0 else conf["blue_num"][0]), 255),
+            (*(conf["pink_num"][1] if index % 2 == 0 else conf["blue_num"][1]), 255),
+        )
+        label_w = _tracked_width(unit, f_unit, 2.0)
+        _tracked(
+            draw,
+            (cx - label_w / 2, 206),
+            unit,
+            f_unit,
+            (*conf["muted"], 235),
+            2.0,
+        )
+        if index:
+            divider_x = hero[0] + index * cell
+            draw.line(
+                [(divider_x, 140), (divider_x, 200)], fill=(*conf["muted"], 55), width=1
+            )
+
+    started_line = f"since {session_started_text}"
+    started_w = _tracked_width(started_line.upper(), f_unit, 1.8)
+    _tracked(
+        draw,
+        ((hero[0] + hero[2]) / 2 - started_w / 2, 240),
+        started_line.upper(),
+        f_unit,
+        (*conf["muted"], 200),
+        1.8,
+    )
+
+    # ── three metric cards ───────────────────────────────────────────────────
+    f_label = _font("bold", 10)
+    f_val = _font("bold", 30)
+    metrics = [
+        ("TOTAL ONLINE", total_text, conf["pink_num"]),
+        ("SESSIONS", str(sessions), conf["blue_num"]),
+        ("PID", f"#{pid}" if pid else "—", conf["pink_num"]),
+    ]
+    gap = 20
+    margin = 56
+    card_w = (CANVAS_W - margin * 2 - gap * (len(metrics) - 1)) // len(metrics)
+    top = 316
+    card_h = 116
+    for index, (label, value, colours) in enumerate(metrics):
+        x1 = margin + index * (card_w + gap)
+        box = (x1, top, x1 + card_w, top + card_h)
+        _glass_card(canvas, box, conf, radius=22, border_width=1)
+        _tracked(draw, (x1 + 20, top + 20), label, f_label, (*conf["muted"], 235), 1.8)
+        _gradient_text(
+            canvas, (x1 + 18, top + 40), value, f_val, (*colours[0], 255), (*colours[1], 255)
+        )
+
+    # ── 7-day dot bar ────────────────────────────────────────────────────────
+    strip_top = 446
+    strip = (margin, strip_top, CANVAS_W - margin, strip_top + 76)
+    _glass_card(canvas, strip, conf, radius=20, border_width=1)
+    _tracked(draw, (strip[0] + 20, strip_top + 14), "LAST 7 DAYS", f_label, (*conf["muted"], 235), 1.8)
+    pct_text = f"{uptime_pct:.1f}%"
+    pct_w = ImageDraw.Draw(Image.new("L", (4, 4))).textlength(pct_text, font=_font("bold", 15))
+    draw.text(
+        (strip[2] - 20 - pct_w, strip_top + 12), pct_text, font=_font("bold", 15), fill=(*conf["blue_num"][1], 255)
+    )
+
+    rows = days or []
+    dot_r = 8
+    start_x = strip[0] + 30
+    spacing = (strip[2] - strip[0] - 170) // max(1, len(rows))
+    for index, row in enumerate(rows):
+        fraction = float(row.get("fraction") or 0.0)
+        cx = start_x + index * spacing + dot_r
+        cy = strip_top + 40
+        colour = conf["border"][0] if fraction >= 0.5 else (conf["border"][1] if fraction > 0 else conf["muted"])
+        alpha = 235 if fraction > 0 else 70
+        draw.ellipse((cx - dot_r, cy - dot_r, cx + dot_r, cy + dot_r), fill=(*colour, alpha))
+        label = str(row.get("label") or "")
+        label_w = _tracked_width(label, f_label, 1.0)
+        _tracked(
+            draw,
+            (cx - label_w / 2, cy + dot_r + 4),
+            label,
+            f_label,
+            (*conf["muted"], 200),
+            1.0,
+        )
+
+    meta = " · ".join(
+        part
+        for part in (
+            f"NODE {node_id}" if node_id else "",
+            f"BUILD {build}" if build else "",
+            f"SESSION {session_text}",
+        )
+        if part
+    )
+    meta_w = _tracked_width(meta, f_label, 1.4)
+    _tracked(
+        draw,
+        ((CANVAS_W - meta_w) / 2, UPTIME_H - 36),
+        meta,
+        f_label,
+        (*conf["muted"], 190),
+        1.4,
+    )
+
+    return _finalise(canvas)
 
 
 def render_preview(theme: str, **kwargs: Any) -> bytes:
