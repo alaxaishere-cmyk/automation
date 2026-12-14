@@ -33,7 +33,12 @@
 
 ---
 
-#### 🎀 Banner panel (pink × blue)
+##### ⏱ `/uptime` card + engine rebrand
+- `/uptime` (or `!uptime`) → pink×blue card: **current session** (days/hours/minutes/seconds), since-when, **total online**, **sessions**, **PID**, and a **7-day** dot bar with uptime %.
+- `data/uptime_stats.json` is ticked every 30 s by the watchdog, so totals survive restarts; gaps > 30 min (host suspend) are clamped instead of fake-counted.
+- `ENGINE_BRAND=Blueodes` — the user-facing engine name in the panel (was "neuraself"). Paths (`/root/neuraself`), the `neuraself-bot` unit and module names intentionally keep their names.
+
+## 🎀 Banner panel (pink × blue)
 - `PANEL_STYLE=banner` (default) → simple stat banner: **Accounts · API Credits · CPU · RAM** + runtime/guard strip.
 - `PANEL_THEME` → `aurora` (dark lilac glass), `candy` (light pastel), `neon` (near-black glow); `/theme <name>` switches live and persists to `.env`, `/theme classic` brings back the gold bento dashboard.
 - Frosted-glass cards (blurred backdrop + tint + gloss + pink→blue gradient border), vector icons (no emoji fonts needed), 2× supersampling, ~150 ms render.

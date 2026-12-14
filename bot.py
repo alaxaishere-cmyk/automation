@@ -33,7 +33,9 @@ from captchaly_manager import (
 from banner_panel import DEFAULT_THEME as DEFAULT_PANEL_THEME
 from banner_panel import THEMES as BANNER_THEMES
 from banner_panel import render_banner_panel
+from banner_panel import render_uptime_card
 from dashboard_renderer import render_dashboard_png_bytes
+from uptime_tracker import UptimeTracker, format_duration
 from owo_logger import (
     OWO_BOT_ID,
     OwologsStore,
@@ -66,7 +68,10 @@ logger = logging.getLogger("nexcord_bot")
 
 # Brand Identity — Nexcord Digital Service
 BRAND_NAME = "Nexcord Digital Service"
-PANEL_BUILD = "banner-1.0"
+PANEL_BUILD = "banner-1.1"
+# Public name of the grind engine. Filesystem paths and the systemd unit keep
+# their original names on purpose (renaming them would break existing VPSes).
+ENGINE_BRAND = os.getenv("ENGINE_BRAND", "Blueodes")
 APP_ROOT = Path(__file__).resolve().parent
 LOCAL_LOGO_PATH = APP_ROOT / "assets" / "nexcord_logo.png"
 AVATAR_HASH_FILE = APP_ROOT / ".nexcord_avatar.sha256"
@@ -1114,6 +1119,7 @@ class VPSControllerBot(commands.Bot):
         )
         self._deny_notify_at: Dict[str, float] = {}
         self._access_denied_log = Path(self.captchaly.base_dir) / "data" / DENIED_LOG_FILENAME
+        self.uptime = UptimeTracker(self.captchaly.base_dir)
         self.panel_style = (os.getenv("PANEL_STYLE") or "banner").strip().lower()
         theme = (os.getenv("PANEL_THEME") or DEFAULT_PANEL_THEME).strip().lower()
         self.panel_theme = theme if theme in BANNER_THEMES else DEFAULT_PANEL_THEME
@@ -1676,7 +1682,7 @@ class VPSControllerBot(commands.Bot):
         )
         embed.add_field(
             name="Node",
-            value=f"`{Path(str(self.captchaly.base_dir)).name or 'neuraself'}`",
+            value=f"`{ENGINE_BRAND}`",
             inline=True,
         )
         embed.add_field(
@@ -1866,6 +1872,45 @@ class VPSControllerBot(commands.Bot):
         except Exception as exc:
             logger.debug("Could not persist %s: %s", key, exc)
             return False
+
+    def uptime_payload(self) -> Dict[str, Any]:
+        """Everything the `/uptime` card needs."""
+        manager = self.manager
+        running = bool(getattr(manager, "is_running", False))
+        started_at = getattr(manager, "started_at", None)
+        ended_at = getattr(manager, "ended_at", None)
+        if started_at:
+            end = ended_at if (ended_at and not running) else time.time()
+            session_seconds = max(0.0, float(end) - float(started_at))
+        else:
+            session_seconds = 0.0
+        return self.uptime.snapshot(
+            session_seconds=session_seconds,
+            session_started_at=started_at,
+            pid=getattr(manager, "pid", None),
+            running=running,
+            restarting=False,
+            node_id=self.node_fingerprint,
+            build=PANEL_BUILD,
+        )
+
+    def render_uptime_png(self) -> bytes:
+        payload = self.uptime_payload()
+        return render_uptime_card(
+            session_text=payload["session_text"],
+            session_parts=payload["session_parts"],
+            session_started_text=payload["started_text"],
+            total_text=payload["total_text"],
+            sessions=payload["sessions"],
+            pid=payload["pid"],
+            running=payload["running"],
+            restarting=payload["restarting"],
+            days=payload["days"],
+            uptime_pct=payload["uptime_pct"],
+            theme=self.panel_theme,
+            node_id=payload["node_id"],
+            build=payload["build"],
+        )
 
     def apply_panel_theme(self, theme: str, env_path: Optional[Path] = None) -> bool:
         """Switch style/theme and persist it so it survives restarts."""
@@ -2464,6 +2509,10 @@ class VPSControllerBot(commands.Bot):
         while not self.is_closed():
             await asyncio.sleep(30)
             try:
+                self.uptime.tick(self.manager.is_running)
+            except Exception as exc:
+                logger.debug("Uptime tick failed: %s", exc)
+            try:
                 if self.manager.is_running:
                     failures = 0
                     continue
@@ -3054,6 +3103,36 @@ def register_commands(bot: VPSControllerBot) -> None:
             return
         await bot.send_dashboard_panel(ctx)
 
+    @bot.hybrid_command(
+        name="uptime",
+        description="Uptime card — current session, total online, restarts and 7-day bars",
+    )
+    async def uptime_cmd(ctx: commands.Context) -> None:
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await ctx.interaction.response.defer()
+        try:
+            png = await asyncio.to_thread(bot.render_uptime_png)
+        except Exception as exc:
+            await ctx.send(
+                embed=build_toast_embed(
+                    "Uptime Unavailable", f"Card render failed: `{exc}`", COLOR_STOPPED
+                )
+            )
+            return
+        payload = bot.uptime_payload()
+        embed = build_toast_embed(
+            "⏱  Node Uptime",
+            f"Current session **{payload['session_text']}** · "
+            f"total **{payload['total_text']}** · "
+            f"{payload['sessions']} sessions · PID `{payload['pid'] or '—'}`",
+            COLOR_ONLINE if payload["running"] else COLOR_STOPPED,
+        )
+        file = discord.File(io.BytesIO(png), filename="nexcord_uptime.png")
+        if ctx.interaction and ctx.interaction.response.is_done():
+            await ctx.interaction.followup.send(embed=embed, file=file)
+        else:
+            await ctx.send(embed=embed, file=file)
+
     @bot.tree.command(
         name="theme",
         description="Switch the dashboard theme (aurora · candy · neon · classic)",
@@ -3356,7 +3435,7 @@ def register_commands(bot: VPSControllerBot) -> None:
                     f"Keys exhausted alerts: `{store['keys_exhausted_count']}` · "
                     f"Solve errors: `{store['error_count']}`\n"
                     f"DM target: `{store.dm_user_id}`\n"
-                    f"Feed: `{'connected' if store.feed_path.is_file() else 'not found (NeuraSelf guard abhi trigger nahi hua)'}`\n\n"
+                    f"Feed: `{'connected' if store.feed_path.is_file() else 'not found (Blueodes guard abhi trigger nahi hua)'}`\n\n"
                     f"Challenges: `{store['detected_count']}` · Solved: `{store['solved_count']}` · "
                     f"Failed: `{store['failed_count']}` · Bans: `{store['ban_count']}`\n"
                     f"Last event: {last_txt}\n\n"
