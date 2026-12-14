@@ -30,6 +30,9 @@ from captchaly_manager import (
     mask_api_key,
     parse_bulk_keys,
 )
+from banner_panel import DEFAULT_THEME as DEFAULT_PANEL_THEME
+from banner_panel import THEMES as BANNER_THEMES
+from banner_panel import render_banner_panel
 from dashboard_renderer import render_dashboard_png_bytes
 from owo_logger import (
     OWO_BOT_ID,
@@ -63,6 +66,7 @@ logger = logging.getLogger("nexcord_bot")
 
 # Brand Identity — Nexcord Digital Service
 BRAND_NAME = "Nexcord Digital Service"
+PANEL_BUILD = "banner-1.0"
 APP_ROOT = Path(__file__).resolve().parent
 LOCAL_LOGO_PATH = APP_ROOT / "assets" / "nexcord_logo.png"
 AVATAR_HASH_FILE = APP_ROOT / ".nexcord_avatar.sha256"
@@ -1110,6 +1114,9 @@ class VPSControllerBot(commands.Bot):
         )
         self._deny_notify_at: Dict[str, float] = {}
         self._access_denied_log = Path(self.captchaly.base_dir) / "data" / DENIED_LOG_FILENAME
+        self.panel_style = (os.getenv("PANEL_STYLE") or "banner").strip().lower()
+        theme = (os.getenv("PANEL_THEME") or DEFAULT_PANEL_THEME).strip().lower()
+        self.panel_theme = theme if theme in BANNER_THEMES else DEFAULT_PANEL_THEME
         self.auto_channel_id = auto_channel_id
         self.active_panel_message: Optional[discord.Message] = None
         self._ui_updater_task: Optional[asyncio.Task] = None
@@ -1776,15 +1783,104 @@ class VPSControllerBot(commands.Bot):
             restarting=restarting,
         )
 
+    def banner_panel_kwargs(self, restarting: bool = False) -> Dict[str, Any]:
+        """Live stats for the pink×blue banner panel."""
+        try:
+            accounts_active, accounts_total = self.accounts_mgr.counts()
+        except Exception:
+            accounts_active, accounts_total = 0, 0
+        try:
+            credits = float(self.captchaly.total_pool_credits())
+            key_count = len(self.captchaly.pool)
+        except Exception:
+            credits, key_count = 0.0, 0
+        try:
+            cpu_percent = psutil.cpu_percent(interval=None)
+        except Exception:
+            cpu_percent = 0.0
+        try:
+            mem = psutil.virtual_memory()
+            ram_percent = float(mem.percent)
+            ram_used = mem.used / (1024 ** 3)
+            ram_total = mem.total / (1024 ** 3)
+        except Exception:
+            ram_percent, ram_used, ram_total = 0.0, 0.0, 0.0
+        try:
+            runtime_text = self.manager.get_uptime_str()
+        except Exception:
+            runtime_text = "—"
+        return {
+            "accounts_active": accounts_active,
+            "accounts_total": accounts_total,
+            "credits_usd": credits,
+            "key_count": key_count,
+            "cpu_percent": cpu_percent,
+            "ram_percent": ram_percent,
+            "ram_used_gb": ram_used,
+            "ram_total_gb": ram_total,
+            "running": bool(self.manager.is_running) and not restarting,
+            "restarting": restarting,
+            "runtime_text": runtime_text,
+            "theme": self.panel_theme,
+            "node_id": self.node_fingerprint,
+            "build": PANEL_BUILD,
+        }
+
     async def render_dashboard_file(self, restarting: bool = False) -> discord.File:
-        png_bytes = await asyncio.to_thread(
-            render_dashboard_png_bytes,
-            self.manager,
-            self.captchaly,
-            restarting,
-            self.accounts_mgr,
-        )
+        if self.panel_style != "classic":
+            png_bytes = await asyncio.to_thread(
+                lambda: render_banner_panel(**self.banner_panel_kwargs(restarting))
+            )
+        else:
+            png_bytes = await asyncio.to_thread(
+                render_dashboard_png_bytes,
+                self.manager,
+                self.captchaly,
+                restarting,
+                self.accounts_mgr,
+            )
         return discord.File(io.BytesIO(png_bytes), filename=DASHBOARD_FILENAME)
+
+    @staticmethod
+    def persist_env(key: str, value: str, env_path: Optional[Path] = None) -> bool:
+        """Atomically upsert ``KEY=value`` in the controller's .env."""
+        try:
+            env_path = Path(env_path) if env_path else Path(__file__).resolve().parent / ".env"
+            lines: List[str] = []
+            if env_path.is_file():
+                lines = env_path.read_text(encoding="utf-8").splitlines()
+            out: List[str] = []
+            replaced = False
+            for line in lines:
+                if line.strip().startswith(f"{key}="):
+                    out.append(f"{key}={value}")
+                    replaced = True
+                else:
+                    out.append(line)
+            if not replaced:
+                out.append(f"{key}={value}")
+            tmp = env_path.with_suffix(".env.tmp")
+            tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
+            os.replace(tmp, env_path)
+            return True
+        except Exception as exc:
+            logger.debug("Could not persist %s: %s", key, exc)
+            return False
+
+    def apply_panel_theme(self, theme: str, env_path: Optional[Path] = None) -> bool:
+        """Switch style/theme and persist it so it survives restarts."""
+        choice = (theme or "").strip().lower()
+        if choice == "classic":
+            self.panel_style = "classic"
+            self.persist_env("PANEL_STYLE", "classic", env_path)
+            return True
+        if choice not in BANNER_THEMES:
+            return False
+        self.panel_style = "banner"
+        self.panel_theme = choice
+        self.persist_env("PANEL_STYLE", "banner", env_path)
+        self.persist_env("PANEL_THEME", choice, env_path)
+        return True
 
     async def send_dashboard_panel(
         self, destination: discord.abc.Messageable, restarting: bool = False
@@ -2957,6 +3053,42 @@ def register_commands(bot: VPSControllerBot) -> None:
             )
             return
         await bot.send_dashboard_panel(ctx)
+
+    @bot.tree.command(
+        name="theme",
+        description="Switch the dashboard theme (aurora · candy · neon · classic)",
+    )
+    @app_commands.describe(name="aurora (pink×blue glass) · candy (light pastel) · neon · classic (old gold)")
+    async def theme_cmd(
+        interaction: discord.Interaction, name: Optional[str] = None
+    ) -> None:
+        if not await bot.ensure_authorized(interaction):
+            return
+        choice = (name or "").strip().lower()
+        if not choice or not bot.apply_panel_theme(choice):
+            await interaction.response.send_message(
+                embed=build_toast_embed(
+                    "Panel Theme",
+                    "Usage: `/theme aurora` · `/theme candy` · `/theme neon` · `/theme classic`",
+                    COLOR_STANDBY,
+                ),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            file = await bot.render_dashboard_file()
+        except Exception:
+            file = None
+        embed = build_toast_embed(
+            "🎨 Theme Applied",
+            f"Active theme: **{bot.panel_theme if bot.panel_style != 'classic' else 'classic'}**\n"
+            "Panel agle refresh par naya look le lega (saved in `.env`).",
+            COLOR_ONLINE,
+        )
+        await interaction.followup.send(
+            embed=embed, file=file, ephemeral=True
+        )
 
     @bot.tree.command(
         name="owners",
