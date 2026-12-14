@@ -33,6 +33,14 @@
 
 ---
 
+### 👑 Owner-only access (v1.4)
+- `OWNER_IDS` (default: the two project owners) — **only** these accounts + the Discord *application* owner can run commands, press panel buttons or use DMs.
+- Global gates: `tree.interaction_check` (every slash/hybrid command) + `Bot.add_check` (every prefix command) — a new command can never forget the check.
+- Guild admins/owners are **no longer** implicitly trusted (old behaviour); `STRICT_OWNER_ONLY=false` restores it.
+- Unauthorized attempts → premium **ACCESS DENIED — OWNER-ONLY NODE** card (ephemeral), written to `data/access_denied.jsonl`, and owners get a rate-limited DM.
+- Bot added to a non-owner server → inviter gets the denial card by DM, owners get an alert, optional `AUTO_LEAVE_UNAUTHORIZED=true` removes the bot after 10s.
+- `/owners` → authorized IDs + security posture + `/owners log` → last 10 denied attempts.
+
 ## 🚀 Step 1: Discord Bot Token Kaise Banayein (1 Minute)
 
 1. [Discord Developer Portal](https://discord.com/developers/applications) kholiye aur **New Application** (`Nexcord Digital Service`) banayein.

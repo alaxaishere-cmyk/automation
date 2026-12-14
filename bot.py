@@ -9,7 +9,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional, Sequence, Set
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 import discord
 import psutil
@@ -154,6 +154,13 @@ def _parse_allowed_users(raw: str) -> Set[int]:
         if part.isdigit():
             result.add(int(part))
     return result
+
+
+# ── owner-only access ───────────────────────────────────────────────────────
+# The Discord accounts that own this node. Override with OWNER_IDS in .env
+# (comma separated). The Discord *application* owner is always allowed too.
+DEFAULT_OWNER_IDS: Set[int] = {1556361490456649798, 696807438820835369}
+DENIED_LOG_FILENAME = "access_denied.jsonl"
 
 
 def _parse_bool(raw: Optional[str], default: bool = True) -> bool:
@@ -1093,6 +1100,16 @@ class VPSControllerBot(commands.Bot):
         self.captchaly = captchaly
         self.accounts_mgr = accounts_mgr
         self.allowed_user_ids = allowed_user_ids
+        # Owner-only mode: exactly these IDs (plus the Discord app owner) may
+        # drive the node. Guild admins get nothing — see is_user_authorized().
+        raw_owner_ids = _parse_allowed_users(os.getenv("OWNER_IDS", ""))
+        self.owner_ids: Set[int] = raw_owner_ids or set(DEFAULT_OWNER_IDS)
+        self.strict_owner_only = _parse_bool(os.getenv("STRICT_OWNER_ONLY"), default=True)
+        self.auto_leave_unauthorized = _parse_bool(
+            os.getenv("AUTO_LEAVE_UNAUTHORIZED"), default=False
+        )
+        self._deny_notify_at: Dict[str, float] = {}
+        self._access_denied_log = Path(self.captchaly.base_dir) / "data" / DENIED_LOG_FILENAME
         self.auto_channel_id = auto_channel_id
         self.active_panel_message: Optional[discord.Message] = None
         self._ui_updater_task: Optional[asyncio.Task] = None
@@ -2065,6 +2082,72 @@ class VPSControllerBot(commands.Bot):
         except Exception:
             pass
 
+        # Who added us? (falls back to the guild owner when the audit log is
+        # not readable, e.g. missing View Audit Log permission.)
+        inviter: Optional[discord.abc.User] = None
+        try:
+            async for entry in guild.audit_logs(
+                limit=5, action=discord.AuditLogAction.bot_add
+            ):
+                target_id = getattr(getattr(entry, "target", None), "id", 0)
+                if target_id == (getattr(self.user, "id", 0) or 0):
+                    inviter = entry.user
+                    break
+        except Exception:
+            inviter = None
+        if inviter is None:
+            inviter = guild.owner
+
+        if inviter is not None and await self.is_user_authorized(inviter):
+            return  # legitimate deployment by an owner — nothing to do
+
+        embed = self.build_access_denied_embed(
+            context="server deployment", guild_name=guild.name
+        )
+        embed.add_field(
+            name="📍 DEPLOYMENT",
+            value=f"**{guild.name}**\n`{guild.id}`",
+            inline=True,
+        )
+        if inviter is not None:
+            embed.add_field(
+                name="👤 ADDED BY",
+                value=f"{inviter}\n`{inviter.id}`",
+                inline=True,
+            )
+        embed.add_field(
+            name="🧹 NEXT STEP",
+            value=(
+                "Ye node private hai — bot ko server se **remove** kar do, "
+                "ya kisi owner se access maango."
+            ),
+            inline=False,
+        )
+        try:
+            if inviter is not None:
+                await inviter.send(embed=embed)
+        except Exception as exc:
+            logger.debug("Could not DM inviter %s: %s", inviter, exc)
+
+        self._log_denied(
+            inviter or guild.owner,
+            surface="guild_join",
+            detail=f"{guild.name} ({guild.id})",
+        )
+        await self._notify_owners(
+            f"⚠️ Bot ko **{guild.name}** (`{guild.id}`) me add kiya gaya — "
+            f"**{inviter}** (`{getattr(inviter, 'id', 0)}`). Unauthorized deployment.",
+            bucket=f"join:{guild.id}",
+        )
+
+        if self.auto_leave_unauthorized:
+            await asyncio.sleep(10)
+            try:
+                await guild.leave()
+                logger.info("Left unauthorized guild %s (%s)", guild.name, guild.id)
+            except Exception as exc:
+                logger.debug("Auto-leave failed for %s: %s", guild.id, exc)
+
     async def sync_presence(self) -> None:
         if not self.is_ready():
             return
@@ -2093,28 +2176,166 @@ class VPSControllerBot(commands.Bot):
             self._known_operator_ids.add(user_id)
             self._save_backup_meta()
 
+    # ---------------------------------------------------------- access control
+    @property
+    def node_fingerprint(self) -> str:
+        """Stable, non-secret fingerprint shown on the security cards."""
+        try:
+            bot_id = getattr(getattr(self, "user", None), "id", 0) or 0
+        except Exception:
+            bot_id = 0
+        return hashlib.sha256(str(bot_id).encode()).hexdigest()[:12].upper()
+
+    def build_access_denied_embed(
+        self, *, context: str = "control panel", guild_name: str = ""
+    ) -> discord.Embed:
+        embed = discord.Embed(
+            title="🚫  ACCESS DENIED — OWNER-ONLY NODE",
+            description=(
+                f"**{BRAND_NAME}** ek **private, owner-only node** hai.\n"
+                f"Aapke account ke paas `{context}` par control ka adhikaar nahi hai.\n"
+                "Ye attempt **log** ho gaya hai aur owners ko notify kar diya gaya hai."
+            ),
+            color=discord.Color(COLOR_STOPPED),
+        )
+        embed.set_author(name="NEXCORD DIGITAL SERVICE", icon_url=NEXCORD_LOGO_URL)
+        embed.add_field(name="🔐 SECURITY", value="Owner-only execution • Zero-trust", inline=True)
+        embed.add_field(
+            name="🛰 NODE", value=f"`{self.node_fingerprint}`", inline=True
+        )
+        embed.add_field(
+            name="👑 AUTHORIZED",
+            value=f"**{len(self.owner_ids)} owner(s)** only",
+            inline=True,
+        )
+        if guild_name:
+            embed.add_field(name="📍 LOCATION", value=f"**{guild_name}**", inline=False)
+        embed.set_footer(
+            text="Nexcord Digital Service • Secure Node • Unauthorized access is logged",
+            icon_url=NEXCORD_LOGO_URL,
+        )
+        embed.timestamp = datetime.now(timezone.utc)
+        return embed
+
+    def _log_denied(self, user: Any, *, surface: str, detail: str = "") -> None:
+        try:
+            self._access_denied_log.parent.mkdir(parents=True, exist_ok=True)
+            entry = {
+                "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "user_id": int(getattr(user, "id", 0) or 0),
+                "user": str(
+                    getattr(user, "name", "") or getattr(user, "display_name", "") or ""
+                )[:64],
+                "surface": str(surface)[:64],
+                "detail": str(detail)[:200],
+            }
+            with self._access_denied_log.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception as exc:
+            logger.debug("Denied-access log skipped: %s", exc)
+
+    def read_denied_log(self, limit: int = 10) -> List[Dict[str, Any]]:
+        try:
+            if not self._access_denied_log.is_file():
+                return []
+            lines = self._access_denied_log.read_text(encoding="utf-8").splitlines()
+        except Exception:
+            return []
+        rows: List[Dict[str, Any]] = []
+        for line in lines[-max(1, limit):]:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                doc = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(doc, dict):
+                rows.append(doc)
+        return rows
+
+    async def _notify_owners(self, text: str, *, bucket: str, cooldown: float = 120.0) -> None:
+        """DM every owner, at most once per ``cooldown`` seconds per bucket."""
+        now = time.time()
+        if now - self._deny_notify_at.get(bucket, 0.0) < cooldown:
+            return
+        self._deny_notify_at[bucket] = now
+        embed = build_toast_embed("🛡 Security Event", text, COLOR_RESTARTING)
+        for uid in sorted(self.owner_ids):
+            try:
+                user = self.get_user(uid) or await self.fetch_user(uid)
+                await user.send(embed=embed)
+            except Exception as exc:
+                logger.debug("Owner notify failed for %s: %s", uid, exc)
+
+    async def _deny(self, interaction: discord.Interaction, *, surface: str) -> None:
+        guild_name = getattr(getattr(interaction, "guild", None), "name", "") or "Direct Message"
+        self._log_denied(
+            interaction.user, surface=surface, detail=f"guild={guild_name}"
+        )
+        embed = self.build_access_denied_embed(context=surface, guild_name=guild_name)
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(embed=embed, ephemeral=True)
+            else:
+                await interaction.response.send_message(embed=embed, ephemeral=True)
+        except Exception:
+            pass
+        await self._notify_owners(
+            f"**{interaction.user}** (`{interaction.user.id}`) ne `{surface}` access try kiya "
+            f"({guild_name}).",
+            bucket=f"deny:{getattr(interaction.user, 'id', 0)}",
+        )
+
+    async def _slash_gate(self, interaction: discord.Interaction) -> bool:
+        """Global gate for EVERY slash/hybrid command."""
+        try:
+            if await self.is_user_authorized(interaction.user):
+                return True
+        except Exception as exc:
+            logger.debug("Slash gate auth error: %s", exc)
+        await self._deny(interaction, surface="slash command")
+        return False
+
+    async def _prefix_gate(self, ctx: commands.Context) -> bool:
+        """Global gate for every prefix command."""
+        if await self.is_user_authorized(ctx.author):
+            return True
+        message = getattr(getattr(ctx, "message", None), "content", "") or ""
+        self._log_denied(ctx.author, surface="prefix command", detail=message[:120])
+        return False
+
     async def is_user_authorized(self, user: discord.abc.User) -> bool:
-        if (
-            user.id in self.allowed_user_ids
-            or user.id in self._cached_owner_ids
-            or user.id in self._known_operator_ids
+        """Owner-only gate.
+
+        Allowed: ``OWNER_IDS`` → ``ALLOWED_USER_IDS`` → Discord application
+        owner. Guild admins/owners are **not** implicitly trusted (the old
+        behaviour let any server admin drive the node), and historical
+        ``operator_ids`` no longer grant access.
+        """
+        uid = int(getattr(user, "id", 0) or 0)
+        if uid and (
+            uid in self.owner_ids
+            or uid in self.allowed_user_ids
+            or uid in self._cached_owner_ids
         ):
-            self._record_operator(user.id)
+            self._record_operator(uid)
             return True
 
-        if not self.allowed_user_ids and isinstance(user, discord.Member):
+        if not self.strict_owner_only and isinstance(user, discord.Member):
+            perms = user.guild_permissions
             if (
-                user.guild.owner_id == user.id
-                or user.guild_permissions.administrator
-                or user.guild_permissions.manage_guild
+                user.guild.owner_id == uid
+                or perms.administrator
+                or perms.manage_guild
             ):
-                self._record_operator(user.id)
+                self._record_operator(uid)
                 return True
 
         try:
             if await self.is_owner(user):
-                self._cached_owner_ids.add(user.id)
-                self._record_operator(user.id)
+                self._cached_owner_ids.add(uid)
+                self._record_operator(uid)
                 return True
         except Exception:
             pass
@@ -2123,18 +2344,14 @@ class VPSControllerBot(commands.Bot):
     async def ensure_authorized(self, interaction: discord.Interaction) -> bool:
         if await self.is_user_authorized(interaction.user):
             return True
-        denied = build_toast_embed(
-            "Access Restricted",
-            "You do not have permission to control this **Nexcord Digital Service** node.",
-            COLOR_STOPPED,
-        )
-        if interaction.response.is_done():
-            await interaction.followup.send(embed=denied, ephemeral=True)
-        else:
-            await interaction.response.send_message(embed=denied, ephemeral=True)
+        await self._deny(interaction, surface="panel control")
         return False
 
     async def setup_hook(self) -> None:
+        # Owner-only: applies to every slash/hybrid command and every prefix
+        # command, so no future command can forget the check.
+        self.tree.interaction_check = self._slash_gate
+        self.add_check(self._prefix_gate)
         self.add_view(ControlPanelView(self))
         self._ui_updater_task = asyncio.create_task(self._live_panel_updater())
         self._pool_watchdog_task = asyncio.create_task(self._captchaly_watchdog_loop())
@@ -2741,9 +2958,85 @@ def register_commands(bot: VPSControllerBot) -> None:
             return
         await bot.send_dashboard_panel(ctx)
 
+    @bot.tree.command(
+        name="owners",
+        description="Owner-only: authorized IDs, security posture and denied-access log",
+    )
+    @app_commands.describe(action="list (default) · log")
+    async def owners_cmd(
+        interaction: discord.Interaction, action: Optional[str] = None
+    ) -> None:
+        if not await bot.ensure_authorized(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        mode = (action or "list").strip().lower()
+
+        if mode == "log":
+            rows = bot.read_denied_log(limit=10)
+            embed = discord.Embed(
+                title="🛡  DENIED ACCESS — AUDIT LOG",
+                description=(
+                    "\n".join(
+                        f"`{row.get('ts', '')[:19]}` • **{row.get('user') or '?'}** "
+                        f"(`{row.get('user_id')}`) • `{row.get('surface')}`"
+                        for row in reversed(rows)
+                    )
+                    or "*Koi denied attempt record nahi hai.*"
+                ),
+                color=discord.Color(COLOR_RESTARTING),
+            )
+            embed.set_author(name="NEXCORD DIGITAL SERVICE", icon_url=NEXCORD_LOGO_URL)
+            embed.set_footer(
+                text=f"Secure Node {bot.node_fingerprint} • last {len(rows)} event(s)",
+                icon_url=NEXCORD_LOGO_URL,
+            )
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        embed = discord.Embed(
+            title="👑  AUTHORIZED OWNERS",
+            description="Sirf ye IDs is node ko control kar sakti hain.",
+            color=discord.Color(COLOR_ONLINE),
+        )
+        embed.set_author(name="NEXCORD DIGITAL SERVICE", icon_url=NEXCORD_LOGO_URL)
+        owners_value = "\n".join(
+            f"`{idx}.` <@{uid}> — `{uid}`" for idx, uid in enumerate(sorted(bot.owner_ids), 1)
+        ) or "*None configured*"
+        embed.add_field(name="OWNERS", value=owners_value, inline=False)
+        embed.add_field(
+            name="EXTRA ALLOWED",
+            value=f"**{len(bot.allowed_user_ids)}** id(s)",
+            inline=True,
+        )
+        embed.add_field(
+            name="MODE",
+            value="**Strict owner-only**" if bot.strict_owner_only else "Guild admins allowed",
+            inline=True,
+        )
+        embed.add_field(
+            name="AUTO-LEAVE",
+            value="ON" if bot.auto_leave_unauthorized else "OFF",
+            inline=True,
+        )
+        embed.set_footer(
+            text=f"Secure Node {bot.node_fingerprint} • configure via OWNER_IDS in .env",
+            icon_url=NEXCORD_LOGO_URL,
+        )
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
     @bot.event
     async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
         if isinstance(error, commands.CommandNotFound):
+            return
+        if isinstance(error, commands.CheckFailure):
+            # Global owner-only gate rejected this member.
+            try:
+                await ctx.send(
+                    embed=bot.build_access_denied_embed(context="prefix command"),
+                    ephemeral=True,
+                )
+            except Exception:
+                pass
             return
         logger.exception("Command error in %s: %s", getattr(ctx.command, "name", "?"), error)
         try:
