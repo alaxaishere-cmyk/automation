@@ -31,6 +31,7 @@ na ho to account ban ho jata hai. Ye cog:
 """
 
 import asyncio
+import random
 import time
 
 
@@ -77,6 +78,7 @@ OAUTH_BACKOFF_REASONS = {"oauth_429", "oauth_cooldown"}
 class VerifyGuard(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self._warmup_task = None
         self._task = None
         self._active_prompt = None
         self._solved = False
@@ -85,6 +87,50 @@ class VerifyGuard(commands.Cog):
         self._keys_alerted_at = 0.0
         self._last_error_emit = 0.0
         self._hard_reason_hits = 0
+
+    # ------------------------------------------------------------- warmup loop
+    async def cog_load(self):
+        """Keep one fresh owobot session per account (OAuth only when needed)."""
+        try:
+            self._warmup_task = self.bot.loop.create_task(self._warmup_loop())
+        except Exception:
+            self._warmup_task = None
+
+    async def cog_unload(self):
+        if self._warmup_task is not None:
+            self._warmup_task.cancel()
+            self._warmup_task = None
+
+    async def _warmup_loop(self):
+        """Staggered pre-login: 9 accounts must never authorize together."""
+        cfg = self._cfg()
+        stagger = random.uniform(8.0, max(9.0, float(cfg["login_stagger_sec"] or 20)))
+        await asyncio.sleep(stagger)
+        while True:
+            wait = 900
+            try:
+                cfg = self._cfg()
+                wait = max(180, int(cfg["warmup_sec"] or 900))
+                if cfg["enabled"] and cfg["auto_solve"] and bool(cfg["session_warmup"]):
+                    solver = getattr(self.bot, "web_solver", None)
+                    result = {}
+                    if solver is not None and hasattr(solver, "warm_session"):
+                        result = await solver.warm_session()
+                    reason = str((result or {}).get("reason") or "")
+                    if (result or {}).get("ok"):
+                        if reason != "cached":
+                            self.bot.log(
+                                "SUCCESS",
+                                "[GUARD] session warm — agla captcha bina OAuth solve hoga.",
+                            )
+                    elif reason and reason != "oauth_cooldown":
+                        self.bot.log("WARN", f"[GUARD] session warmup: {reason}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.bot.log("ERROR", f"[GUARD] warmup loop error: {exc}")
+                wait = 300
+            await asyncio.sleep(wait)
 
     # ------------------------------------------------------------------ utils
     def _cfg(self):
@@ -371,16 +417,7 @@ class VerifyGuard(commands.Cog):
                             f"[GUARD] Discord OAuth rate-limited ({err}) — {pause}s tak "
                             "koi OAuth nahi (retry storm band). Link manually solve karo.",
                         )
-                        if attempt == 1:
-                            self._emit(
-                                "failed",
-                                prompt=pid,
-                                url=url,
-                                attempts=attempt,
-                                reason=err,
-                                warning=self._warning[0],
-                                warning_max=self._warning[1],
-                            )
+                        # _emit_error() already DM'd the link + hint; no double DM.
                         await asyncio.sleep(pause)
                         continue
                     if err in HARD_FAIL_REASONS:

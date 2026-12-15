@@ -2609,7 +2609,9 @@ class VPSControllerBot(commands.Bot):
         except Exception:
             pass
 
-        verifier = OwOVerifier(token, cookie)
+        verifier = OwOVerifier(
+            token, cookie, state_dir=getattr(self.captchaly, "base_dir", None)
+        )
         try:
             data = await asyncio.wait_for(verifier.diagnose(), timeout=70)
         except Exception as exc:

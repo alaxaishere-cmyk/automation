@@ -61,6 +61,13 @@ def _atomic_write_bytes(target: Path, data: bytes, mode: int = 0o600) -> None:
         raise
 
 
+SENSITIVE_DATA_FILES = {
+    "owo_cookies.json",
+    "owo_oauth_cooldown.json",
+    "owo_oauth.lock",
+}
+
+
 def _collect_backup_files(base_dir: Path) -> List[Tuple[str, bytes]]:
     """
     Return sorted list of (arcname, raw_bytes) for all portable NeuraSelf + Nexcord
@@ -88,6 +95,8 @@ def _collect_backup_files(base_dir: Path) -> List[Tuple[str, bytes]]:
     data_dir = base_dir / "data"
     if data_dir.is_dir():
         for p in sorted(data_dir.glob("*.json")):
+            if p.name in SENSITIVE_DATA_FILES:
+                continue  # live owobot sessions / oauth state never leave the box
             if (
                 p.is_file()
                 and not p.name.startswith(".")
