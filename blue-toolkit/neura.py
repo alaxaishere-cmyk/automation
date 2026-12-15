@@ -139,7 +139,9 @@ async def main():
                 state.bot_instances.append(bot)
                 bots.append(bot)
                 if i > 0:
-                    delay = random.uniform(2.5, 4.5)
+                    # Staggered *and* jittered startup: 9 accounts logging in
+                    # within a few seconds is a botting fingerprint.
+                    delay = random.uniform(*_start_stagger_range())
                     console.print(f"[dim]Waiting {delay:.1f}s for next account...[/dim]")
                     time.sleep(delay)
                 asyncio.create_task(bot.run_bot())
@@ -151,6 +153,13 @@ async def main():
         while True:
             await asyncio.sleep(60)
         break
+
+def _start_stagger_range():
+    """Seconds between two accounts starting (override: BLUE_START_STAGGER=6,18)."""
+    from utils.stagger import start_stagger_range
+
+    return start_stagger_range(os.environ.get("BLUE_START_STAGGER"))
+
 
 if __name__ == "__main__":
     try:

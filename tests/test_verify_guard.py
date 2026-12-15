@@ -659,7 +659,12 @@ class VerifyGuardCogTests(unittest.TestCase):
                 msg.channel = type("C", (), {"name": "bluearmy1"})()
                 await cog.on_message(msg)
                 events, _ = read_dm_events(base / "data" / "verify_events.jsonl", 0)
-                self.assertEqual([e["event"] for e in events], ["ban"])
+                kinds = [e["event"] for e in events]
+                self.assertEqual(kinds[0], "ban")
+                self.assertIn("paused", kinds)
+                from modules.verify_guard import PauseStore
+
+                self.assertTrue(PauseStore(base).is_paused("acc_1"))
 
         asyncio.run(runner())
 
@@ -699,3 +704,219 @@ class StrikeTrackingTests(unittest.TestCase):
         self.assertTrue(VerifyGuardConfig.DEFAULTS["selfheal"])
         self.assertEqual(VerifyGuardConfig.DEFAULTS["strike_alert_at"], 2)
         self.assertEqual(VerifyGuardConfig.DEFAULTS["strike_ban_at"], 3)
+
+
+class BanVictimParsingTests(unittest.TestCase):
+    def test_live_ban_text_names_the_victim(self):
+        from modules.verify_guard import parse_ban_victim
+
+        live = (
+            "**\u2620 | vivek001321**!  You have been banned for **1H** for macros or "
+            "botting!\n**<:blank:427371936482328596> |** If you believe it was a mistake, "
+            "please let us know in our server: https://discord.com/invite/owo"
+        )
+        self.assertTrue(is_ban_notice(live))
+        self.assertEqual(parse_ban_victim(live), "vivek001321")
+
+    def test_no_victim_when_text_has_no_name(self):
+        from modules.verify_guard import parse_ban_victim
+
+        self.assertEqual(parse_ban_victim("You have been banned for 1H!"), "")
+        self.assertEqual(parse_ban_victim(""), "")
+
+
+class _GuardBot:
+    """Minimal bot stand-in for guard cog tests (name + logs + base dir)."""
+
+    def __init__(self, base, username="acc_1"):
+        self.base_dir = str(base)
+        self.username = username
+        self.config = {"core": {"monitor_bot_id": "408785106942164992"}}
+        self.logs = []
+
+    def log(self, level, message):
+        self.logs.append((level, message))
+
+
+def _load_cog():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "verify_guard_cog_ban", ROOT / "blue-toolkit" / "cogs" / "verify_guard.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class BanDedupeTests(unittest.TestCase):
+    """One OwO ban notice must produce exactly one alert (not 9)."""
+
+    LIVE_BAN = (
+        "**\u2620 | vivek001321**!  You have been banned for **1H** for macros or botting!"
+    )
+
+    def test_other_accounts_suppress_the_notice(self):
+        import asyncio
+
+        cog_module = _load_cog()
+
+        async def runner():
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                bot = _GuardBot(base, username="bluex_006")
+                cog = cog_module.VerifyGuard(bot)
+                msg = _Message(content=self.LIVE_BAN)
+                msg.author = _Author()
+                msg.id = 111
+                msg.channel = type("C", (), {"name": "bluearmy1"})()
+                await cog.on_message(msg)
+                events, _ = read_dm_events(base / "data" / "verify_events.jsonl", 0)
+                self.assertEqual(events, [])  # vivek001321 banned, not bluex_006
+
+        asyncio.run(runner())
+
+    def test_same_message_never_alerts_twice(self):
+        import asyncio
+
+        cog_module = _load_cog()
+
+        async def runner():
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                bot = _GuardBot(base, username="vivek001321")
+                cog = cog_module.VerifyGuard(bot)
+                for _ in range(3):
+                    msg = _Message(content=self.LIVE_BAN)
+                    msg.author = _Author()
+                    msg.id = 222  # same Discord message seen by every client
+                    msg.channel = type("C", (), {"name": "bluearmy1"})()
+                    await cog.on_message(msg)
+                events, _ = read_dm_events(base / "data" / "verify_events.jsonl", 0)
+                bans = [e for e in events if e["event"] == "ban"]
+                self.assertEqual(len(bans), 1)
+                self.assertEqual(bans[0].get("victim"), "vivek001321")
+
+        asyncio.run(runner())
+
+
+class SeenStoreTests(unittest.TestCase):
+    def test_mark_is_cross_process_and_ttl_aware(self):
+        import tempfile
+
+        from modules.verify_guard import SeenStore
+
+        tmp = tempfile.mkdtemp()
+        store = SeenStore(Path(tmp))
+        self.assertTrue(store.mark("ban:1"))
+        self.assertFalse(store.mark("ban:1"))
+        # A second process (fresh instance) must see the same marker.
+        again = SeenStore(Path(tmp))
+        self.assertFalse(again.mark("ban:1"))
+        # Expired markers are allowed again (TTL is honoured).
+        import time as _time
+
+        self.assertFalse(again.mark("ban:1", ttl=0.01))
+        _time.sleep(1.1)  # mark() clamps tiny TTLs to 1s
+        self.assertTrue(again.mark("ban:1", ttl=0.01))
+        self.assertTrue(again.mark(""))
+
+
+class WarningPauseTests(unittest.TestCase):
+    def test_warning_5_of_5_pauses_the_account(self):
+        import asyncio
+
+        from modules.verify_guard import PauseStore
+
+        cog_module = _load_cog()
+        prompt = (
+            "\u26a0\ufe0f | <@1551836632217550878> ! Please complete your captcha to verify "
+            "that you are human! (5/5)"
+        )
+
+        async def runner():
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                bot = _GuardBot(base, username="bluex_001")
+                cog = cog_module.VerifyGuard(bot)
+                msg = _Message(content=prompt, components=[_Component("https://owobot.com/captcha")])
+                msg.author = _Author()
+                msg.channel = type("C", (), {"name": "bluearmy1"})()
+                await cog.on_message(msg)
+                info = PauseStore(base).info("bluex_001")
+                self.assertTrue(info["paused"])
+                self.assertEqual(info["reason"], "warning_5of5")
+                if cog._task is not None and not cog._task.done():
+                    cog._task.cancel()
+                    await asyncio.gather(cog._task, return_exceptions=True)
+
+        asyncio.run(runner())
+
+    def test_pause_store_expiry_and_resume(self):
+        import tempfile
+
+        from modules.verify_guard import PauseStore
+
+        tmp = tempfile.mkdtemp()
+        store = PauseStore(Path(tmp))
+        self.assertFalse(store.is_paused("acc"))
+        store.pause("acc", 3, "manual")
+        self.assertGreaterEqual(store.remaining("acc"), 1)
+        self.assertTrue(store.is_paused("acc"))
+        # Persisted for the grind loop in another process.
+        self.assertTrue(PauseStore(Path(tmp)).is_paused("acc"))
+        self.assertTrue(store.resume("acc"))
+        self.assertFalse(store.is_paused("acc"))
+        # Already-expired entries are not pauses.
+        store.pause("acc", 0.01, "manual", ts=0)
+        self.assertFalse(store.is_paused("acc"))
+
+
+class GuardPauseDefaultsTests(unittest.TestCase):
+    def test_new_safety_defaults_exist(self):
+        from modules.verify_guard import VerifyGuardConfig
+
+        self.assertTrue(VerifyGuardConfig.DEFAULTS["pause_on_warning_max"])
+        self.assertEqual(VerifyGuardConfig.DEFAULTS["warning_pause_sec"], 21600)
+        self.assertTrue(VerifyGuardConfig.DEFAULTS["ban_dedupe"])
+        self.assertEqual(VerifyGuardConfig.DEFAULTS["ban_dedupe_sec"], 86400)
+
+
+class BanDurationTests(unittest.TestCase):
+    def test_ban_duration_parsed(self):
+        from modules.verify_guard import parse_ban_seconds
+
+        self.assertEqual(
+            parse_ban_seconds("**\u2620 | x**!  You have been banned for **1H** for macros"), 3600
+        )
+        self.assertEqual(parse_ban_seconds("You have been banned for **1D** for botting"), 86400)
+        self.assertEqual(parse_ban_seconds("banned for 30 minutes"), 1800)
+        self.assertEqual(parse_ban_seconds("you have been banned"), 0)
+
+    def test_ban_pause_matches_the_ban_length(self):
+        import asyncio
+
+        from modules.verify_guard import PauseStore
+
+        cog_module = _load_cog()
+
+        async def runner():
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                bot = _GuardBot(base, username="manishh0406")
+                cog = cog_module.VerifyGuard(bot)
+                msg = _Message(
+                    content="**\u2620 | manishh0406**!  You have been banned for **1H** "
+                    "for macros or botting!"
+                )
+                msg.author = _Author()
+                msg.id = 999
+                msg.channel = type("C", (), {"name": "bluearmy1"})()
+                await cog.on_message(msg)
+                info = PauseStore(base).info("manishh0406")
+                self.assertTrue(info["paused"])
+                # 1H ban + 5 min buffer -- not the 6 h warning default.
+                self.assertLessEqual(info["remaining"], 3900 + 5)
+                self.assertGreater(info["remaining"], 3500)
+
+        asyncio.run(runner())

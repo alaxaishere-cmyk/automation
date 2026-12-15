@@ -38,6 +38,8 @@ import time
 from discord.ext import commands
 
 from modules.verify_guard import (
+    PauseStore,
+    SeenStore,
     StrikeStore,
     VerifyGuardConfig,
     collect_urls,
@@ -45,6 +47,8 @@ from modules.verify_guard import (
     is_ban_notice,
     is_verified_notice,
     is_verify_prompt,
+    parse_ban_seconds,
+    parse_ban_victim,
     parse_strikes,
     parse_warning_counter,
     pick_verify_url,
@@ -112,6 +116,17 @@ class VerifyGuard(commands.Cog):
                 cfg = self._cfg()
                 wait = max(180, int(cfg["warmup_sec"] or 900))
                 if cfg["enabled"] and cfg["auto_solve"] and bool(cfg["session_warmup"]):
+                    paused = PauseStore(self.bot.base_dir).info(self._account())
+                    if paused["paused"]:
+                        # Paused account must not burn OAuth attempts either.
+                        self.bot.log(
+                            "WARN",
+                            f"[GUARD] warmup skip — {self._account()} paused "
+                            f"{int(paused['remaining'] // 60)} min "
+                            f"({paused['reason']}).",
+                        )
+                        await asyncio.sleep(max(120, int(paused["remaining"]) or 120))
+                        continue
                     solver = getattr(self.bot, "web_solver", None)
                     result = {}
                     if solver is not None and hasattr(solver, "warm_session"):
@@ -224,6 +239,30 @@ class VerifyGuard(commands.Cog):
             warning_max=self._warning[1],
         )
 
+    def _pause(self, account, seconds, reason):
+        """Stop this account's grind commands (captcha solving keeps working)."""
+        account = str(account or self._account() or "account")
+        try:
+            store = PauseStore(self.bot.base_dir)
+            info = store.info(account)
+            if info["paused"] and info["reason"] == str(reason):
+                return
+            store.pause(account, seconds, reason)
+            self._emit(
+                "paused",
+                account=account,
+                reason=str(reason),
+                seconds=int(seconds),
+                minutes=int(max(1, float(seconds) // 60)),
+            )
+            self.bot.log(
+                "WARN",
+                f"[GUARD] {account} paused {int(float(seconds) // 60)} min "
+                f"({reason}) — grind commands band, captcha solve chalu.",
+            )
+        except Exception as exc:
+            self.bot.log("ERROR", f"[GUARD] pause failed: {exc}")
+
     def _emit(self, event, **fields):
         payload = {"event": event, "account": self._account()}
         payload.update(fields)
@@ -253,11 +292,42 @@ class VerifyGuard(commands.Cog):
 
             if is_ban_notice(text):
                 cfg = self._cfg()
-                if cfg["ban_alerts"]:
-                    self._emit("ban", text=text[:200], url="")
+                own = str(self._account() or "")
+                victim = parse_ban_victim(text)
+                mine = bool(victim) and bool(own) and victim.lower() == own.lower()
+                if victim and not mine:
+                    # Another account was banned — OwO posts one notice and every
+                    # client sees it. Never DM the owner 9 times for 1 ban.
                     self.bot.log(
-                        "ERROR", "[GUARD] OwO ban notice detected — grind pause recommended."
+                        "SYS",
+                        f"[GUARD] Ban notice for '{victim}' (not {own}) — duplicate "
+                        "suppressed.",
                     )
+                    return
+                mid = str(getattr(message, "id", "") or "")
+                dedupe = bool(cfg["ban_dedupe"])
+                if dedupe and mid:
+                    try:
+                        store = SeenStore(self.bot.base_dir)
+                        fresh = store.mark(
+                            f"ban:{mid}", ttl=float(cfg["ban_dedupe_sec"] or 86400)
+                        )
+                    except Exception:
+                        fresh = True
+                    if not fresh:
+                        return
+                if cfg["ban_alerts"]:
+                    self._emit("ban", text=text[:200], url="", victim=victim)
+                ban_secs = parse_ban_seconds(text)
+                pause_secs = (
+                    ban_secs + 300 if ban_secs else int(cfg["warning_pause_sec"] or 21600)
+                )
+                self._pause(victim or own, pause_secs, "ban_notice")
+                self.bot.log(
+                    "ERROR",
+                    f"[GUARD] OwO ban notice for '{victim or own}' — "
+                    "account paused, grind band.",
+                )
                 return
 
             if is_verified_notice(text):
@@ -287,6 +357,22 @@ class VerifyGuard(commands.Cog):
             self._solved = False
             self._attempts = 0
             self._warning = (warning, warning_max)
+
+            # 5/5 = OwO's last warning. Stop *sending commands* for this account
+            # (one more missed captcha is a ban) while still solving the open
+            # challenge — solving is what lowers the counter.
+            if (
+                bool(cfg["pause_on_warning_max"])
+                and warning
+                and warning_max
+                and warning >= warning_max
+            ):
+                self._pause(
+                    self._account(),
+                    int(cfg["warning_pause_sec"] or 21600),
+                    f"warning_{warning}of{warning_max}",
+                )
+
             channel_name = getattr(message.channel, "name", "dm")
             self._emit(
                 "detected",

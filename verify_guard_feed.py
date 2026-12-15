@@ -24,6 +24,7 @@ EVENT_LABELS = {
     "solved": "Verified automatically",
     "failed": "Verification failed",
     "ban": "OwO ban notice",
+    "paused": "Account paused (grind stopped)",
     "keys_exhausted": "Captchaly keys exhausted",
     "error": "Solve failed",
 }

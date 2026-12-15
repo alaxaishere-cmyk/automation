@@ -127,6 +127,55 @@ def is_ban_notice(text: str) -> bool:
     return any(marker in body for marker in BAN_MARKERS)
 
 
+# OwO posts ONE ban notice in the shared channel:
+#   **\u2620 | vivek001321**!  You have been banned for **1H** ...
+# Every account's client sees that same line, so the account name in the text
+# is the only truth about *who* was banned.
+_BAN_VICTIM_RE = re.compile(r"\|\s*\**\s*([A-Za-z0-9_.\-]{2,40}?)\s*\**\s*!", re.IGNORECASE)
+
+
+_BAN_DURATION_RE = re.compile(
+    r"banned\s+for\s+\**\s*(\d+)\s*\**\s*(m|min|minute|h|hr|hour|d|day)s?",
+    re.IGNORECASE,
+)
+
+
+def parse_ban_seconds(text: str) -> int:
+    """Ban duration from an OwO notice (``banned for **1H**``) in seconds."""
+    body = strip_invisible(str(text or ""))
+    if not body:
+        return 0
+    match = _BAN_DURATION_RE.search(body)
+    if not match:
+        return 0
+    try:
+        amount = int(match.group(1))
+    except (TypeError, ValueError):
+        return 0
+    unit = (match.group(2) or "h").lower()
+    if unit.startswith("d"):
+        factor = 86_400
+    elif unit.startswith("h"):
+        factor = 3_600
+    else:
+        factor = 60
+    return max(0, amount) * factor
+
+
+def parse_ban_victim(text: str) -> str:
+    """Return the banned account name from an OwO ban notice ('' if unknown)."""
+    body = strip_invisible(str(text or ""))
+    if not body:
+        return ""
+    match = _BAN_VICTIM_RE.search(body)
+    if not match:
+        return ""
+    name = str(match.group(1) or "").strip().strip("|*! ").strip()
+    if not name or name.isdigit():
+        return ""
+    return name
+
+
 _URL_RE = re.compile(r"https?://[^\s<>()\]\"']+", re.IGNORECASE)
 
 
@@ -206,6 +255,16 @@ class VerifyGuardConfig:
         # 0 = only alert, 2/3 = loud alarm at this many OwO strikes.
         "strike_alert_at": 2,
         "strike_ban_at": 3,
+        # One OwO ban notice fans out to every account's client. Only the
+        # account named *inside* the text is the real victim; duplicates are
+        # dropped (and remembered for ban_dedupe_sec so a restart cannot
+        # re-send them).
+        "ban_dedupe": True,
+        "ban_dedupe_sec": 86400,
+        # OwO's last warning (5/5): stop grinding that account instead of
+        # feeding it more commands (one more missed captcha = ban).
+        "pause_on_warning_max": True,
+        "warning_pause_sec": 21600,
     }
 
     def __init__(self, base_dir: Path) -> None:
@@ -360,3 +419,149 @@ class StrikeStore:
 
     def summary(self) -> Dict[str, int]:
         return {k: int(v.get("strikes") or 0) for k, v in self.accounts.items()}
+
+
+# ----------------------------------------------------------------- seen markers
+SEEN_FILENAME = "verify_seen.json"
+SEEN_MAX_AGE_SEC = 86_400
+
+
+class SeenStore:
+    """Cross-process "already handled this Discord message?" marker.
+
+    Every account runs in its own process, but they all see the same OwO
+    channel messages (ban notices, verification prompts). This file makes the
+    decision shared, so one ban notice produces exactly one alert.
+    """
+
+    def __init__(self, base_dir: Path, name: str = SEEN_FILENAME) -> None:
+        self.path = Path(base_dir) / "data" / name
+        self.entries: Dict[str, float] = {}
+        self.load()
+
+    def load(self) -> None:
+        self.entries = {}
+        if not self.path.is_file():
+            return
+        try:
+            doc = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(doc, dict):
+            return
+        cutoff = time.time() - SEEN_MAX_AGE_SEC
+        for key, value in doc.items():
+            try:
+                stamp = float(value)
+            except (TypeError, ValueError):
+                continue
+            if stamp >= cutoff:
+                self.entries[str(key)] = stamp
+
+    def save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.entries, indent=2), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+    def mark(self, key: str, *, ttl: float = SEEN_MAX_AGE_SEC) -> bool:
+        """Record ``key``; return True when it is *new*, False when already seen."""
+        key = str(key or "")
+        if not key:
+            return True
+        now = time.time()
+        stamp = self.entries.get(key)
+        if stamp is not None and (now - stamp) < max(1.0, float(ttl)):
+            return False
+        self.entries[key] = now
+        self.save()
+        return True
+
+
+# ------------------------------------------------------------------- pause flag
+PAUSE_FILENAME = "verifyguard_pause.json"
+
+
+class PauseStore:
+    """Per-account grind pause (OwO warning 5/5, ban notice, manual).
+
+    The captcha solver is *not* blocked by this: solving is what lowers the
+    warning. Only outgoing grind commands stop.
+    """
+
+    def __init__(self, base_dir: Path, name: str = PAUSE_FILENAME) -> None:
+        self.path = Path(base_dir) / "data" / name
+        self.accounts: Dict[str, Dict[str, Any]] = {}
+        self.load()
+
+    def load(self) -> None:
+        self.accounts = {}
+        if not self.path.is_file():
+            return
+        try:
+            doc = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if isinstance(doc, dict):
+            for name, entry in doc.items():
+                if isinstance(entry, dict):
+                    self.accounts[str(name)] = entry
+
+    def save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.accounts, indent=2), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+    def pause(
+        self,
+        account: str,
+        seconds: float,
+        reason: str = "manual",
+        *,
+        ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        account = str(account or "account")[:64]
+        now = float(ts if ts is not None else time.time())
+        entry = {
+            "until": now + max(1.0, float(seconds)),
+            "reason": str(reason or "manual")[:64],
+            "since": now,
+        }
+        self.accounts[account] = entry
+        self.save()
+        return entry
+
+    def resume(self, account: str) -> bool:
+        existed = str(account) in self.accounts
+        self.accounts.pop(str(account), None)
+        if existed:
+            self.save()
+        return existed
+
+    def info(self, account: str) -> Dict[str, Any]:
+        entry = self.accounts.get(str(account)) or {}
+        try:
+            left = max(0, int(float(entry.get("until") or 0) - time.time()))
+        except (TypeError, ValueError):
+            left = 0
+        return {
+            "paused": left > 0,
+            "remaining": left,
+            "reason": str(entry.get("reason") or ""),
+        }
+
+    def remaining(self, account: str) -> int:
+        return int(self.info(account)["remaining"])
+
+    def is_paused(self, account: str) -> bool:
+        return bool(self.info(account)["paused"])
+
+    def summary(self) -> Dict[str, Dict[str, Any]]:
+        return {name: self.info(name) for name in list(self.accounts)}

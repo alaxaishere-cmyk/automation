@@ -99,7 +99,14 @@ class NeuraBot(commands.Bot):
         self.last_sent_time = 0
         self.last_sent_command = ""
         self.command_lock = asyncio.Lock()
-        self.min_command_interval = 2.2
+        # Per-account jitter: 9 accounts must never send on the same beat
+        # (that lockstep is exactly what "botting" detection looks at).
+        try:
+            from utils.stagger import command_interval
+
+            self.min_command_interval = command_interval()
+        except Exception:
+            self.min_command_interval = 2.2 + random.uniform(0.0, 1.8)
         self.command_history = []
         self.is_ready = False
         self.cmd_cooldowns = {}
@@ -354,10 +361,46 @@ class NeuraBot(commands.Bot):
             return f"{self.prefix}{cmd}"
         return cmd
     
+    def _guard_paused(self):
+        """True while Verify Guard paused this account (warning 5/5 / ban).
+
+        Cached for 30s: send_message() runs several times a minute and must
+        never block on a file read.
+        """
+        now = time.time()
+        if now - getattr(self, "_guard_pause_checked_at", 0.0) < 30.0:
+            return bool(getattr(self, "_guard_pause_state", False))
+        self._guard_pause_checked_at = now
+        state_value = False
+        reason = ""
+        try:
+            from modules.verify_guard import PauseStore
+
+            info = PauseStore(self.base_dir).info(
+                getattr(self, "username", "") or str(getattr(self, "user_id", ""))
+            )
+            state_value = bool(info["paused"])
+            reason = str(info["reason"] or "")
+        except Exception:
+            state_value = False
+        if state_value and not getattr(self, "_guard_pause_state", False):
+            try:
+                self.log(
+                    "WARN",
+                    f"[GUARD] Grind paused by Verify Guard ({reason or 'manual'}) — "
+                    "koi command nahi jayega.",
+                )
+            except Exception:
+                pass
+        self._guard_pause_state = state_value
+        return state_value
+
     async def send_message(self, content, skip_typing=False, priority=False, target_channel_id=None):
         if not self.active:
             return False
         if self.paused:
+            return False
+        if self._guard_paused():
             return False
         
         if state.checking_gems.get(self.user_id):

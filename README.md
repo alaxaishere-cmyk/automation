@@ -40,6 +40,13 @@
 - **Strike tracking**: OwO's `Captchas failed to solve within 10 minutes: ❌❌▫️` is parsed into a per-account counter (`config/verifyguard_strikes.json`); at 2/3 the controller sends a 🚨 ban-risk DM.
 - New events: `guard_off`, `strikes`, reason `not_cleared`.
 
+###### 🛡 Verify Guard v3 — OAuth-free solving, no duplicate DMs
+- **Cookie paste = zero OAuth**: `python owo_cookie_tool.py --list` shows every account + its Discord id, `python owo_cookie_tool.py bluex_001 "connect.sid=…; …"` stores the owobot session in `data/owo_cookies.json` (chmod 600, 6 h TTL). While a cached cookie is valid the solver never calls `discord.com/oauth2/authorize`, so a 429 on that route can no longer break captcha solving. `--check` shows the TTL, `--clear <account>` forgets one.
+- **One ban notice = one DM**: OwO posts a single `☠ | <name>! You have been banned …` line that *every* client sees. The guard now parses the victim (`parse_ban_victim`), ignores notices that name a different account, and remembers the Discord message id in `data/verify_seen.json` (cross-process, 24 h) so restarts can't re-send them.
+- **Auto-pause instead of feeding the fire**: at OwO's last warning (`5/5`) — and on a ban notice — that account is paused for `warning_pause_sec` (default 6 h) in `data/verifyguard_pause.json`. `send_message()` checks the pause (30 s cache) so **no grind command is sent**, while the captcha solver keeps working (solving is what lowers the counter). New feed event: `paused`.
+- **No metronome**: accounts start with `BLUE_START_STAGGER="6,18"` seconds of jitter (was 2.5–4.5 s) and every account gets its own `2.2 + rand(0…1.8) s` command interval, so 9 accounts never fire on the same beat.
+- New config keys: `ban_dedupe`, `ban_dedupe_sec`, `pause_on_warning_max`, `warning_pause_sec`.
+
 ## ⏱ `/uptime` card + engine rebrand
 - `/uptime` (or `!uptime`) → pink×blue card: **current session** (days/hours/minutes/seconds), since-when, **total online**, **sessions**, **PID**, and a **7-day** dot bar with uptime %.
 - `data/uptime_stats.json` is ticked every 30 s by the watchdog, so totals survive restarts; gaps > 30 min (host suspend) are clamped instead of fake-counted.
