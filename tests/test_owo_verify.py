@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import AsyncMock, patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,7 +17,9 @@ for path in (str(ROOT), str(BT)):
     if path not in sys.path:
         sys.path.insert(0, path)
 
-from modules.owo_verify import (  # noqa: E402
+from modules.owo_verify import (
+    AUTH_CHECK_URL,
+    VERIFY_URL,  # noqa: E402
     OwOVerifier,
     acquire_solve_slot,
     jitter,
@@ -419,3 +422,107 @@ class SolverIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _QueueSession(_StubSession):
+    """Session whose ``/api/auth`` answers come from a queue (state changes)."""
+
+    def __init__(self, auth_states, verify_status=200):
+        super().__init__()
+        self.auth_states = list(auth_states)
+        self.verify_status = verify_status
+        self.post_bodies = []
+
+    def get(self, url, headers=None, **_):
+        self.calls.append(("GET", url))
+        if url == AUTH_CHECK_URL and self.auth_states:
+            body = json.dumps(self.auth_states.pop(0))
+            return _Resp(200, body)
+        return _Resp(404, "")
+
+    def post(self, url, json=None, headers=None, **_):
+        self.calls.append(("POST", url, json))
+        if url == VERIFY_URL:
+            self.post_bodies.append(json)
+            return _Resp(self.verify_status, '{"success":true}')
+        return _Resp(404, "")
+
+
+class _SessionFactory:
+    """Async context manager that hands back a stubbed session."""
+
+    def __init__(self, session):
+        self.session = session
+
+    async def __aenter__(self):
+        return self.session
+
+    async def __aexit__(self, *_exc):
+        return False
+
+
+class VerifyConfirmationTests(unittest.TestCase):
+    """HTTP 200 is not proof — the challenge must actually disappear."""
+
+    def _solve(self, session, uuid=CHALLENGE):
+        verifier = OwOVerifier("token")
+
+        async def run():
+            with patch.object(
+                OwOVerifier, "_login", new=AsyncMock(return_value=(True, "ok"))
+            ), patch.object(OwOVerifier, "_seed_cookie", new=lambda *a, **k: None), patch(
+                "aiohttp.ClientSession", new=lambda *a, **k: _SessionFactory(session)
+            ):
+                return await verifier.solve(token_provider=_provider)
+
+        async def _provider(sitekey, page_url):
+            return "hcaptcha-token-value"
+
+        return asyncio.run(run())
+
+    def test_confirmed_when_challenge_disappears(self):
+        session = _QueueSession(
+            [
+                {"captcha": {"active": True, "uuid": CHALLENGE}},   # before
+                {"captcha": {"active": False}},                      # after
+            ]
+        )
+        result = self._solve(session)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result.get("confirmed"))
+
+    def test_retries_with_uuid_when_still_active(self):
+        session = _QueueSession(
+            [
+                {"captcha": {"active": True, "uuid": CHALLENGE}},    # before
+                {"captcha": {"active": True, "uuid": CHALLENGE}},    # still pending
+                {"captcha": {"active": False}},                      # uuid retry cleared it
+            ]
+        )
+        result = self._solve(session)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result.get("via"), "hcaptcha+uuid")
+        bodies = [b for b in session.post_bodies if b]
+        self.assertTrue(any("uuid" in b for b in bodies))
+
+    def test_not_cleared_when_still_pending(self):
+        session = _QueueSession(
+            [
+                {"captcha": {"active": True, "uuid": CHALLENGE}},
+                {"captcha": {"active": True, "uuid": CHALLENGE}},
+                {"captcha": {"active": True, "uuid": CHALLENGE}},
+            ]
+        )
+        result = self._solve(session)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "not_cleared")
+
+    def test_new_challenge_id_counts_as_cleared(self):
+        session = _QueueSession(
+            [
+                {"captcha": {"active": True, "uuid": CHALLENGE}},
+                {"captcha": {"active": True, "uuid": "ffffffff-0000-0000-0000-000000000000"}},
+            ]
+        )
+        result = self._solve(session)
+        self.assertTrue(result["ok"])

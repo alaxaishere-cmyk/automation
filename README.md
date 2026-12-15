@@ -33,7 +33,13 @@
 
 ---
 
-##### ⏱ `/uptime` card + engine rebrand
+###### 🛡 Verify Guard v2 — proof-based solving
+- **HTTP 200 ≠ solved**: after `POST /api/captcha/verify` the guard re-reads `/api/auth`; if `captcha.active` is still set it retries with `{"uuid", "token"}`, otherwise reports `not_cleared` (no more false "✅ Verified" DMs).
+- **Self-heal**: a challenge arriving while `enabled:false` auto-flips the flag back on (`selfheal: true`) and alerts the operator.
+- **Strike tracking**: OwO's `Captchas failed to solve within 10 minutes: ❌❌▫️` is parsed into a per-account counter (`config/verifyguard_strikes.json`); at 2/3 the controller sends a 🚨 ban-risk DM.
+- New events: `guard_off`, `strikes`, reason `not_cleared`.
+
+## ⏱ `/uptime` card + engine rebrand
 - `/uptime` (or `!uptime`) → pink×blue card: **current session** (days/hours/minutes/seconds), since-when, **total online**, **sessions**, **PID**, and a **7-day** dot bar with uptime %.
 - `data/uptime_stats.json` is ticked every 30 s by the watchdog, so totals survive restarts; gaps > 30 min (host suspend) are clamped instead of fake-counted.
 - `ENGINE_BRAND=Blueodes` — the user-facing engine name in the panel (was "neuraself"). Paths (`/root/neuraself`), the `neuraself-bot` unit and module names intentionally keep their names.

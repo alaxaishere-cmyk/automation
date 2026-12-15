@@ -1282,6 +1282,7 @@ class VPSControllerBot(commands.Bot):
                 "no_captcha_token": "Captchaly se hCaptcha token nahi mila (key/balance/page URL dekho).",
                 "no_active_challenge": "OwO kehta hai koi pending challenge nahi (already solved/expired).",
                 "verify_rejected": "OwO ne verify token reject kiya (sitekey/shape galat).",
+                "not_cleared": "POST verify ne 200 diya par challenge clear nahi hua — OwO ne token accept nahi kiya (uuid+token bhi try hua).",
             }
             desc = (
                 f"**{account}** ka auto-solve fail hua.\n"
@@ -1289,6 +1290,36 @@ class VPSControllerBot(commands.Bot):
                 + (hints.get(reason, "Log me detail dekho.") + "\n")
                 + "Us account ka challenge **manually** solve karna padega "
                 "(link neeche)."
+            )
+        elif kind == "guard_off":
+            title = "⚠️ Guard OFF tha — Challenge Aa Gaya"
+            color = COLOR_RESTARTING
+            desc = (
+                f"**{account}** par OwO challenge aaya aur guard ka flag "
+                "**OFF** tha.\n"
+                "Self-heal ne use **auto ON** kar diya hai (agar enabled tha).\n"
+                "Agar ye message baar-baar aaye to `/verifyguard auto on` "
+                "chala kar confirm karo."
+            )
+        elif kind == "strikes":
+            total = int(event.get("strikes") or 0)
+            ban_at = int(event.get("ban_at") or 3)
+            alert_at = int(event.get("alert_at") or 2)
+            title = (
+                "🚨 OwO Strike Limit — Account Ban Risk"
+                if total >= alert_at
+                else "⚠️ OwO Strike Counter"
+            )
+            color = COLOR_STOPPED if total >= alert_at else COLOR_RESTARTING
+            desc = (
+                f"**{account}** par OwO strikes: **{total}/{ban_at}**\n"
+                + (
+                    f"**{ban_at} par account BAN ho jayega.**\n"
+                    "Is account ka grind turant pause karo (panel → Accounts → "
+                    "disable) aur manually verify karo."
+                    if total >= alert_at
+                    else "Abhi safe hai — guard solve kar raha hai."
+                )
             )
         elif kind == "keys_exhausted":
             title = "💰 Captchaly Keys Khatam — Add Karein"

@@ -353,15 +353,28 @@ class OwOVerifier:
             return data["user"]
         return data if isinstance(data, dict) else {}
 
-    async def post_verify(self, session: aiohttp.ClientSession, token: str) -> Tuple[bool, str]:
-        """The button itself: ``POST /api/captcha/verify {"token": token}``."""
+    async def post_verify(
+        self,
+        session: aiohttp.ClientSession,
+        token: str,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[bool, str]:
+        """The button itself: ``POST /api/captcha/verify`` (``{"token": ...}``).
+
+        ``extra`` lets the caller try a richer body first (e.g. ``uuid+token``)
+        when the plain body answers 200 without clearing the challenge.
+        """
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/plain, */*",
             "Origin": OWO_BASE,
             "Referer": CAPTCHA_PAGE,
         }
-        for payload in ({"token": token}, {"captcha": token}, {"uuid": token}):
+        payloads = []
+        if extra:
+            payloads.append({**extra, "token": token})
+        payloads.extend([{"token": token}, {"captcha": token}, {"uuid": token}])
+        for payload in payloads:
             try:
                 async with session.post(VERIFY_URL, json=payload, headers=headers) as resp:
                     body = (await resp.text())[:220]
@@ -459,11 +472,60 @@ class OwOVerifier:
                         "steps": self.steps,
                     }
                 ok, why = await self.post_verify(session, htoken)
-                if ok:
-                    return {"ok": True, "reason": "ok", "via": "hcaptcha", "steps": self.steps}
-                return {"ok": False, "reason": why, "active": active, "steps": self.steps}
+                if not ok:
+                    return {"ok": False, "reason": why, "active": active, "steps": self.steps}
+
+                # HTTP 200 is not proof: OwO can answer 200 and keep the
+                # challenge pending (live-observed). Only a cleared
+                # ``captcha.active`` counts as solved.
+                cleared = await self._challenge_cleared(session, uuid)
+                if cleared is not False:
+                    return {
+                        "ok": True,
+                        "reason": "ok",
+                        "via": "hcaptcha",
+                        "confirmed": cleared is True,
+                        "steps": self.steps,
+                    }
+                # Still pending -> retry with the challenge id in the body.
+                self._note("verify 200 but challenge still active -> retry with uuid")
+                if uuid:
+                    ok2, why2 = await self.post_verify(session, htoken, extra={"uuid": uuid})
+                    self._note(f"verify uuid+token -> {ok2} ({why2})")
+                    if ok2:
+                        cleared2 = await self._challenge_cleared(session, uuid)
+                        if cleared2 is not False:
+                            return {
+                                "ok": True,
+                                "reason": "ok",
+                                "via": "hcaptcha+uuid",
+                                "confirmed": cleared2 is True,
+                                "steps": self.steps,
+                            }
+                return {
+                    "ok": False,
+                    "reason": "not_cleared",
+                    "active": True,
+                    "steps": self.steps,
+                }
 
             return {"ok": False, "reason": "no_captcha_token", "steps": self.steps}
+
+    async def _challenge_cleared(
+        self, session: aiohttp.ClientSession, uuid: Optional[str] = None
+    ) -> Optional[bool]:
+        """``True`` = gone, ``False`` = still pending, ``None`` = unknown."""
+        state = await self.get_state(session)
+        if not state:
+            return None
+        captcha = (state or {}).get("captcha") or {}
+        still = bool(captcha.get("active")) or bool(captcha.get("uuid"))
+        self._note(f"post-verify captcha active={still}")
+        if still and uuid and str(captcha.get("uuid") or "") not in ("", uuid):
+            # A *different* challenge id means the old one was cleared and a
+            # fresh one arrived — not a failure of our submit.
+            return True
+        return not still
 
     # -------------------------------------------------------------- diagnostics
     async def diagnose(self) -> Dict[str, Any]:

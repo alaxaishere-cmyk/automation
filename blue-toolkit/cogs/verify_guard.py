@@ -37,12 +37,14 @@ import time
 from discord.ext import commands
 
 from modules.verify_guard import (
+    StrikeStore,
     VerifyGuardConfig,
     collect_urls,
     emit_event,
     is_ban_notice,
     is_verified_notice,
     is_verify_prompt,
+    parse_strikes,
     parse_warning_counter,
     pick_verify_url,
     prompt_id,
@@ -61,6 +63,7 @@ HARD_FAIL_REASONS = {
     "verify_unauthorized",
     "no_account_token",
     "no_captcha_token",
+    "not_cleared",
     "no_active_challenge",
     "verify_rejected",
     "click_verify_exception",
@@ -85,6 +88,37 @@ class VerifyGuard(commands.Cog):
             return VerifyGuardConfig(self.bot.base_dir)
         except Exception:
             return VerifyGuardConfig(".")
+
+    def _record_strikes(self, count: int) -> None:
+        """Persist OwO's strike counter and alert loudly at 2+."""
+        account = self._account()
+        try:
+            store = StrikeStore(self.bot.base_dir)
+            total = store.record(account, count)
+        except Exception as exc:
+            self.bot.log("ERROR", f"[GUARD] strike store failed: {exc}")
+            return
+        cfg = self._cfg()
+        alert_at = int(cfg["strike_alert_at"] or 2)
+        ban_at = int(cfg["strike_ban_at"] or 3)
+        self._emit(
+            "strikes",
+            strikes=total,
+            warning=count,
+            alert_at=alert_at,
+            ban_at=ban_at,
+            url="",
+        )
+        if total >= alert_at:
+            self.bot.log(
+                "ERROR",
+                f"[GUARD] OwO strikes {total}/{ban_at} for {account} — "
+                "is account ka grind pause karo, warna ban!",
+            )
+        else:
+            self.bot.log(
+                "WARN", f"[GUARD] OwO strike counter {total}/{ban_at} for {account}."
+            )
 
     def _account(self):
         return (
@@ -162,6 +196,11 @@ class VerifyGuard(commands.Cog):
 
             text = getattr(message, "content", "") or ""
 
+            strikes = parse_strikes(text)
+            if strikes is not None:
+                self._record_strikes(strikes)
+                return
+
             if is_ban_notice(text):
                 cfg = self._cfg()
                 if cfg["ban_alerts"]:
@@ -216,7 +255,29 @@ class VerifyGuard(commands.Cog):
             )
 
             if not (cfg["enabled"] and cfg["auto_solve"]):
-                return
+                # A detected challenge must never be dropped just because the
+                # flag was left off: alert the operator and self-heal.
+                self._emit(
+                    "guard_off",
+                    prompt=pid,
+                    url=url,
+                    enabled=bool(cfg["enabled"]),
+                    auto=bool(cfg["auto_solve"]),
+                )
+                self.bot.log(
+                    "ERROR",
+                    "[GUARD] Challenge detected but guard was OFF "
+                    f"(enabled={bool(cfg['enabled'])}, auto={bool(cfg['auto_solve'])}).",
+                )
+                if not bool(cfg["selfheal"]):
+                    return
+                try:
+                    cfg.set("enabled", True)
+                    cfg.set("auto_solve", True)
+                    self.bot.log("SUCCESS", "[GUARD] self-heal: enabled=true (continuing).")
+                except Exception as exc:
+                    self.bot.log("ERROR", f"[GUARD] self-heal failed: {exc}")
+                    return
 
             # A brand-new challenge must never be ignored because an older
             # solve loop is still sleeping — cancel it and start fresh.
