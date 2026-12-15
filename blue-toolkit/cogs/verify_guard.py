@@ -69,6 +69,10 @@ HARD_FAIL_REASONS = {
     "click_verify_exception",
 }
 
+# Discord 429s on /oauth2/authorize: retrying fast makes the block deeper, so
+# these pause the *whole fleet* for oauth_cooldown_sec instead of retry_sec.
+OAUTH_BACKOFF_REASONS = {"oauth_429", "oauth_cooldown"}
+
 
 class VerifyGuard(commands.Cog):
     def __init__(self, bot):
@@ -358,6 +362,27 @@ class VerifyGuard(commands.Cog):
                         return
                     if err:
                         self._emit_error(err, attempt)
+                    if err in OAUTH_BACKOFF_REASONS:
+                        pause = int(cfg["oauth_cooldown_sec"] or 240)
+                        left = max(30.0, deadline_sec - (time.monotonic() - started))
+                        pause = int(max(30, min(pause, left)))
+                        self.bot.log(
+                            "WARN",
+                            f"[GUARD] Discord OAuth rate-limited ({err}) — {pause}s tak "
+                            "koi OAuth nahi (retry storm band). Link manually solve karo.",
+                        )
+                        if attempt == 1:
+                            self._emit(
+                                "failed",
+                                prompt=pid,
+                                url=url,
+                                attempts=attempt,
+                                reason=err,
+                                warning=self._warning[0],
+                                warning_max=self._warning[1],
+                            )
+                        await asyncio.sleep(pause)
+                        continue
                     if err in HARD_FAIL_REASONS:
                         self._hard_reason_hits += 1
                         if self._hard_reason_hits >= 2:

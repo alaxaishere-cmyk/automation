@@ -341,7 +341,15 @@ class WebSolver:
             user_id = str(self.bot.user.id)
         except Exception:
             user_id = ""
-        verifier = OwOVerifier(token, cookie, logger=self._log, user_id=user_id)
+        verifier = OwOVerifier(
+            token,
+            cookie,
+            logger=self._log,
+            user_id=user_id,
+            state_dir=getattr(self.bot, "base_dir", None),
+            oauth_cooldown_sec=int(cfg.get("oauth_cooldown_sec", 240) or 240),
+            cookie_cache=bool(cfg.get("cookie_cache", True)),
+        )
         provider = self._captchaly_token if bool(cfg.get("owo_captcha_fallback", True)) else None
         try:
             return await verifier.solve(token_provider=provider)

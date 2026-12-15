@@ -526,3 +526,77 @@ class VerifyConfirmationTests(unittest.TestCase):
         )
         result = self._solve(session)
         self.assertTrue(result["ok"])
+
+
+class OAuthCooldownTests(unittest.TestCase):
+    """Discord 429 on /oauth2/authorize must never become a retry storm."""
+
+    def _verifier(self, tmp):
+        return OwOVerifier(
+            "token.part.hmac", "", logger=lambda *a: None, user_id="123",
+            state_dir=tmp, oauth_cooldown_sec=240,
+        )
+
+    def test_first_429_sets_cooldown_and_escalates(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            v = self._verifier(tmp)
+            self.assertEqual(v.oauth_cooldown_remaining(), 0)
+            secs1 = v._extend_cooldown()
+            self.assertEqual(secs1, 240)
+            self.assertGreater(v.oauth_cooldown_remaining(), 200)
+            path = Path(tmp) / "data" / "owo_oauth_cooldown.json"
+            self.assertTrue(path.is_file())
+            self.assertEqual(json.loads(path.read_text())["hits"], 1)
+            secs2 = v._extend_cooldown()
+            self.assertEqual(secs2, 480)  # escalated
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_login_short_circuits_while_cooldown_active(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            v = self._verifier(tmp)
+            v._extend_cooldown()
+            session = AsyncMock()
+            ok, reason = asyncio.run(v._login(session))
+            self.assertFalse(ok)
+            self.assertEqual(reason, "oauth_cooldown")
+            session.post.assert_not_called()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_cookie_cache_roundtrip_and_forget(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            v = self._verifier(tmp)
+
+            class _Jar:
+                def __iter__(self_inner):
+                    class _M:
+                        key = "connect.sid"
+                        value = "abc123"
+                    yield _M()
+
+            class _Sess:
+                cookie_jar = _Jar()
+
+            v._store_cookie(_Sess())
+            path = Path(tmp) / "data" / "owo_cookies.json"
+            self.assertTrue(path.is_file())
+            self.assertEqual(v._load_cookie(), "connect.sid=abc123")
+            v._forget_cookie()
+            self.assertEqual(v._load_cookie(), "")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_expired_cookie_is_ignored(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            v = self._verifier(tmp)
+            path = Path(tmp) / "data" / "owo_cookies.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"123": {"cookie": "connect.sid=old", "saved_at": time.time() - 99999}}))
+            self.assertEqual(v._load_cookie(), "")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)

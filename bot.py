@@ -1283,6 +1283,8 @@ class VPSControllerBot(commands.Bot):
                 "no_active_challenge": "OwO kehta hai koi pending challenge nahi (already solved/expired).",
                 "verify_rejected": "OwO ne verify token reject kiya (sitekey/shape galat).",
                 "not_cleared": "POST verify ne 200 diya par challenge clear nahi hua — OwO ne token accept nahi kiya (uuid+token bhi try hua).",
+                "oauth_429": "Discord ne OAuth login **rate-limit (429)** kar diya — ye captcha ka issue nahi. Bot 4 min tak login nahi karega; link **mobile data/VPN** se manually solve karo.",
+                "oauth_cooldown": "OAuth cooldown chal raha hai (429 ke baad) — guard jaan-boojh kar login nahi kar raha taaki block gehri na ho. Link mobile data se manually solve karo.",
             }
             desc = (
                 f"**{account}** ka auto-solve fail hua.\n"
