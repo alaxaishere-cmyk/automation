@@ -45,6 +45,7 @@
 - **One ban notice = one DM**: OwO posts a single `☠ | <name>! You have been banned …` line that *every* client sees. The guard now parses the victim (`parse_ban_victim`), ignores notices that name a different account, and remembers the Discord message id in `data/verify_seen.json` (cross-process, 24 h) so restarts can't re-send them.
 - **Auto-pause instead of feeding the fire**: at OwO's last warning (`5/5`) — and on a ban notice — that account is paused for `warning_pause_sec` (default 6 h) in `data/verifyguard_pause.json`. `send_message()` checks the pause (30 s cache) so **no grind command is sent**, while the captcha solver keeps working (solving is what lowers the counter). New feed event: `paused`.
 - **No metronome**: accounts start with `BLUE_START_STAGGER="6,18"` seconds of jitter (was 2.5–4.5 s) and every account gets its own `2.2 + rand(0…1.8) s` command interval, so 9 accounts never fire on the same beat.
+- **Panel cookie vault**: `🍪 Cookie` button on the control panel (and `/verifyguard action:cookie`) opens a modal — account + cookie paste → harness probes `owobot.com/api/auth` before saving, a dead cookie is **rolled back** instead of being stored. `/verifyguard action:cookies` lists every account with its 6 h TTL, `action:cookieclear value:<name>` removes one. `owo_cookies.py` holds the logic (unit-tested, no Discord).
 - New config keys: `ban_dedupe`, `ban_dedupe_sec`, `pause_on_warning_max`, `warning_pause_sec`.
 
 ## ⏱ `/uptime` card + engine rebrand

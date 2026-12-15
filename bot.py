@@ -54,6 +54,7 @@ from verify_guard_feed import (
     event_key,
     normalise_event,
 )
+import owo_cookies
 
 load_dotenv()
 
@@ -906,6 +907,184 @@ class CaptchalyKeyModal(discord.ui.Modal, title="Captchaly Unlimited API Vault")
         )
 
 
+# ---------------------------------------------------------------- OwO cookies
+def owo_cookie_dir(bot: "VPSControllerBot") -> Path:
+    """Directory of the NeuraSelf install (owns config/accounts.json + data/)."""
+    base = getattr(getattr(bot, "captchaly", None), "base_dir", None)
+    if base:
+        return Path(base)
+    return detect_neuraself_dir(os.getenv("TARGET_COMMAND", "") or DEFAULT_TARGET_COMMAND)
+
+
+def build_cookie_status_embed(bot: "VPSControllerBot") -> discord.Embed:
+    base = owo_cookie_dir(bot)
+    text, live = owo_cookies.status_text(base)
+    return build_toast_embed(
+        f"🍪 OwO Cookie Vault — {live} live",
+        (
+            f"{text}\n\n"
+            "✅ live — OAuth ki zaroorat nahi (6h TTL)\n"
+            "⚪ none — cookie paste karo (`🍪 Cookie` button)\n"
+            "❌ expired — dobara paste karo\n\n"
+            "**Cookie kahan se:** owobot.com → F12 → Network → `api/auth` → "
+            "Headers → Request Headers → `cookie` → Copy value"
+        ),
+        COLOR_ONLINE if live else COLOR_STANDBY,
+    )
+
+
+class OwOCookieModal(discord.ui.Modal, title="OwO Cookie Vault — OAuth-free solve"):
+    """Paste one account's owobot.com cookie; it is probed before you're done."""
+
+    account = discord.ui.TextInput(
+        label="Account name (ya Discord id)",
+        placeholder="bluex_001",
+        max_length=64,
+        required=True,
+    )
+    cookie = discord.ui.TextInput(
+        label="Cookie (api/auth → cookie header)",
+        style=discord.TextStyle.paragraph,
+        placeholder="connect.sid=s%3A...; tema=...",
+        max_length=4000,
+        required=True,
+    )
+
+    def __init__(self, bot: "VPSControllerBot", account_hint: str = "") -> None:
+        super().__init__()
+        self.bot = bot
+        if account_hint:
+            try:
+                self.account.default = str(account_hint)[:64]
+            except Exception:
+                pass
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        base = owo_cookie_dir(self.bot)
+        name = str(self.account.value or "").strip()
+        raw = str(self.cookie.value or "")
+        try:
+            result = await asyncio.to_thread(
+                owo_cookies.paste_and_probe, base, name, raw
+            )
+        except Exception as exc:  # never leave the operator without an answer
+            logger.exception("OwO cookie paste failed")
+            await interaction.followup.send(
+                embed=build_toast_embed(
+                    "Cookie Save Failed", f"Error: `{exc}`", COLOR_STOPPED
+                ),
+                ephemeral=True,
+            )
+            return
+
+        if not result.get("ok"):
+            await interaction.followup.send(
+                embed=build_toast_embed(
+                    "Cookie Rejected ⛔",
+                    f"{result.get('error', 'unknown error')}\n\n"
+                    "Format: `connect.sid=s%3A...; tema=dark` (ya poora cookie header)",
+                    COLOR_STOPPED,
+                ),
+                ephemeral=True,
+            )
+            return
+
+        probe = result.get("probe") or {}
+        captcha_txt = "haan (bot isi cookie se solve karega)" if probe.get("captcha_active") else "nahi"
+        lines = [
+            f"Account: **{result.get('account')}** (`{result.get('uid')}`)",
+            f"Cookie: `{result.get('cookie_len')}` chars · {result.get('pairs')} pair(s) · TTL 6h",
+            f"owobot login: **OK** ({probe.get('username') or '—'})",
+            f"Captcha pending: {captcha_txt}",
+        ]
+        if result.get("warn"):
+            lines.append(f"⚠️ {result['warn']}")
+        lines.append("\nAb is account ko OAuth ki zaroorat **nahi** — captcha seedha solve hoga.")
+        embed = build_toast_embed("Cookie Saved ✅", "\n".join(lines), COLOR_ONLINE)
+        view = CookieVaultView(self.bot)
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+
+
+class CookieVaultView(discord.ui.View):
+    """Follow-up buttons after a modal: status list / clear / paste another."""
+
+    def __init__(self, bot: "VPSControllerBot") -> None:
+        super().__init__(timeout=300)
+        self.bot = bot
+
+    @discord.ui.button(label="📋  Status", style=discord.ButtonStyle.secondary)
+    async def status_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.send_message(
+            embed=build_cookie_status_embed(self.bot), ephemeral=True
+        )
+
+    @discord.ui.button(label="🍪  Paste another", style=discord.ButtonStyle.primary)
+    async def paste_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.send_modal(OwOCookieModal(self.bot))
+
+    @discord.ui.button(label="🗑  Clear", style=discord.ButtonStyle.danger)
+    async def clear_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.send_modal(OwOCookieClearModal(self.bot))
+
+
+class OwOCookieClearModal(discord.ui.Modal, title="OwO Cookie Vault — Clear one"):
+    account = discord.ui.TextInput(
+        label="Account name (ya Discord id)",
+        placeholder="bluex_001",
+        max_length=64,
+        required=True,
+    )
+
+    def __init__(self, bot: "VPSControllerBot") -> None:
+        super().__init__()
+        self.bot = bot
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        base = owo_cookie_dir(self.bot)
+        try:
+            result = await asyncio.to_thread(
+                owo_cookies.clear_cookie, base, str(self.account.value or "").strip()
+            )
+        except Exception as exc:
+            logger.exception("OwO cookie clear failed")
+            await interaction.followup.send(
+                embed=build_toast_embed("Clear Failed", f"Error: `{exc}`", COLOR_STOPPED),
+                ephemeral=True,
+            )
+            return
+        if not result.get("ok"):
+            await interaction.followup.send(
+                embed=build_toast_embed(
+                    "Nothing Cleared", str(result.get("error") or "unknown"), COLOR_STANDBY
+                ),
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send(
+            embed=build_toast_embed(
+                "Cookie Cleared 🗑",
+                f"`{result.get('account')}` ka cached cookie hata diya.\n"
+                "Agli baar solve ke liye OAuth/cookie dobara chahiye hoga.",
+                COLOR_COMPLETED,
+            ),
+            ephemeral=True,
+        )
+
+
 class ControlPanelView(discord.ui.View):
     """
     Minimalist luxury 5-button control bar beneath the Graphical Bento Dashboard:
@@ -1083,6 +1262,20 @@ class ControlPanelView(discord.ui.View):
 
         modal = CaptchalyKeyModal(self.bot, panel_message=interaction.message)
         await interaction.response.send_modal(modal)
+
+    @discord.ui.button(
+        label="🍪  Cookie",
+        style=discord.ButtonStyle.secondary,
+        custom_id="vps_panel:cookie",
+        row=1,
+    )
+    async def cookie_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        """Paste an owobot.com cookie — captcha solving without Discord OAuth."""
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.send_modal(OwOCookieModal(self.bot))
 
 
 class VPSControllerBot(commands.Bot):
@@ -3359,7 +3552,10 @@ def register_commands(bot: VPSControllerBot) -> None:
         name="verifyguard",
         description="OwO real-human (verify) guard — status, on/off, test DM",
     )
-    @app_commands.describe(action="status | on | off | test | auto")
+    @app_commands.describe(
+        action="status | on | off | test | auto | cookie | cookies | cookieclear",
+        value="auto: on/off · cookie: account name · cookieclear: account name",
+    )
     async def verifyguard_cmd(
         ctx: commands.Context,
         action: Optional[str] = None,
@@ -3375,11 +3571,22 @@ def register_commands(bot: VPSControllerBot) -> None:
                 ephemeral=True,
             )
             return
-        if ctx.interaction and not ctx.interaction.response.is_done():
-            await ctx.defer(ephemeral=True)
-
         store = bot.vguard
         choice = (action or "status").strip().lower()
+
+        # A modal MUST be the first response to the interaction -- opening it
+        # after ctx.defer() silently fails, so this branch runs before the defer.
+        if choice == "cookie" and ctx.interaction is not None:
+            try:
+                await ctx.interaction.response.send_modal(
+                    OwOCookieModal(bot, account_hint=str(value or ""))
+                )
+                return
+            except Exception:
+                logger.exception("cookie modal failed")
+
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await ctx.defer(ephemeral=True)
 
         if choice in ("on", "enable"):
             store.set("enabled", True)
@@ -3407,6 +3614,48 @@ def register_commands(bot: VPSControllerBot) -> None:
                 ),
                 COLOR_ONLINE if new_state else COLOR_STANDBY,
             )
+        elif choice in ("cookie", "cookies", "cookieclear", "cookie_clear"):
+            base = owo_cookie_dir(bot)
+            if choice == "cookies":
+                await ctx.send(embed=build_cookie_status_embed(bot), ephemeral=True)
+                return
+            if choice in ("cookieclear", "cookie_clear"):
+                target = str(value or "").strip()
+                if not target:
+                    await ctx.send(
+                        embed=build_toast_embed(
+                            "Account Batao",
+                            "Usage: `/verifyguard action:cookieclear value:bluex_001`",
+                            COLOR_STANDBY,
+                        ),
+                        ephemeral=True,
+                    )
+                    return
+                result = await asyncio.to_thread(owo_cookies.clear_cookie, base, target)
+                await ctx.send(
+                    embed=build_toast_embed(
+                        "Cookie Cleared 🗑" if result.get("ok") else "Nothing Cleared",
+                        (
+                            f"`{result.get('account')}` ka cookie hata diya."
+                            if result.get("ok")
+                            else str(result.get("error") or "unknown")
+                        ),
+                        COLOR_COMPLETED if result.get("ok") else COLOR_STANDBY,
+                    ),
+                    ephemeral=True,
+                )
+                return
+            # cookie → modal already opened above; this is the prefix-command path
+            await ctx.send(
+                embed=build_toast_embed(
+                    "Cookie Vault",
+                    "Modal sirf slash se khulta hai — `/verifyguard action:cookie` "
+                    "ya panel ka **🍪 Cookie** button dabao.",
+                    COLOR_STANDBY,
+                ),
+                ephemeral=True,
+            )
+            return
         elif choice in ("diag", "diagnose", "probe"):
             report = await bot.run_verify_diag()
             embed = build_toast_embed(
@@ -3445,6 +3694,11 @@ def register_commands(bot: VPSControllerBot) -> None:
             last_txt = (
                 f"<t:{int(last)}:R>" if isinstance(last, (int, float)) and last else "`—`"
             )
+            try:
+                _, live_cookies = owo_cookies.status_text(owo_cookie_dir(bot))
+            except Exception:
+                live_cookies = 0
+            cookie_txt = f"`{live_cookies}` live · `/verifyguard action:cookies`"
             pool = bot._captcha_pool_summary()
             if pool:
                 bal = pool.get("active_balance")
@@ -3470,6 +3724,7 @@ def register_commands(bot: VPSControllerBot) -> None:
                     f"Keys exhausted alerts: `{store['keys_exhausted_count']}` · "
                     f"Solve errors: `{store['error_count']}`\n"
                     f"DM target: `{store.dm_user_id}`\n"
+                    f"OwO cookies (OAuth-free): {cookie_txt}\n"
                     f"Feed: `{'connected' if store.feed_path.is_file() else 'not found (Blueodes guard abhi trigger nahi hua)'}`\n\n"
                     f"Challenges: `{store['detected_count']}` · Solved: `{store['solved_count']}` · "
                     f"Failed: `{store['failed_count']}` · Bans: `{store['ban_count']}`\n"
