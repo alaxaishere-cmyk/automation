@@ -311,6 +311,10 @@ class OwOVerifier:
                     payload = {}
             payload[self._cache_key()] = {"cookie": cookie, "saved_at": time.time()}
             path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            try:
+                os.chmod(path, 0o600)  # live session cookie — owner only
+            except Exception:
+                pass
             self._note("session cookie cached (next solve skips OAuth)")
         except Exception as exc:
             self._note(f"cookie cache write failed: {exc}")
@@ -443,10 +447,19 @@ class OwOVerifier:
                 ) as resp:
                     if resp.status == 429:
                         retry_after = 0.0
-                        try:
-                            retry_after = float(resp.headers.get("Retry-After") or 0)
-                        except Exception:
-                            retry_after = 0.0
+                        for header in ("Retry-After", "X-RateLimit-Reset-After"):
+                            try:
+                                retry_after = max(
+                                    retry_after, float(resp.headers.get(header) or 0)
+                                )
+                            except Exception:
+                                pass
+                        if retry_after <= 0:
+                            try:
+                                body = await resp.json(content_type=None)
+                                retry_after = float((body or {}).get("retry_after") or 0)
+                            except Exception:
+                                retry_after = 0.0
                         secs = self._extend_cooldown(retry_after)
                         self._note(f"authorize 429 -> fleet cooldown {secs}s")
                         return False, "oauth_429"
@@ -609,6 +622,73 @@ class OwOVerifier:
                 self._note(f"verify error: {exc}")
         return False, "verify_failed"
 
+    async def _click_verify(
+        self, session: aiohttp.ClientSession, challenge: str
+    ) -> Tuple[bool, str]:
+        """OwO's button-only path: submit the challenge id, no captcha token.
+
+        OwO's page is a plain button now, so the id alone can clear it. That is
+        free and ~1s, so it runs *before* any paid captcha service. Payloads are
+        capped at three and a 401/403 never retries (no baiting OwO).
+        """
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/plain, */*",
+            "Origin": OWO_BASE,
+            "Referer": CAPTCHA_PAGE,
+        }
+        for payload in (
+            {"token": challenge},
+            {"captcha": challenge},
+            {"challenge": challenge},
+        ):
+            try:
+                async with session.post(VERIFY_URL, json=payload, headers=headers) as resp:
+                    body = (await resp.text())[:200]
+                    self._note(f"click {list(payload)[0]} -> {resp.status}")
+                    if resp.status in (401, 403):
+                        return False, "verify_unauthorized"
+                    if resp.status in (200, 201, 204):
+                        if '"success":false' in body.lower() or '"error"' in body.lower():
+                            return False, "verify_rejected"
+                        cleared = await self._challenge_cleared(session, challenge)
+                        if cleared is not False:
+                            return True, "ok"
+                        return False, "not_cleared"
+                    if resp.status == 400:
+                        continue  # wrong payload key -> next shape
+                    return False, f"verify_{resp.status}"
+            except Exception as exc:
+                self._note(f"click error: {exc}")
+        return False, "verify_failed"
+
+    async def ensure_session(self) -> Dict[str, Any]:
+        """Login only (no solve) so a later challenge needs no OAuth at all.
+
+        Called by the guard's warmup loop: staggered, one account at a time, and
+        a no-op while the fleet cooldown is active.
+        """
+        if self.oauth_cooldown_remaining() > 0:
+            return {"ok": False, "reason": "oauth_cooldown", "steps": self.steps}
+        timeout = aiohttp.ClientTimeout(total=45)
+        async with aiohttp.ClientSession(headers=self._headers(), timeout=timeout) as session:
+            if not self.cookie:
+                cached = self._load_cookie()
+                if cached:
+                    self.cookie = cached
+                    self._used_cookie_cache = True
+            self._seed_cookie(session)
+            if self.cookie:
+                if await self.get_state(session):
+                    return {"ok": True, "reason": "cached", "steps": self.steps}
+                self._forget_cookie()
+                self.cookie = ""
+                self._seed_cookie(session)
+            ok, reason = await self._login(session)
+            if ok and not await self.get_state(session):
+                return {"ok": False, "reason": "auth_unauthorized", "steps": self.steps}
+            return {"ok": ok, "reason": reason, "steps": self.steps}
+
     async def _submit(self, session: aiohttp.ClientSession, challenge: str) -> Tuple[bool, str]:
         headers = {
             **BROWSER_HEADERS,
@@ -635,7 +715,7 @@ class OwOVerifier:
         return False, "verify_failed"
 
     # ---------------------------------------------------------------- public API
-    async def solve(self, token_provider=None) -> Dict[str, Any]:
+    async def solve(self, token_provider=None, click_first: bool = True) -> Dict[str, Any]:
         """login -> /api/auth captcha state -> hCaptcha token -> verify POST.
 
         ``token_provider`` is an async callable ``(sitekey, page_url) -> token``;
@@ -685,7 +765,30 @@ class OwOVerifier:
                 or DEFAULT_SITEKEY
             )
 
-            # hCaptcha token (Captchaly, correct page URL) -> verify endpoint
+            # 1) free button-only path (no captcha service, ~1s)
+            if click_first and uuid:
+                click_ok, click_why = await self._click_verify(session, uuid)
+                if click_ok:
+                    self._note("cleared via click (no captcha token)")
+                    self._store_cookie(session)
+                    return {
+                        "ok": True,
+                        "reason": "ok",
+                        "via": "click",
+                        "confirmed": True,
+                        "steps": self.steps,
+                    }
+                self._note(f"click path failed: {click_why}")
+                if click_why == "verify_unauthorized":
+                    # Session is dead: a captcha token would 401 too.
+                    return {
+                        "ok": False,
+                        "reason": "verify_unauthorized",
+                        "active": active,
+                        "steps": self.steps,
+                    }
+
+            # 2) hCaptcha token (Captchaly, correct page URL) -> verify endpoint
             if token_provider is not None:
                 try:
                     try:

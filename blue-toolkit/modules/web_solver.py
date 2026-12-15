@@ -341,21 +341,60 @@ class WebSolver:
             user_id = str(self.bot.user.id)
         except Exception:
             user_id = ""
-        verifier = OwOVerifier(
+        verifier = self._verifier(token, cookie, user_id)
+        provider = self._captchaly_token if bool(cfg.get("owo_captcha_fallback", True)) else None
+        try:
+            return await verifier.solve(
+                token_provider=provider, click_first=bool(cfg.get("owo_click_first", True))
+            )
+        except Exception as exc:
+            self._log("ERROR", f"Click-verify crashed: {exc}")
+            return {"ok": False, "reason": "click_verify_exception"}
+
+    # ------------------------------------------------------------------ verifier
+    def _guard_cfg(self):
+        """Shared verify-guard config (cooldown / cookie cache live there)."""
+        try:
+            from modules.verify_guard import VerifyGuardConfig
+
+            return VerifyGuardConfig(getattr(self.bot, "base_dir", ".") or ".")
+        except Exception:
+            return None
+
+    def _verifier(self, token: str, cookie: str = "", user_id: str = ""):
+        cfg = self.solver_cfg if hasattr(self, "solver_cfg") else {}
+        guard = self._guard_cfg()
+        cooldown = int(cfg.get("oauth_cooldown_sec") or 0)
+        cache = cfg.get("cookie_cache")
+        if guard is not None:
+            cooldown = cooldown or int(guard["oauth_cooldown_sec"] or 240)
+            cache = guard["cookie_cache"] if cache is None else cache
+        return OwOVerifier(
             token,
             cookie,
             logger=self._log,
             user_id=user_id,
             state_dir=getattr(self.bot, "base_dir", None),
-            oauth_cooldown_sec=int(cfg.get("oauth_cooldown_sec", 240) or 240),
-            cookie_cache=bool(cfg.get("cookie_cache", True)),
+            oauth_cooldown_sec=cooldown or 240,
+            cookie_cache=True if cache is None else bool(cache),
         )
-        provider = self._captchaly_token if bool(cfg.get("owo_captcha_fallback", True)) else None
+
+    async def warm_session(self) -> dict:
+        """Pre-login (no solve) so the next challenge needs no OAuth."""
+        token = getattr(self.bot, "token", "") or ""
+        if not token:
+            return {"ok": False, "reason": "no_account_token"}
         try:
-            return await verifier.solve(token_provider=provider)
+            user_id = str(self.bot.user.id)
+        except Exception:
+            user_id = ""
+        cfg = self.solver_cfg if hasattr(self, "solver_cfg") else {}
+        cookie = str(cfg.get("owo_cookie") or "")
+        try:
+            return await self._verifier(token, cookie, user_id).ensure_session()
         except Exception as exc:
-            self._log("ERROR", f"Click-verify crashed: {exc}")
-            return {"ok": False, "reason": "click_verify_exception"}
+            self._log("ERROR", f"Session warmup crashed: {exc}")
+            return {"ok": False, "reason": "warmup_exception"}
 
     async def _auto_verify_captchaly(self, tries: int, page_url=None) -> bool:
         """Solve with the pooled keys, switching instantly when a key is spent.

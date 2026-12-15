@@ -195,6 +195,9 @@ class VerifyGuardConfig:
         "notify_after_attempt": 7,
         "oauth_cooldown_sec": 240,  # Discord 429 -> whole fleet pauses OAuth
         "cookie_cache": True,  # reuse owobot session, skip OAuth on retries
+        "session_warmup": True,  # pre-login every warmup_sec so captcha == 1s
+        "warmup_sec": 900,
+        "login_stagger_sec": 20,  # accounts never authorize at the same second
         "dm_user_id": 1556361490456649798,
         "ban_alerts": True,
         # Self-heal: a detected challenge is never dropped just because the

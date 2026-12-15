@@ -473,7 +473,8 @@ class VerifyConfirmationTests(unittest.TestCase):
             ), patch.object(OwOVerifier, "_seed_cookie", new=lambda *a, **k: None), patch(
                 "aiohttp.ClientSession", new=lambda *a, **k: _SessionFactory(session)
             ):
-                return await verifier.solve(token_provider=_provider)
+                # These cases cover the paid hCaptcha flow specifically.
+                return await verifier.solve(token_provider=_provider, click_first=False)
 
         async def _provider(sitekey, page_url):
             return "hcaptcha-token-value"
@@ -600,3 +601,99 @@ class OAuthCooldownTests(unittest.TestCase):
             self.assertEqual(v._load_cookie(), "")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class ClickFirstTests(unittest.TestCase):
+    """Free button-only path must run before any paid captcha service."""
+
+    def _solve(self, session, provider=None, click_first=True):
+        verifier = OwOVerifier("token")
+
+        async def run():
+            with patch.object(
+                OwOVerifier, "_login", new=AsyncMock(return_value=(True, "ok"))
+            ), patch.object(OwOVerifier, "_seed_cookie", new=lambda *a, **k: None), patch(
+                "aiohttp.ClientSession", new=lambda *a, **k: _SessionFactory(session)
+            ):
+                return await verifier.solve(
+                    token_provider=provider, click_first=click_first
+                )
+
+        return asyncio.run(run())
+
+    def test_click_clears_without_any_captcha_token(self):
+        session = _QueueSession(
+            [
+                {"captcha": {"active": True, "uuid": CHALLENGE}},
+                {"captcha": {"active": False}},
+            ]
+        )
+        provider = AsyncMock(return_value="should-not-be-used")
+        result = self._solve(session, provider)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result.get("via"), "click")
+        provider.assert_not_called()
+        self.assertEqual(session.post_bodies[0], {"token": CHALLENGE})
+
+    def test_click_unauthorized_stops_immediately(self):
+        session = _QueueSession(
+            [{"captcha": {"active": True, "uuid": CHALLENGE}}], verify_status=401
+        )
+        result = self._solve(session, AsyncMock(return_value="tok"))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "verify_unauthorized")
+        self.assertEqual(len(session.post_bodies), 1)  # no payload fishing on 401
+
+    def test_click_first_can_be_disabled(self):
+        session = _QueueSession(
+            [
+                {"captcha": {"active": True, "uuid": CHALLENGE}},
+                {"captcha": {"active": False}},
+            ]
+        )
+
+        async def provider(sitekey, page_url):
+            return "hcaptcha-token"
+
+        result = self._solve(session, provider, click_first=False)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result.get("via"), "hcaptcha")
+
+
+class EnsureSessionTests(unittest.TestCase):
+    def test_ensure_session_respects_fleet_cooldown(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            v = OwOVerifier("token", state_dir=tmp, user_id="42")
+            v._extend_cooldown()
+            result = asyncio.run(v.ensure_session())
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["reason"], "oauth_cooldown")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_retry_after_wins_over_base_cooldown(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            v = OwOVerifier("token", state_dir=tmp, user_id="42", oauth_cooldown_sec=240)
+            self.assertEqual(v._extend_cooldown(900), 900)
+            self.assertGreater(v.oauth_cooldown_remaining(), 800)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class BackupHygieneTests(unittest.TestCase):
+    def test_live_session_files_never_enter_backup(self):
+        import backup_manager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "data").mkdir(parents=True)
+            (base / "data" / "owo_cookies.json").write_text("{}")
+            (base / "data" / "owo_oauth_cooldown.json").write_text("{}")
+            (base / "data" / "verify_events.jsonl").write_text("")
+            (base / "data" / "keep_me.json").write_text("{}")
+            names = [name for name, _ in backup_manager._collect_backup_files(base)]
+            self.assertNotIn("data/owo_cookies.json", names)
+            self.assertNotIn("data/owo_oauth_cooldown.json", names)
+            self.assertIn("data/keep_me.json", names)
