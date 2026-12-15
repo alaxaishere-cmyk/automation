@@ -46,9 +46,9 @@
 
 ## 🎀 Banner panel (pink × blue)
 - `PANEL_STYLE=banner` (default) → simple stat banner: **Accounts · API Credits · CPU · RAM** + runtime/guard strip.
-- `PANEL_THEME` → `aurora` (dark lilac glass), `candy` (light pastel), `neon` (near-black glow); `/theme <name>` switches live and persists to `.env`, `/theme classic` brings back the gold bento dashboard.
+- `PANEL_THEME` → `abyss` (deep navy + dark header banner, default), `aurora` (dark lilac glass), `candy` (light pastel), `neon` (near-black glow); `/theme <name>` switches live and persists to `.env`, `/theme classic` brings back the gold bento dashboard.
 - Frosted-glass cards (blurred backdrop + tint + gloss + pink→blue gradient border), vector icons (no emoji fonts needed), 2× supersampling, ~150 ms render.
-- Preview PNGs: `assets/previews/panel_{aurora,candy,neon}.png`.
+- Preview PNGs: `assets/previews/panel_{abyss,aurora,candy,neon}.png`, `/uptime` card → `assets/previews/panel_uptime.png`.
 
 ## 👑 Owner-only access (v1.4)
 - `OWNER_IDS` (default: the two project owners) — **only** these accounts + the Discord *application* owner can run commands, press panel buttons or use DMs.
