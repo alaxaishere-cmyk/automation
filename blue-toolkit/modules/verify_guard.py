@@ -193,6 +193,8 @@ class VerifyGuardConfig:
         "max_attempts": 40,
         "deadline_sec": 540,  # 9 minutes — OwO's window is 10
         "notify_after_attempt": 7,
+        "oauth_cooldown_sec": 240,  # Discord 429 -> whole fleet pauses OAuth
+        "cookie_cache": True,  # reuse owobot session, skip OAuth on retries
         "dm_user_id": 1556361490456649798,
         "ban_alerts": True,
         # Self-heal: a detected challenge is never dropped just because the

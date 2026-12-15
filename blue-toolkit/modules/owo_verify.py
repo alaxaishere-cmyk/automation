@@ -75,6 +75,19 @@ VERIFY_ENDPOINTS = (
 CHALLENGE_ENDPOINTS = ("/api/captcha", "/api/captcha/challenge", "/api/verify")
 PAYLOAD_KEYS = ("token", "captcha", "challenge", "id", "answer")
 
+# ── shared OAuth state (Discord rate-limits /oauth2/authorize per IP) ────────
+# One 429 used to trigger a retry storm from all 9 accounts (25s x 9), which
+# made the block deeper. These three helpers keep the whole fleet polite:
+#   * a cookie cache so OAuth is needed only ONCE per account
+#   * a cross-process login lock so only one account authorizes at a time
+#   * a shared cooldown file so a single 429 silences every account
+OAUTH_COOLDOWN_FILE = "owo_oauth_cooldown.json"
+OAUTH_LOCK_FILE = "owo_oauth.lock"
+COOKIE_CACHE_FILE = "owo_cookies.json"
+OAUTH_COOLDOWN_SEC = 240
+OAUTH_COOLDOWN_MAX = 1800
+COOKIE_MAX_AGE_SEC = 6 * 3600
+
 UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
@@ -131,12 +144,187 @@ def jitter(seconds: float = 8.0) -> float:
 class OwOVerifier:
     """Login -> challenge id -> click verify."""
 
-    def __init__(self, token: str, cookie: str = "", logger=None, user_id: str = ""):
+    def __init__(
+        self,
+        token: str,
+        cookie: str = "",
+        logger=None,
+        user_id: str = "",
+        state_dir: Any = None,
+        oauth_cooldown_sec: int = OAUTH_COOLDOWN_SEC,
+        cookie_cache: bool = True,
+    ):
         self.token = (token or "").strip()
         self.cookie = (cookie or "").strip()
         self.user_id = str(user_id or "")
         self._log = logger or (lambda level, msg: None)
         self.steps: List[str] = []
+        self.state_dir = state_dir
+        self.oauth_cooldown_sec = max(30, int(oauth_cooldown_sec or OAUTH_COOLDOWN_SEC))
+        self.cookie_cache = bool(cookie_cache)
+        self._used_cookie_cache = False
+
+    # ------------------------------------------------------- shared OAuth state
+    def _data_path(self, name: str) -> Optional[Path]:
+        if not self.state_dir:
+            return None
+        try:
+            folder = Path(self.state_dir) / "data"
+            folder.mkdir(parents=True, exist_ok=True)
+            return folder / name
+        except Exception:
+            return None
+
+    def _cache_key(self) -> str:
+        return (
+            self.user_id
+            or self.uid_from_token(self.token)
+            or (self.token[:16] if self.token else "default")
+        )
+
+    # -- cooldown -------------------------------------------------------------
+    def oauth_cooldown_remaining(self) -> int:
+        """Seconds left on the *shared* OAuth cooldown (0 = clear)."""
+        path = self._data_path(OAUTH_COOLDOWN_FILE)
+        if path is None or not path.is_file():
+            return 0
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            return max(0, int(float(payload.get("until") or 0) - time.time()))
+        except Exception:
+            return 0
+
+    def _extend_cooldown(self, retry_after: float = 0.0) -> int:
+        """Record a 429 and return how long the fleet should stay quiet."""
+        path = self._data_path(OAUTH_COOLDOWN_FILE)
+        base = self.oauth_cooldown_sec
+        if path is None:
+            return max(int(retry_after), base)
+        hits, until = 0, 0.0
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            hits = int(payload.get("hits") or 0)
+            until = float(payload.get("until") or 0)
+        except Exception:
+            pass
+        if until < time.time():
+            hits = 0  # previous cooldown expired -> restart the escalation
+        hits += 1
+        secs = min(OAUTH_COOLDOWN_MAX, base * (2 ** (hits - 1)))
+        secs = max(int(secs), int(retry_after))
+        try:
+            path.write_text(
+                json.dumps(
+                    {"until": time.time() + secs, "hits": hits, "secs": secs},
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        self._note(f"oauth cooldown set {secs}s (hit #{hits})")
+        return secs
+
+    def clear_cooldown(self) -> None:
+        path = self._data_path(OAUTH_COOLDOWN_FILE)
+        try:
+            if path is not None:
+                path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    # -- login lock -----------------------------------------------------------
+    def _lock_path(self) -> Optional[Path]:
+        return self._data_path(OAUTH_LOCK_FILE)
+
+    async def _acquire_login_lock(self, timeout: float = 60.0) -> bool:
+        path = self._lock_path()
+        if path is None:
+            return True
+        wait_until = time.monotonic() + timeout
+        while True:
+            try:
+                handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(handle, str(os.getpid()).encode())
+                os.close(handle)
+                return True
+            except FileExistsError:
+                try:
+                    if time.time() - path.stat().st_mtime > 90:
+                        path.unlink(missing_ok=True)
+                        continue
+                except Exception:
+                    pass
+                if time.monotonic() >= wait_until:
+                    self._note("login lock timeout (another account is logging in)")
+                    return False
+                await asyncio.sleep(1.5)
+            except Exception:
+                return True
+
+    def _release_login_lock(self) -> None:
+        path = self._lock_path()
+        try:
+            if path is not None:
+                path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    # -- cookie cache ---------------------------------------------------------
+    def _load_cookie(self) -> str:
+        if not self.cookie_cache:
+            return ""
+        path = self._data_path(COOKIE_CACHE_FILE)
+        if path is None or not path.is_file():
+            return ""
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return ""
+        entry = payload.get(self._cache_key()) or {}
+        cookie = str(entry.get("cookie") or "")
+        saved = float(entry.get("saved_at") or 0)
+        if not cookie or (time.time() - saved) > COOKIE_MAX_AGE_SEC:
+            return ""
+        return cookie
+
+    def _store_cookie(self, session: aiohttp.ClientSession) -> None:
+        if not self.cookie_cache:
+            return
+        path = self._data_path(COOKIE_CACHE_FILE)
+        if path is None:
+            return
+        try:
+            jar = getattr(session, "cookie_jar", None)
+            pairs = []
+            if jar is not None:
+                for morsel in jar:
+                    pairs.append(f"{morsel.key}={morsel.value}")
+            cookie = "; ".join(pairs) or self.cookie
+            if not cookie:
+                return
+            payload = {}
+            if path.is_file():
+                try:
+                    payload = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:
+                    payload = {}
+            payload[self._cache_key()] = {"cookie": cookie, "saved_at": time.time()}
+            path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            self._note("session cookie cached (next solve skips OAuth)")
+        except Exception as exc:
+            self._note(f"cookie cache write failed: {exc}")
+
+    def _forget_cookie(self) -> None:
+        path = self._data_path(COOKIE_CACHE_FILE)
+        if path is None or not path.is_file():
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload.pop(self._cache_key(), None)
+            path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ helpers
     def _note(self, text: str) -> None:
@@ -203,7 +391,28 @@ class OwOVerifier:
 
     # -------------------------------------------------------------------- flows
     async def _login(self, session: aiohttp.ClientSession) -> Tuple[bool, str]:
-        """Discord OAuth -> owobot.com session cookie."""
+        """Discord OAuth -> owobot.com session cookie.
+
+        Discord rate-limits ``/oauth2/authorize`` hard (429 page: "The resource
+        is being rate limited"). One 429 must never turn into a retry storm, so:
+        an active fleet-wide cooldown short-circuits here, and a cross-process
+        lock makes sure only one account authorizes at a time.
+        """
+        remaining = self.oauth_cooldown_remaining()
+        if remaining > 0:
+            self._note(f"oauth cooldown active, {remaining}s left")
+            return False, "oauth_cooldown"
+
+        if not await self._acquire_login_lock():
+            return False, "oauth_cooldown"
+        try:
+            return await self._login_locked(session)
+        finally:
+            self._release_login_lock()
+
+    async def _login_locked(
+        self, session: aiohttp.ClientSession
+    ) -> Tuple[bool, str]:
         try:
             async with session.get(OWO_BASE, headers=BROWSER_HEADERS) as warm:
                 self._note(f"warmup {warm}")
@@ -233,10 +442,14 @@ class OwOVerifier:
                     url, json=payload, headers=auth_headers
                 ) as resp:
                     if resp.status == 429:
-                        last_reason = "oauth_429"
-                        self._note("authorize 429")
-                        await asyncio.sleep(2)
-                        continue
+                        retry_after = 0.0
+                        try:
+                            retry_after = float(resp.headers.get("Retry-After") or 0)
+                        except Exception:
+                            retry_after = 0.0
+                        secs = self._extend_cooldown(retry_after)
+                        self._note(f"authorize 429 -> fleet cooldown {secs}s")
+                        return False, "oauth_429"
                     if resp.status >= 500:
                         last_reason = f"oauth_{resp.status}"
                         self._note(f"authorize {resp.status}")
@@ -274,6 +487,8 @@ class OwOVerifier:
                     body = (await chk.text())[:120]
                     self._note(f"auth {chk.status}")
                     if chk.status == 200 and "unauthorized" not in body.lower():
+                        self._store_cookie(session)
+                        self.clear_cooldown()
                         return True, "ok"
                     last_reason = (
                         "auth_unauthorized" if chk.status in (401, 403) else f"auth_{chk.status}"
@@ -432,6 +647,13 @@ class OwOVerifier:
         timeout = aiohttp.ClientTimeout(total=60)
         async with aiohttp.ClientSession(headers=self._headers(), timeout=timeout) as session:
             self._seed_cookie(session)
+            if not self.cookie:
+                cached = self._load_cookie()
+                if cached:
+                    self.cookie = cached
+                    self._used_cookie_cache = True
+                    self._seed_cookie(session)
+                    self._note("cached owobot cookie — OAuth skipped")
             if self.cookie:
                 logged_in = True
             else:
@@ -440,6 +662,15 @@ class OwOVerifier:
                 return {"ok": False, "reason": reason, "steps": self.steps}
 
             state = await self.get_state(session)
+            if not state and self._used_cookie_cache:
+                # Stale cached cookie: fall back to one real OAuth login.
+                self._note("cached cookie stale -> fresh login")
+                self._forget_cookie()
+                self.cookie = ""
+                logged_in, reason = await self._login(session)
+                if not logged_in:
+                    return {"ok": False, "reason": reason, "steps": self.steps}
+                state = await self.get_state(session)
             captcha = (state or {}).get("captcha") or {}
             uuid = str(captcha.get("uuid") or "") or None
             active = bool(captcha.get("active")) or bool(uuid)
