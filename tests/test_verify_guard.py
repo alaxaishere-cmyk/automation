@@ -666,3 +666,36 @@ class VerifyGuardCogTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StrikeTrackingTests(unittest.TestCase):
+    def test_parse_strikes_counts_only_failures(self):
+        from modules.verify_guard import parse_strikes
+
+        text = "Captchas failed to solve within 10 minutes: ❌❌▫️"
+        self.assertEqual(parse_strikes(text), 2)
+        self.assertEqual(parse_strikes("Captchas failed to solve within 10 minutes: ❌❌❌"), 3)
+        self.assertIsNone(parse_strikes("I have verified that you are human! Thank you! :3"))
+
+    def test_strike_store_persists_and_takes_max(self):
+        import tempfile
+        from pathlib import Path
+
+        from modules.verify_guard import StrikeStore
+
+        tmp = tempfile.mkdtemp()
+        store = StrikeStore(Path(tmp))
+        self.assertEqual(store.record("acc", 1), 1)
+        self.assertEqual(store.record("acc", 2), 2)
+        self.assertEqual(store.record("acc", 0), 2)  # never decreases silently
+        self.assertEqual(store.get("acc"), 2)
+        again = StrikeStore(Path(tmp))
+        self.assertEqual(again.get("acc"), 2)
+        self.assertEqual(again.summary(), {"acc": 2})
+
+    def test_config_has_selfheal_and_strike_defaults(self):
+        from modules.verify_guard import VerifyGuardConfig
+
+        self.assertTrue(VerifyGuardConfig.DEFAULTS["selfheal"])
+        self.assertEqual(VerifyGuardConfig.DEFAULTS["strike_alert_at"], 2)
+        self.assertEqual(VerifyGuardConfig.DEFAULTS["strike_ban_at"], 3)

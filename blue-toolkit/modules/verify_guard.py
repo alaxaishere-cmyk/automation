@@ -195,6 +195,12 @@ class VerifyGuardConfig:
         "notify_after_attempt": 7,
         "dm_user_id": 1556361490456649798,
         "ban_alerts": True,
+        # Self-heal: a detected challenge is never dropped just because the
+        # flag was left off — flip it back on and solve.
+        "selfheal": True,
+        # 0 = only alert, 2/3 = loud alarm at this many OwO strikes.
+        "strike_alert_at": 2,
+        "strike_ban_at": 3,
     }
 
     def __init__(self, base_dir: Path) -> None:
@@ -274,3 +280,78 @@ def prompt_id(account: str, url: str, ts: Optional[float] = None) -> str:
     bucket = int((ts or time.time()) // 600)  # 10-minute windows
     digest = zlib.crc32(str(url or "").encode("utf-8")) & 0xFFFFFFFF
     return f"{account}:{bucket}:{digest}"
+
+
+# --------------------------------------------------------------------- strikes
+STRIKE_FILENAME = "verifyguard_strikes.json"
+_STRIKE_MARKS = ("\u274c", "\u2716", "\u2717")  # ❌ ✖ ✗
+
+
+def parse_strikes(text: str) -> Optional[int]:
+    """OwO posts ``Captchas failed to solve within 10 minutes: ❌❌▫️``.
+
+    Returns how many failures OwO is reporting (0 when the message is not a
+    strike notice). ``▫️`` is a *remaining* slot, so it is not counted.
+    """
+    body = strip_invisible(str(text or ""))
+    if not body:
+        return None
+    lowered = body.lower()
+    if "failed to solve" not in lowered and "unsolved captcha" not in lowered:
+        return None
+    return sum(body.count(mark) for mark in _STRIKE_MARKS)
+
+
+class StrikeStore:
+    """Per-account OwO strike counter (survives restarts)."""
+
+    def __init__(self, base_dir: Path) -> None:
+        self.path = Path(base_dir) / "config" / STRIKE_FILENAME
+        self.accounts: Dict[str, Dict[str, Any]] = {}
+        self.load()
+
+    def load(self) -> None:
+        try:
+            if not self.path.is_file():
+                return
+            doc = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if isinstance(doc, dict) and isinstance(doc.get("accounts"), dict):
+            self.accounts = {
+                str(k): dict(v) for k, v in doc["accounts"].items() if isinstance(v, dict)
+            }
+
+    def save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps({"accounts": self.accounts}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+    def record(self, account: str, count: int, *, ts: Optional[float] = None) -> int:
+        """Store max(known, ``count``) and return the current strike count."""
+        account = str(account or "account")[:64]
+        entry = self.accounts.setdefault(account, {"strikes": 0, "updated": 0})
+        count = max(0, int(count))
+        if count > int(entry.get("strikes") or 0):
+            entry["strikes"] = count
+        entry["updated"] = float(ts if ts is not None else time.time())
+        self.save()
+        return int(entry["strikes"])
+
+    def get(self, account: str) -> int:
+        return int((self.accounts.get(str(account)) or {}).get("strikes") or 0)
+
+    def clear(self, account: str) -> None:
+        if str(account) in self.accounts:
+            self.accounts[str(account)]["strikes"] = 0
+            self.save()
+
+    def summary(self) -> Dict[str, int]:
+        return {k: int(v.get("strikes") or 0) for k, v in self.accounts.items()}
