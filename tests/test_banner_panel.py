@@ -31,8 +31,9 @@ class BannerRenderTests(unittest.TestCase):
         self.assertIn("abyss", THEMES)
         self.assertIn("banner", THEMES["abyss"])
 
-    def test_header_banner_carries_blueodes_brand(self):
-        self.assertEqual(banner_panel.PANEL_BRAND, "BLUEODES")
+    def test_header_banner_carries_nexcord_brand(self):
+        self.assertEqual(banner_panel.PANEL_BRAND, "NEXCORD")
+        self.assertEqual(banner_panel.PANEL_FOOTER, "NEXCORD DIGITAL SERVICE")
         for theme in THEMES:
             self.assertIn("banner", THEMES[theme], theme)
 

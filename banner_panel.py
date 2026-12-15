@@ -137,10 +137,11 @@ THEMES: Dict[str, Dict[str, Any]] = {
 
 DEFAULT_THEME = "abyss"
 
-# Brand shown inside the header banner. User-facing text is ``Blueodes``
-# (paths / service names stay as they are).
-PANEL_BRAND = (os.getenv("PANEL_BRAND") or "BLUEODES").strip().upper() or "BLUEODES"
-PANEL_SUBTITLE = "PRIVATE AUTOMATION NODE  ·  VERIFY GUARD"
+# Brand shown inside the header banner and the footer strip. The user-facing
+# name is ``NEXCORD`` (paths / service names stay as they are).
+PANEL_BRAND = (os.getenv("PANEL_BRAND") or "NEXCORD").strip().upper() or "NEXCORD"
+PANEL_SUBTITLE = "DIGITAL SERVICE  ·  PRIVATE AUTOMATION NODE"
+PANEL_FOOTER = f"{PANEL_BRAND} DIGITAL SERVICE"
 
 
 # --------------------------------------------------------------------- helpers
@@ -805,7 +806,7 @@ def render_banner_panel(
         for part in (
             f"NODE {node_id}" if node_id else "",
             f"BUILD {build}" if build else "",
-            PANEL_BRAND,
+            PANEL_FOOTER,
         )
         if part
     )
