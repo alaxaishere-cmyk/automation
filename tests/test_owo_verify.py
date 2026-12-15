@@ -691,9 +691,13 @@ class BackupHygieneTests(unittest.TestCase):
             (base / "data").mkdir(parents=True)
             (base / "data" / "owo_cookies.json").write_text("{}")
             (base / "data" / "owo_oauth_cooldown.json").write_text("{}")
+            (base / "data" / "verifyguard_pause.json").write_text("{}")
+            (base / "data" / "verify_seen.json").write_text("{}")
             (base / "data" / "verify_events.jsonl").write_text("")
             (base / "data" / "keep_me.json").write_text("{}")
             names = [name for name, _ in backup_manager._collect_backup_files(base)]
             self.assertNotIn("data/owo_cookies.json", names)
             self.assertNotIn("data/owo_oauth_cooldown.json", names)
+            self.assertNotIn("data/verifyguard_pause.json", names)
+            self.assertNotIn("data/verify_seen.json", names)
             self.assertIn("data/keep_me.json", names)

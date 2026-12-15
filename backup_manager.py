@@ -65,6 +65,10 @@ SENSITIVE_DATA_FILES = {
     "owo_cookies.json",
     "owo_oauth_cooldown.json",
     "owo_oauth.lock",
+    # Verify Guard runtime state: meaningless on another box and would restore
+    # stale "paused / already-notified" markers.
+    "verifyguard_pause.json",
+    "verify_seen.json",
 }
 
 
