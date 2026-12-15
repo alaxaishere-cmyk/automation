@@ -1,14 +1,17 @@
-"""Nexcord banner panel — simple, cute pink×blue dashboard.
+"""Blueodes banner panel — deep, rich pink×blue dashboard.
 
-Four big stats only (Accounts · API Credits · CPU · RAM) on a pastel aurora
-glass banner. Three themes: ``aurora`` (dark lilac), ``candy`` (light pastel),
-``neon`` (near-black). Rendered with PIL, no new dependencies, 2x supersampled.
+Four big stats only (Accounts · API Credits · CPU · RAM) under a dark header
+banner with a diagonal light streak. Four themes: ``abyss`` (deep navy, the
+default), ``aurora`` (dark lilac), ``candy`` (light pastel), ``neon``
+(near-black). Pink is an accent only (~10% of the pixels) — the base is navy.
+Rendered with PIL, no new dependencies, 2x supersampled.
 """
 
 from __future__ import annotations
 
 import hashlib
 import math
+import os
 import random
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -56,6 +59,8 @@ THEMES: Dict[str, Dict[str, Any]] = {
         "shadow": True,
         "label_alpha": 255,
         "frost": 0.72,
+        "banner": ((22, 18, 42), (34, 24, 62)),
+        "streak": 26,
     },
     "candy": {
         "bg": ((255, 246, 251), (238, 245, 255)),
@@ -76,6 +81,8 @@ THEMES: Dict[str, Dict[str, Any]] = {
         "shadow": True,
         "label_alpha": 255,
         "frost": 0.18,
+        "banner": ((255, 252, 255), (234, 243, 255)),
+        "streak": 34,
     },
     "neon": {
         "bg": ((5, 5, 16), (10, 8, 26)),
@@ -96,10 +103,44 @@ THEMES: Dict[str, Dict[str, Any]] = {
         "shadow": True,
         "label_alpha": 255,
         "frost": 0.62,
+        "banner": ((10, 10, 26), (20, 15, 46)),
+        "streak": 30,
+    },
+    # Deep navy node panel — the default. Pink only as a thin accent, cards sit
+    # solid on the background (frost ≈ 0.94) so nothing looks washed out.
+    "abyss": {
+        "bg": ((10, 16, 32), (13, 26, 51)),
+        "glows": [
+            (1130, 80, 420, (77, 163, 255, 74)),
+            (140, 480, 380, (255, 111, 181, 40)),
+            (640, 250, 460, (104, 124, 255, 42)),
+        ],
+        "card_fill": (17, 28, 49, 252),
+        "card_edge": (255, 255, 255, 20),
+        "border": ((255, 111, 181), (77, 163, 255)),
+        "border_alpha": 96,
+        "pink_num": ((255, 255, 255), (255, 200, 226)),
+        "blue_num": ((255, 255, 255), (170, 220, 255)),
+        "text": (236, 242, 255),
+        "muted": (158, 174, 204),
+        "sparkle": (198, 220, 255),
+        "sparkle_count": 6,
+        "track": (255, 255, 255, 24),
+        "shadow": True,
+        "shadow_fill": (3, 7, 18, 185),
+        "label_alpha": 245,
+        "frost": 0.96,
+        "banner": ((20, 31, 56), (33, 52, 92)),
+        "streak": 38,
     },
 }
 
-DEFAULT_THEME = "aurora"
+DEFAULT_THEME = "abyss"
+
+# Brand shown inside the header banner. User-facing text is ``Blueodes``
+# (paths / service names stay as they are).
+PANEL_BRAND = (os.getenv("PANEL_BRAND") or "BLUEODES").strip().upper() or "BLUEODES"
+PANEL_SUBTITLE = "PRIVATE AUTOMATION NODE  ·  VERIFY GUARD"
 
 
 # --------------------------------------------------------------------- helpers
@@ -214,7 +255,7 @@ def _glass_card(
         ImageDraw.Draw(shadow).rounded_rectangle(
             (30, 34, width + 30, height + 30),
             radius=radius,
-            fill=(6, 3, 14, 110),
+            fill=theme.get("shadow_fill", (6, 3, 14, 110)),
         )
         canvas.alpha_composite(
             shadow.filter(ImageFilter.GaussianBlur(18)), (x1 - 30, y1 - 26)
@@ -253,7 +294,9 @@ def _glass_card(
             width=border_width,
         )
         border = _diag_gradient(
-            (width, height), (*theme["border"][0], 255), (*theme["border"][1], 255)
+            (width, height),
+            (*theme["border"][0], int(theme.get("border_alpha", 255))),
+            (*theme["border"][1], int(theme.get("border_alpha", 255))),
         )
         border.putalpha(edge_alpha)
         canvas.alpha_composite(border, (x1, y1))
@@ -278,12 +321,175 @@ def _pill(
     canvas.alpha_composite(layer)
 
 
+def _rounded_gradient(
+    size: Tuple[int, int], top: RGBA, bottom: RGBA, radius: int
+) -> Image.Image:
+    """Vertical gradient clipped to a rounded rectangle (banner base)."""
+    grad = _linear_gradient(size, top, bottom)
+    grad.putalpha(_rounded_mask(size, radius))
+    return grad
+
+
+def _streak_overlay(
+    size: Tuple[int, int], alpha: int = 28, angle: float = 26.0
+) -> Image.Image:
+    """Soft diagonal light band — what makes the header banner look "rich"."""
+    width, height = size
+    big = int(math.hypot(width, height)) + 10
+    band = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(band)
+    peak = int(big * 0.30)
+    spread = max(1.0, big * 0.34)
+    for y in range(big):
+        fade = max(0.0, 1.0 - abs(y - peak) / spread) ** 2
+        if fade <= 0.0:
+            continue
+        draw.line([(0, y), (big, y)], fill=(255, 255, 255, int(alpha * fade)))
+    band = band.rotate(angle, resample=Image.BICUBIC)
+    left = (big - width) // 2
+    top = (big - height) // 2
+    return band.crop((left, top, left + width, top + height))
+
+
+def _header_banner(
+    canvas: Image.Image,
+    theme: Dict[str, Any],
+    box: Tuple[int, int, int, int],
+    title: str,
+    subtitle: str,
+    pill_label: Optional[str] = None,
+    pill_dot: Optional[RGBA] = None,
+    crest: str = "",
+    radius: int = 24,
+) -> None:
+    """Dark banner header: gradient panel, diagonal streak, brand + status pill."""
+    x1, y1, x2, y2 = box
+    width, height = max(1, x2 - x1), max(1, y2 - y1)
+
+    # depth: soft shadow so the banner lifts off the background
+    shadow = Image.new("RGBA", (width + 96, height + 96), (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).rounded_rectangle(
+        (48, 52, width + 48, height + 42),
+        radius=radius,
+        fill=theme.get("shadow_fill", (3, 7, 18, 170)),
+    )
+    canvas.alpha_composite(
+        shadow.filter(ImageFilter.GaussianBlur(24)), (x1 - 48, y1 - 42)
+    )
+
+    top, bottom = theme.get("banner") or theme["bg"]
+    panel = _rounded_gradient((width, height), (*top, 255), (*bottom, 255), radius)
+
+    streak = _streak_overlay((width, height), alpha=int(theme.get("streak", 26)))
+    streak.putalpha(
+        Image.composite(
+            streak.split()[3],
+            Image.new("L", (width, height), 0),
+            _rounded_mask((width, height), radius),
+        )
+    )
+    panel.alpha_composite(streak)
+
+    plate = ImageDraw.Draw(panel)
+    plate.line(
+        [(radius, 1), (width - radius, 1)], fill=(255, 255, 255, 34), width=1
+    )
+    plate.line(
+        [(radius, height - 2), (width - radius, height - 2)],
+        fill=(0, 0, 0, 80),
+        width=1,
+    )
+
+    outline = Image.new("L", (width, height), 0)
+    ImageDraw.Draw(outline).rounded_rectangle(
+        (0, 0, width - 1, height - 1), radius=radius, outline=255, width=1
+    )
+    edge = _diag_gradient(
+        (width, height),
+        (*theme["border"][0], int(theme.get("border_alpha", 150))),
+        (*theme["border"][1], int(theme.get("border_alpha", 150))),
+    )
+    edge.putalpha(outline)
+    panel.alpha_composite(edge)
+
+    canvas.alpha_composite(panel, (x1, y1))
+
+    draw = ImageDraw.Draw(canvas)
+    text_rgb = theme["text"]
+    muted = theme["muted"]
+
+    tx = x1 + 26
+    if crest:
+        crest_size = 48
+        crest_y = y1 + (height - crest_size) // 2
+        halo = Image.new("RGBA", (canvas.width, canvas.height), (0, 0, 0, 0))
+        ImageDraw.Draw(halo).ellipse(
+            (tx - 4, crest_y - 4, tx + crest_size + 4, crest_y + crest_size + 4),
+            fill=(*theme["border"][0], 80),
+        )
+        canvas.alpha_composite(halo.filter(ImageFilter.GaussianBlur(10)))
+        chip = _diag_gradient(
+            (crest_size, crest_size), (*theme["border"][1], 255), (*theme["border"][0], 255)
+        )
+        canvas.paste(chip, (tx, crest_y), _rounded_mask((crest_size, crest_size), 15))
+        letter_font = _font("bold", 22)
+        letter = crest[:1].upper()
+        letter_w = draw.textlength(letter, font=letter_font)
+        draw.text(
+            (tx + (crest_size - letter_w) / 2, crest_y + 12),
+            letter,
+            font=letter_font,
+            fill=(255, 255, 255, 248),
+        )
+        tx += crest_size + 18
+
+    f_title = _font("bold", 29)
+    f_sub = _font("bold", 9)
+    title_y = y1 + int(height * 0.22)
+    sub_y = y1 + int(height * 0.60)
+    title_w = _tracked(draw, (tx, title_y), title, f_title, (*text_rgb, 252), 2.2)
+    _tracked(draw, (tx + 2, sub_y), subtitle, f_sub, (*muted, 232), 0.9)
+
+    rule_w = max(96, int(min(title_w, 240)))
+    rule = _diag_gradient(
+        (rule_w, 3), (*theme["border"][0], 255), (*theme["border"][1], 255)
+    )
+    canvas.paste(rule, (tx + 2, y1 + height - 22))
+
+    if pill_label and pill_dot is not None:
+        f_pill = _font("bold", 12)
+        pill_w = int(_tracked_width(pill_label, f_pill, 1.6) + 62)
+        pill_h = 36
+        pbox = (
+            x2 - 26 - pill_w,
+            y1 + (height - pill_h) // 2,
+            x2 - 26,
+            y1 + (height + pill_h) // 2,
+        )
+        _pill(canvas, pbox, (255, 255, 255, 26), (*pill_dot, 150), pill_h // 2)
+        glow = Image.new("RGBA", (canvas.width, canvas.height), (0, 0, 0, 0))
+        ImageDraw.Draw(glow).ellipse(
+            (pbox[0] + 16, pbox[1] + 12, pbox[0] + 32, pbox[1] + 28),
+            fill=(*pill_dot, 130),
+        )
+        canvas.alpha_composite(glow.filter(ImageFilter.GaussianBlur(5)))
+        ImageDraw.Draw(canvas).ellipse(
+            (pbox[0] + 20, pbox[1] + 16, pbox[0] + 28, pbox[1] + 24),
+            fill=(*pill_dot, 255),
+        )
+        _tracked(
+            draw, (pbox[0] + 38, pbox[1] + 12), pill_label, f_pill, (*text_rgb, 245), 1.6
+        )
+
+
 def _bar(
     canvas: Image.Image,
     box: Tuple[int, int, int, int],
     ratio: float,
     theme: Dict[str, Any],
     pink: bool = True,
+    start: Optional[RGBA] = None,
+    end: Optional[RGBA] = None,
 ) -> None:
     x1, y1, x2, y2 = box
     ratio = max(0.02, min(1.0, float(ratio)))
@@ -291,7 +497,9 @@ def _bar(
     fill_x2 = int(x1 + (x2 - x1) * ratio)
     if fill_x2 - x1 < (y2 - y1):
         fill_x2 = x1 + (y2 - y1)
-    grad = _diag_gradient((fill_x2 - x1, y2 - y1), (*theme["border"][0], 255), (*theme["border"][1], 255))
+    start = start or (*theme["border"][0], 255)
+    end = end or (*theme["border"][1], 255)
+    grad = _diag_gradient((fill_x2 - x1, y2 - y1), start, end)
     mask = _rounded_mask((fill_x2 - x1, y2 - y1), (y2 - y1) // 2)
     canvas.paste(grad, (x1, y1), mask)
 
@@ -450,48 +658,25 @@ def render_banner_panel(
     conf = THEMES.get(str(theme or "").lower(), THEMES[DEFAULT_THEME])
 
     canvas = _background(conf)
-    _sparkles(canvas, conf, count=16 if conf is THEMES["candy"] else 14)
+    _sparkles(canvas, conf, count=int(conf.get("sparkle_count", 16 if conf is THEMES["candy"] else 14)))
     draw = ImageDraw.Draw(canvas)
 
-    # ── header ────────────────────────────────────────────────────────────────
-    f_brand = _font("bold", 27)
-    f_sub = _font("bold", 10)
-    f_pill = _font("bold", 12)
-
-    halo = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
-    ImageDraw.Draw(halo).ellipse((52, 34, 108, 90), fill=(*conf["border"][0], 90))
-    canvas.alpha_composite(halo.filter(ImageFilter.GaussianBlur(10)))
-    crest = _diag_gradient((56, 56), (*conf["border"][0], 255), (*conf["border"][1], 255))
-    canvas.paste(crest, (52, 34), _rounded_mask((56, 56), 18))
-    _draw_n = _font("bold", 26)
-    draw.text((70, 47), "N", font=_draw_n, fill=(255, 255, 255, 245))
-
-    _tracked(draw, (122, 40), "N E X C O R D", f_brand, (*conf["text"], 255), 0.5)
-    _tracked(
-        draw,
-        (124, 73),
-        "D I G I T A L   S E R V I C E   ·   P R I V A T E   N O D E",
-        f_sub,
-        (*conf["muted"], 235),
-        0.6,
-    )
-
-    # status pill (right)
+    # ── header banner ─────────────────────────────────────────────────────────
     if restarting:
         label, dot = "CYCLING", (251, 191, 36)
     elif running:
         label, dot = f"{accounts_active}/{accounts_total or accounts_active} ONLINE", (52, 211, 153)
     else:
         label, dot = "OFFLINE", (248, 113, 113)
-    pill_w = int(_tracked_width(label, f_pill, 1.6) + 62)
-    pill_box = (CANVAS_W - 56 - pill_w, 42, CANVAS_W - 56, 82)
-    _pill(canvas, pill_box, (255, 255, 255, 26), (*dot, 150), 20)
-    glow = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
-    ImageDraw.Draw(glow).ellipse((pill_box[0] + 16, 54, pill_box[0] + 32, 70), fill=(*dot, 120))
-    canvas.alpha_composite(glow.filter(ImageFilter.GaussianBlur(5)))
-    ImageDraw.Draw(canvas).ellipse((pill_box[0] + 20, 58, pill_box[0] + 28, 66), fill=(*dot, 255))
-    _tracked(
-        draw, (pill_box[0] + 38, 54), label, f_pill, (*conf["text"], 245), 1.6
+    _header_banner(
+        canvas,
+        conf,
+        (56, 22, CANVAS_W - 56, 136),
+        PANEL_BRAND,
+        PANEL_SUBTITLE,
+        label,
+        dot,
+        crest=PANEL_BRAND,
     )
 
     # ── stat cards ────────────────────────────────────────────────────────────
@@ -536,12 +721,12 @@ def render_banner_panel(
 
     margin, gap = 56, 20
     card_w = (CANVAS_W - margin * 2 - gap * 3) // 4
-    card_h = 250
-    top = 128
+    card_h = 244
+    top = 158
     for index, card in enumerate(cards):
         x1 = margin + index * (card_w + gap)
         box = (x1, top, x1 + card_w, top + card_h)
-        hot = card["ratio"] >= 0.85
+        hot = card["ratio"] >= 0.85 and card["icon"] in ("cpu", "ram")
         _glass_card(canvas, box, conf, radius=26, border_width=2)
 
         # icon chip
@@ -573,14 +758,26 @@ def render_banner_panel(
         draw.text((x1 + 22, top + 176), card["sub"], font=f_sub2, fill=(*conf["muted"], 240))
 
         bar_box = (x1 + 22, top + card_h - 34, x1 + card_w - 22, top + card_h - 26)
-        _bar(canvas, bar_box, card["ratio"], conf, pink=card["pink"])
+        _bar(
+            canvas,
+            bar_box,
+            card["ratio"],
+            conf,
+            pink=card["pink"],
+            start=(
+                (255, 111, 181, 255) if card["pink"] else (77, 163, 255, 255)
+            ),
+            end=(
+                (176, 124, 255, 255) if card["pink"] else (88, 225, 255, 255)
+            ),
+        )
         if hot:
             _pill(canvas, (bar_box[0], bar_box[1] - 1, bar_box[2], bar_box[3] + 1), (0, 0, 0, 0), (255, 108, 138, 220), 6)
 
     # ── footer strip ──────────────────────────────────────────────────────────
     f_foot = _font("bold", 12)
     f_foot_small = _font("bold", 10)
-    strip_top = 400
+    strip_top = 418
     strip_box = (margin, strip_top, CANVAS_W - margin, strip_top + 74)
     _glass_card(canvas, strip_box, conf, radius=22, border_width=1)
 
@@ -608,7 +805,7 @@ def render_banner_panel(
         for part in (
             f"NODE {node_id}" if node_id else "",
             f"BUILD {build}" if build else "",
-            "NEXCORD DIGITAL SERVICE",
+            PANEL_BRAND,
         )
         if part
     )
@@ -653,39 +850,30 @@ def render_uptime_card(
     """Render the `/uptime` card — one big session clock + supporting stats."""
     conf = THEMES.get(str(theme or "").lower(), THEMES[DEFAULT_THEME])
     canvas = _background(conf, UPTIME_H)
-    _sparkles(canvas, conf, count=12)
+    _sparkles(canvas, conf, count=int(conf.get("sparkle_count", 12)))
     draw = ImageDraw.Draw(canvas)
 
-    # header
-    f_brand = _font("bold", 22)
-    f_sub = _font("bold", 9)
-    f_pill = _font("bold", 12)
-    halo = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
-    ImageDraw.Draw(halo).ellipse((52, 30, 100, 78), fill=(*conf["border"][0], 90))
-    canvas.alpha_composite(halo.filter(ImageFilter.GaussianBlur(9)))
-    crest = _diag_gradient((48, 48), (*conf["border"][0], 255), (*conf["border"][1], 255))
-    canvas.paste(crest, (52, 30), _rounded_mask((48, 48), 16))
-    draw.text((66, 41), "N", font=_font("bold", 22), fill=(255, 255, 255, 245))
-    _tracked(draw, (116, 34), "N E X C O R D", f_brand, (*conf["text"], 255), 0.5)
-    _tracked(draw, (118, 62), "U P T I M E   ·   N O D E   S T A T U S", f_sub, (*conf["muted"], 235), 0.6)
-
+    # ── header banner ────────────────────────────────────────────────────────
     if restarting:
         label, dot = "CYCLING", (251, 191, 36)
     elif running:
         label, dot = "ONLINE", (52, 211, 153)
     else:
         label, dot = "OFFLINE", (248, 113, 113)
-    pill_w = int(_tracked_width(label, f_pill, 1.6) + 62)
-    pill_box = (CANVAS_W - 56 - pill_w, 36, CANVAS_W - 56, 74)
-    _pill(canvas, pill_box, (255, 255, 255, 26), (*dot, 150), 19)
-    glow = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
-    ImageDraw.Draw(glow).ellipse((pill_box[0] + 16, 47, pill_box[0] + 32, 63), fill=(*dot, 120))
-    canvas.alpha_composite(glow.filter(ImageFilter.GaussianBlur(5)))
-    ImageDraw.Draw(canvas).ellipse((pill_box[0] + 20, 51, pill_box[0] + 28, 59), fill=(*dot, 255))
-    _tracked(draw, (pill_box[0] + 38, 47), label, f_pill, (*conf["text"], 245), 1.6)
+    _header_banner(
+        canvas,
+        conf,
+        (56, 22, CANVAS_W - 56, 118),
+        PANEL_BRAND,
+        "UPTIME  ·  NODE STATUS",
+        label,
+        dot,
+        crest=PANEL_BRAND,
+        radius=22,
+    )
 
     # ── hero card: session clock ─────────────────────────────────────────────
-    hero = (56, 104, CANVAS_W - 56, 296)
+    hero = (56, 132, CANVAS_W - 56, 324)
     _glass_card(canvas, hero, conf, radius=28, border_width=2)
 
     parts = session_parts or {"days": "00", "hours": "00", "minutes": "00", "seconds": "00"}
@@ -704,7 +892,7 @@ def render_uptime_card(
         value_w = ImageDraw.Draw(Image.new("L", (4, 4))).textlength(value, font=f_big)
         _gradient_text(
             canvas,
-            (int(cx - value_w / 2), 132),
+            (int(cx - value_w / 2), 160),
             value,
             f_big,
             (*(conf["pink_num"][0] if index % 2 == 0 else conf["blue_num"][0]), 255),
@@ -713,7 +901,7 @@ def render_uptime_card(
         label_w = _tracked_width(unit, f_unit, 2.0)
         _tracked(
             draw,
-            (cx - label_w / 2, 206),
+            (cx - label_w / 2, 234),
             unit,
             f_unit,
             (*conf["muted"], 235),
@@ -722,14 +910,14 @@ def render_uptime_card(
         if index:
             divider_x = hero[0] + index * cell
             draw.line(
-                [(divider_x, 140), (divider_x, 200)], fill=(*conf["muted"], 55), width=1
+                [(divider_x, 168), (divider_x, 228)], fill=(*conf["muted"], 55), width=1
             )
 
     started_line = f"since {session_started_text}"
     started_w = _tracked_width(started_line.upper(), f_unit, 1.8)
     _tracked(
         draw,
-        ((hero[0] + hero[2]) / 2 - started_w / 2, 240),
+        ((hero[0] + hero[2]) / 2 - started_w / 2, 268),
         started_line.upper(),
         f_unit,
         (*conf["muted"], 200),
@@ -747,8 +935,8 @@ def render_uptime_card(
     gap = 20
     margin = 56
     card_w = (CANVAS_W - margin * 2 - gap * (len(metrics) - 1)) // len(metrics)
-    top = 316
-    card_h = 116
+    top = 344
+    card_h = 112
     for index, (label, value, colours) in enumerate(metrics):
         x1 = margin + index * (card_w + gap)
         box = (x1, top, x1 + card_w, top + card_h)
@@ -759,7 +947,7 @@ def render_uptime_card(
         )
 
     # ── 7-day dot bar ────────────────────────────────────────────────────────
-    strip_top = 446
+    strip_top = 474
     strip = (margin, strip_top, CANVAS_W - margin, strip_top + 76)
     _glass_card(canvas, strip, conf, radius=20, border_width=1)
     _tracked(draw, (strip[0] + 20, strip_top + 14), "LAST 7 DAYS", f_label, (*conf["muted"], 235), 1.8)
@@ -803,7 +991,7 @@ def render_uptime_card(
     meta_w = _tracked_width(meta, f_label, 1.4)
     _tracked(
         draw,
-        ((CANVAS_W - meta_w) / 2, UPTIME_H - 36),
+        ((CANVAS_W - meta_w) / 2, UPTIME_H - 20),
         meta,
         f_label,
         (*conf["muted"], 190),

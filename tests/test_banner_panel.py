@@ -22,9 +22,25 @@ class BannerRenderTests(unittest.TestCase):
             self.assertEqual(_size(png), (CANVAS_W, CANVAS_H), theme)
             self.assertGreater(len(png), 20_000, theme)
 
-    def test_unknown_theme_falls_back_to_aurora(self):
+    def test_unknown_theme_falls_back_to_default(self):
         png = render_banner_panel(theme="does-not-exist", **sample_stats())
         self.assertEqual(_size(png), (CANVAS_W, CANVAS_H))
+
+    def test_abyss_is_the_default_theme(self):
+        self.assertEqual(banner_panel.DEFAULT_THEME, "abyss")
+        self.assertIn("abyss", THEMES)
+        self.assertIn("banner", THEMES["abyss"])
+
+    def test_header_banner_carries_blueodes_brand(self):
+        self.assertEqual(banner_panel.PANEL_BRAND, "BLUEODES")
+        for theme in THEMES:
+            self.assertIn("banner", THEMES[theme], theme)
+
+    def test_uptime_card_uses_the_banner_header(self):
+        from banner_panel import UPTIME_H, render_uptime_card
+
+        png = render_uptime_card(theme="abyss", session_text="1h 02m 03s", uptime_pct=99.4)
+        self.assertEqual(_size(png), (CANVAS_W, UPTIME_H))
 
     def test_missing_psutil_values_do_not_crash(self):
         png = render_banner_panel(accounts_active=0, accounts_total=0)

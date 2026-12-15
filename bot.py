@@ -3166,9 +3166,9 @@ def register_commands(bot: VPSControllerBot) -> None:
 
     @bot.tree.command(
         name="theme",
-        description="Switch the dashboard theme (aurora · candy · neon · classic)",
+        description="Switch the dashboard theme (abyss · aurora · candy · neon · classic)",
     )
-    @app_commands.describe(name="aurora (pink×blue glass) · candy (light pastel) · neon · classic (old gold)")
+    @app_commands.describe(name="abyss (deep navy, default) · aurora · candy · neon · classic (old gold)")
     async def theme_cmd(
         interaction: discord.Interaction, name: Optional[str] = None
     ) -> None:
@@ -3179,7 +3179,7 @@ def register_commands(bot: VPSControllerBot) -> None:
             await interaction.response.send_message(
                 embed=build_toast_embed(
                     "Panel Theme",
-                    "Usage: `/theme aurora` · `/theme candy` · `/theme neon` · `/theme classic`",
+                    "Usage: `/theme abyss` · `/theme aurora` · `/theme candy` · `/theme neon` · `/theme classic`",
                     COLOR_STANDBY,
                 ),
                 ephemeral=True,
