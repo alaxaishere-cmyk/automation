@@ -577,6 +577,7 @@ class TestDiscordBotAndBentoRenderer(unittest.IsolatedAsyncioTestCase):
                             "vps_panel:restart",
                             "vps_panel:accounts",
                             "vps_panel:apikey",
+                            "vps_panel:cookie",
                         ],
                     )
 
