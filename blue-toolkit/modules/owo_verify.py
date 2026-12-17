@@ -84,6 +84,12 @@ PAYLOAD_KEYS = ("token", "captcha", "challenge", "id", "answer")
 OAUTH_COOLDOWN_FILE = "owo_oauth_cooldown.json"
 OAUTH_LOCK_FILE = "owo_oauth.lock"
 COOKIE_CACHE_FILE = "owo_cookies.json"
+# Operator decision from the panel (Accept/Reject on the expiry DM).
+#   auto  → cookie first, OAuth only when the cookie is missing/stale
+#   oauth → ignore the cached cookie, take the old OAuth route
+#   stop  → leave this account alone (grind paused by the operator)
+COOKIE_POLICY_FILE = "owo_cookie_policy.json"
+COOKIE_POLICY_MAX_AGE_SEC = 12 * 3600
 OAUTH_COOLDOWN_SEC = 240
 OAUTH_COOLDOWN_MAX = 1800
 COOKIE_MAX_AGE_SEC = 6 * 3600
@@ -269,6 +275,45 @@ class OwOVerifier:
                 path.unlink(missing_ok=True)
         except Exception:
             pass
+
+    # -- operator policy ------------------------------------------------------
+    def cookie_policy_mode(self) -> str:
+        """``auto`` | ``oauth`` | ``stop`` for this account (panel decision).
+
+        Stale decisions fall back to ``auto`` so a forgotten Accept/Reject can
+        never silence an account forever.
+        """
+        path = self._data_path(COOKIE_POLICY_FILE)
+        if path is None or not path.is_file():
+            return "auto"
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return "auto"
+        entry = payload.get(self._cache_key()) if isinstance(payload, dict) else None
+        if not isinstance(entry, dict):
+            return "auto"
+        mode = str(entry.get("mode") or "auto").lower()
+        if mode not in ("oauth", "stop"):
+            return "auto"
+        try:
+            set_at = float(entry.get("set_at") or 0)
+        except (TypeError, ValueError):
+            set_at = 0.0
+        if set_at and (time.time() - set_at) > COOKIE_POLICY_MAX_AGE_SEC:
+            return "auto"
+        return mode
+
+    def _apply_policy(self) -> str:
+        """Note the forced route once; returns the effective mode."""
+        mode = self.cookie_policy_mode()
+        if mode == "stop":
+            self._note("operator policy: grind paused (Reject)")
+        elif mode == "oauth":
+            self.cookie = ""
+            self._used_cookie_cache = False
+            self._note("operator policy: OAuth method forced (Accept)")
+        return mode
 
     # -- cookie cache ---------------------------------------------------------
     def _load_cookie(self) -> str:
@@ -670,15 +715,19 @@ class OwOVerifier:
         """
         if self.oauth_cooldown_remaining() > 0:
             return {"ok": False, "reason": "oauth_cooldown", "steps": self.steps}
+        mode = self._apply_policy()
+        if mode == "stop":
+            return {"ok": False, "reason": "user_stopped", "steps": self.steps}
+        force_oauth = mode == "oauth"
         timeout = aiohttp.ClientTimeout(total=45)
         async with aiohttp.ClientSession(headers=self._headers(), timeout=timeout) as session:
-            if not self.cookie:
+            if not self.cookie and not force_oauth:
                 cached = self._load_cookie()
                 if cached:
                     self.cookie = cached
                     self._used_cookie_cache = True
             self._seed_cookie(session)
-            if self.cookie:
+            if self.cookie and not force_oauth:
                 if await self.get_state(session):
                     return {"ok": True, "reason": "cached", "steps": self.steps}
                 self._forget_cookie()
@@ -724,17 +773,21 @@ class OwOVerifier:
         """
         if not self.token:
             return {"ok": False, "reason": "no_account_token", "steps": self.steps}
+        mode = self._apply_policy()
+        if mode == "stop":
+            return {"ok": False, "reason": "user_stopped", "steps": self.steps}
+        force_oauth = mode == "oauth"
         timeout = aiohttp.ClientTimeout(total=60)
         async with aiohttp.ClientSession(headers=self._headers(), timeout=timeout) as session:
             self._seed_cookie(session)
-            if not self.cookie:
+            if not self.cookie and not force_oauth:
                 cached = self._load_cookie()
                 if cached:
                     self.cookie = cached
                     self._used_cookie_cache = True
                     self._seed_cookie(session)
                     self._note("cached owobot cookie — OAuth skipped")
-            if self.cookie:
+            if self.cookie and not force_oauth:
                 logged_in = True
             else:
                 logged_in, reason = await self._login(session)

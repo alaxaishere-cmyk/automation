@@ -105,6 +105,13 @@ CAPTCHA_DM_POLL_SEC = 2.0
 CAPTCHA_DM_DEDUPE_SEC = 4.0
 CAPTCHA_DM_MAX_PER_BATCH = 6
 
+# ── Cookie expiry → Accept / Reject DM ──────────────────────────────────────
+# Guard/panel ke beech decision: data/owo_cookie_policy.json (owo_cookies.py).
+COOKIE_WATCH_SEC = 300          # har 5 min TTL check
+COOKIE_PROMPT_TTL_SEC = 1800    # 30 min bache to DM
+COOKIE_PROMPT_RESEND_SEC = 3 * 3600  # ek hi cookie ke liye reminder gap
+COOKIE_PROMPT_MAX_PER_CYCLE = 3      # ek baar mei itne se zyada DM nahi
+
 # Lines NeuraSelf / blue-toolkit print the instant a captcha is solved.
 IMAGE_SOLVE_RE = re.compile(
     # "Captcha solved: abcde" / "AI Solver Answer: abcde" (colon or dash required)
@@ -919,6 +926,17 @@ def owo_cookie_dir(bot: "VPSControllerBot") -> Path:
 def build_cookie_status_embed(bot: "VPSControllerBot") -> discord.Embed:
     base = owo_cookie_dir(bot)
     text, live = owo_cookies.status_text(base)
+    try:
+        decisions = owo_cookies.policy_summary(base)
+    except Exception:
+        decisions = []
+    if decisions:
+        marks = {"oauth": "🔁 OAuth forced", "stop": "⏸ paused"}
+        extra = "\n".join(
+            f"{marks.get(item['mode'], item['mode'])} — `{item['account']}`"
+            for item in decisions
+        )
+        text = f"{text}\n\n**Operator decisions**\n{extra}"
     return build_toast_embed(
         f"🍪 OwO Cookie Vault — {live} live",
         (
@@ -991,6 +1009,15 @@ class OwOCookieModal(discord.ui.Modal, title="OwO Cookie Vault — OAuth-free so
             return
 
         probe = result.get("probe") or {}
+        # Naya cookie = naya mauka: purana Accept/Reject decision + pause hata do.
+        try:
+            await asyncio.to_thread(owo_cookies.clear_policy, base, name)
+            await asyncio.to_thread(owo_cookies.resume_account, base, name)
+            state = await asyncio.to_thread(owo_cookies.load_prompt_state, base)
+            if state.pop(str(result.get("uid") or ""), None) is not None:
+                await asyncio.to_thread(owo_cookies.save_prompt_state, base, state)
+        except Exception as exc:
+            logger.debug("Cookie policy reset skipped: %s", exc)
         captcha_txt = "haan (bot isi cookie se solve karega)" if probe.get("captcha_active") else "nahi"
         lines = [
             f"Account: **{result.get('account')}** (`{result.get('uid')}`)",
@@ -1083,6 +1110,149 @@ class OwOCookieClearModal(discord.ui.Modal, title="OwO Cookie Vault — Clear on
             ),
             ephemeral=True,
         )
+
+
+class CookieExpiryPromptView(discord.ui.View):
+    """DM card: cookie expire ho rahi hai — grind chalu rakhein ya band?
+
+    Buttons are persistent (``timeout=None`` + account-scoped custom_id) so the
+    operator can still answer after a controller restart.
+    """
+
+    def __init__(self, bot: "VPSControllerBot", uid: str, account: str) -> None:
+        super().__init__(timeout=None)
+        self.bot = bot
+        self.uid = str(uid or "")
+        self.account = account or "?"
+        self.accept.custom_id = f"cookieexp:accept:{self.uid}"
+        self.reject.custom_id = f"cookieexp:stop:{self.uid}"
+        self.paste.custom_id = f"cookieexp:paste:{self.uid}"
+
+    async def _decide(self, interaction: discord.Interaction, mode: str) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        base = owo_cookie_dir(self.bot)
+        try:
+            result = await asyncio.to_thread(
+                owo_cookies.set_policy, base, self.account, mode, interaction.user.id
+            )
+        except Exception as exc:
+            logger.exception("Cookie policy write failed")
+            await interaction.followup.send(
+                embed=build_toast_embed("Decision Failed", f"Error: `{exc}`", COLOR_STOPPED),
+                ephemeral=True,
+            )
+            return
+        if not result.get("ok"):
+            await interaction.followup.send(
+                embed=build_toast_embed(
+                    "Decision Failed",
+                    str(result.get("error") or "unknown error"),
+                    COLOR_STOPPED,
+                ),
+                ephemeral=True,
+            )
+            return
+
+        # NeuraSelf ka apna per-account pause (grind commands band / wapas chalu).
+        try:
+            if mode == "stop":
+                await asyncio.to_thread(
+                    owo_cookies.pause_account,
+                    base,
+                    str(result.get("account") or self.account),
+                    24 * 3600,
+                    "operator: cookie expired",
+                )
+            else:
+                await asyncio.to_thread(
+                    owo_cookies.resume_account,
+                    base,
+                    str(result.get("account") or self.account),
+                )
+        except Exception as exc:
+            logger.debug("Grind pause toggle skipped: %s", exc)
+
+        if mode == "oauth":
+            title = "Grind Chalu ✅"
+            body = (
+                f"`{result.get('account')}` ab **purane OAuth method** se chalega.\n"
+                "Cookie use nahi hogi. Agar Discord 429 de to bot fleet cooldown "
+                "ke baad khud retry karega.\n\n"
+                "Permanent fix: 🍪 Cookie → naya `connect.sid` paste karo."
+            )
+            color = COLOR_ONLINE
+        else:
+            title = "Grind Band ⏸"
+            body = (
+                f"`{result.get('account')}` ka **grind pause** kar diya (24h).\n"
+                "Us account se koi OwO command nahi jayega, isliye 429 storm bhi nahi hogi.\n"
+                "Baaki accounts chalte rahenge.\n\n"
+                "Wapas chalu karna ho to 🍪 Cookie → naya cookie paste karo "
+                "(pause + decision khud clear ho jayenge)."
+            )
+            color = COLOR_STANDBY
+
+        # Card se buttons hata do — decision ho chuka hai.
+        try:
+            await interaction.message.edit(view=None)
+        except Exception:
+            pass
+        await interaction.followup.send(
+            embed=build_toast_embed(title, body, color), ephemeral=True
+        )
+
+    @discord.ui.button(label="✅  Accept — grind chalu", style=discord.ButtonStyle.success)
+    async def accept(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:  # noqa: D401
+        await self._decide(interaction, "oauth")
+
+    @discord.ui.button(label="⏸  Reject — band karo", style=discord.ButtonStyle.danger)
+    async def reject(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:  # noqa: D401
+        await self._decide(interaction, "stop")
+
+    @discord.ui.button(label="🔁  Naya cookie paste", style=discord.ButtonStyle.primary)
+    async def paste(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:  # noqa: D401
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.send_modal(OwOCookieModal(self.bot, self.account))
+
+
+def cookie_prompt_embed(row: Dict[str, Any]) -> discord.Embed:
+    """DM body for one expiring account."""
+    ttl = int(row.get("ttl") or 0)
+    state = str(row.get("state") or "")
+    if state == "none":
+        headline = (
+            f"`{row.get('name')}` ke liye **koi cookie save nahi hai** — "
+            "OAuth route 429 de raha hoga."
+        )
+        color = COLOR_STANDBY
+    elif ttl > 0:
+        headline = f"`{row.get('name')}` ki cookie **{owo_cookies.human_ttl(ttl)}** mei expire ho rahi hai."
+        color = COLOR_RESTARTING
+    else:
+        headline = f"`{row.get('name')}` ki cookie **expire ho gayi** — OAuth fallback chal raha hai."
+        color = COLOR_STOPPED
+    body = (
+        f"{headline}\n\n"
+        "**Grinding chalu rakhni hai?**\n"
+        "• ✅ **Accept** — purana OAuth method try karta rahe (429 aa sakta hai)\n"
+        "• ⏸ **Reject** — sirf is account ka grind band, baaki chalte rahenge\n"
+        "• 🔁 **Naya cookie** — 1 min mei permanent fix (sabse better)\n\n"
+        "Jawab na do to bot apne aap purane method se koshish karta rahega."
+    )
+    embed = discord.Embed(
+        title="🍪 Cookie Expiry Alert",
+        description=body,
+        color=color,
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.set_author(name="NEXCORD DIGITAL SERVICE", icon_url=NEXCORD_LOGO_URL)
+    embed.set_footer(
+        text=f"COOKIE WATCH · {row.get('uid') or '—'}", icon_url=NEXCORD_LOGO_URL
+    )
+    return embed
 
 
 class ControlPanelView(discord.ui.View):
@@ -2727,6 +2897,81 @@ class VPSControllerBot(commands.Bot):
         self._owo_feed_task = asyncio.create_task(self._owo_feed_loop())
         self._vguard_task = asyncio.create_task(self._verify_guard_loop())
         self._target_task = asyncio.create_task(self._target_watchdog_loop())
+        self._cookie_expiry_task = asyncio.create_task(self._cookie_expiry_loop())
+        self._restore_cookie_prompt_views()
+
+    def _restore_cookie_prompt_views(self) -> None:
+        """Restart ke baad bhi DM ke Accept/Reject buttons kaam karein."""
+        try:
+            base = owo_cookie_dir(self)
+            state = owo_cookies.load_prompt_state(base)
+            for uid, entry in state.items():
+                account = str((entry or {}).get("account") or "").strip()
+                if not account or (entry or {}).get("decision"):
+                    continue
+                self.add_view(CookieExpiryPromptView(self, uid, account))
+        except Exception as exc:
+            logger.debug("Cookie prompt view restore skipped: %s", exc)
+
+    async def _cookie_expiry_loop(self) -> None:
+        """Har 5 min: kaunsi cookie 30 min mei expire hogi → operator ko DM."""
+        await asyncio.sleep(45)
+        while not self.is_closed():
+            try:
+                sent = await self._check_cookie_expiry()
+                if sent:
+                    logger.info("Cookie expiry watch: %d DM(s) sent.", sent)
+            except Exception as exc:
+                logger.debug("Cookie expiry watch failed: %s", exc)
+            await asyncio.sleep(COOKIE_WATCH_SEC)
+
+    async def _check_cookie_expiry(self) -> int:
+        """Prompt for every expiring account that still needs a decision."""
+        base = owo_cookie_dir(self)
+        rows = await asyncio.to_thread(
+            owo_cookies.expiring_accounts, base, COOKIE_PROMPT_TTL_SEC
+        )
+        if not rows:
+            return 0
+        state = await asyncio.to_thread(owo_cookies.load_prompt_state, base)
+        now = time.time()
+        sent = 0
+        for row in rows:
+            uid = str(row.get("uid") or "")
+            entry = state.get(uid)
+            if not owo_cookies.needs_prompt(
+                entry, row.get("saved_at") or 0.0, now, COOKIE_PROMPT_RESEND_SEC
+            ):
+                continue
+            if sent >= COOKIE_PROMPT_MAX_PER_CYCLE:
+                break  # baaki agle cycle mei (DM wall se bacho)
+            if not await self._send_cookie_prompt(row):
+                continue
+            state[uid] = {
+                "account": row.get("name"),
+                "prompted_for": row.get("saved_at") or 0.0,
+                "last_at": now,
+                "count": int((entry or {}).get("count") or 0) + 1,
+            }
+            sent += 1
+        if sent:
+            await asyncio.to_thread(owo_cookies.save_prompt_state, base, state)
+        return sent
+
+    async def _send_cookie_prompt(self, row: Dict[str, Any]) -> bool:
+        """DM the operator the Accept/Reject card for one account."""
+        try:
+            target = self.get_user(self.vguard.dm_user_id)
+            if target is None:
+                target = await self.fetch_user(self.vguard.dm_user_id)
+            await target.send(
+                embed=cookie_prompt_embed(row),
+                view=CookieExpiryPromptView(self, str(row.get("uid") or ""), row.get("name") or "?"),
+            )
+            return True
+        except Exception as exc:
+            logger.warning("Cookie expiry DM failed: %s", exc)
+            return False
 
     async def _target_watchdog_loop(self) -> None:
         """Keep the cloud instance alive: agar process mar jaye to wapas uthao."""
