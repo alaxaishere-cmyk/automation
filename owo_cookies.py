@@ -342,3 +342,270 @@ def paste_and_probe(base_dir: Any, account: str, raw_cookie: str) -> Dict[str, A
     # Network hiccup: keep the cookie, the bot may still succeed later.
     result["warn"] = f"probe fail ({probe.get('error', 'unknown')}) — cookie save hai, bot try karega"
     return result
+
+
+# ------------------------------------------------------------------- policy
+# ``data/owo_cookie_policy.json`` is the hand-shake between the panel (this
+# module, controller side) and the guard inside NeuraSelf
+# (``modules/owo_verify.OwOVerifier``). One entry per Discord id:
+#
+#   {"<uid>": {"mode": "auto"|"oauth"|"stop", "set_at": ts, "account": "..."}}
+#
+#   auto  → normal behaviour (cookie first, OAuth only if it is missing)
+#   oauth → operator chose "grind chalu rakho" — skip the cached cookie and
+#           take the old OAuth route (Discord may still answer 429)
+#   stop  → operator chose "band karo" — the guard leaves this account alone
+#
+# ``stop``/``oauth`` expire after POLICY_MAX_AGE_SEC so a forgotten choice can
+# never silence an account forever.
+POLICY_FILENAME = "owo_cookie_policy.json"
+PROMPT_FILENAME = "cookie_prompts.json"
+POLICY_MODES = ("auto", "oauth", "stop")
+POLICY_MAX_AGE_SEC = 12 * 3600
+
+
+def policy_path(base_dir: Any) -> Path:
+    return Path(base_dir) / "data" / POLICY_FILENAME
+
+
+def prompt_state_path(base_dir: Any) -> Path:
+    return Path(base_dir) / "data" / PROMPT_FILENAME
+
+
+def _read_json_dict(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _write_json_dict(path: Path, doc: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)  # operator decisions — owner only
+    except Exception:
+        pass
+    tmp.replace(path)
+
+
+def load_policy(base_dir: Any) -> Dict[str, Any]:
+    return _read_json_dict(policy_path(base_dir))
+
+
+def save_policy(base_dir: Any, doc: Dict[str, Any]) -> None:
+    _write_json_dict(policy_path(base_dir), doc)
+
+
+def policy_for_uid(base_dir: Any, uid: str, now: Optional[float] = None) -> Dict[str, Any]:
+    """Effective policy for one account (stale choices fall back to ``auto``)."""
+    entry = load_policy(base_dir).get(str(uid or "").strip())
+    if not isinstance(entry, dict):
+        return {"mode": "auto", "set_at": 0.0, "account": ""}
+    mode = str(entry.get("mode") or "auto").lower()
+    if mode not in POLICY_MODES:
+        mode = "auto"
+    try:
+        set_at = float(entry.get("set_at") or 0)
+    except (TypeError, ValueError):
+        set_at = 0.0
+    stamp = time.time() if now is None else now
+    if mode != "auto" and set_at and (stamp - set_at) > POLICY_MAX_AGE_SEC:
+        mode = "auto"
+    return {
+        "mode": mode,
+        "set_at": set_at,
+        "account": str(entry.get("account") or ""),
+        "by": entry.get("by"),
+    }
+
+
+def set_policy(
+    base_dir: Any, account: str, mode: str, by: Any = None
+) -> Dict[str, Any]:
+    """Store the operator's Accept/Reject choice for one account."""
+    mode = str(mode or "").lower().strip()
+    if mode not in POLICY_MODES:
+        return {"ok": False, "error": f"mode '{mode}' invalid (auto|oauth|stop)"}
+    rows = load_accounts(base_dir)
+    row = find_account(rows, account)
+    if row is None:
+        return {"ok": False, "error": f"account '{account}' nahi mila"}
+    uid = account_uid(row)
+    name = account_name(row) or str(account)
+    if not uid:
+        return {"ok": False, "error": f"'{name}' ka Discord id nahi mila (token missing?)"}
+    doc = load_policy(base_dir)
+    if mode == "auto":
+        doc.pop(uid, None)
+    else:
+        doc[uid] = {
+            "mode": mode,
+            "set_at": time.time(),
+            "account": name,
+            "by": str(by or ""),
+        }
+    save_policy(base_dir, doc)
+    return {"ok": True, "uid": uid, "account": name, "mode": mode}
+
+
+def clear_policy(base_dir: Any, account: str) -> Dict[str, Any]:
+    """Forget the decision — called when a fresh cookie is pasted."""
+    rows = load_accounts(base_dir)
+    row = find_account(rows, account)
+    uid = account_uid(row) if row else str(account or "").strip()
+    doc = load_policy(base_dir)
+    if uid and uid in doc:
+        doc.pop(uid, None)
+        save_policy(base_dir, doc)
+        return {"ok": True, "uid": uid, "account": account_name(row) if row else uid}
+    return {"ok": False, "error": "koi policy set nahi thi"}
+
+
+def policy_summary(base_dir: Any) -> List[Dict[str, str]]:
+    """Only the accounts with a non-default choice (for the status card)."""
+    out: List[Dict[str, str]] = []
+    for uid in load_policy(base_dir):
+        state = policy_for_uid(base_dir, uid)
+        if state["mode"] == "auto":
+            continue
+        out.append({"uid": uid, "mode": state["mode"], "account": state["account"] or uid})
+    return out
+
+
+def expiring_accounts(
+    base_dir: Any, threshold_sec: int = 1800, include_missing: bool = True
+) -> List[Dict[str, Any]]:
+    """Accounts whose cached cookie expires within ``threshold_sec``.
+
+    Expired cookies are included (``state='expired'``) because the guard is
+    already falling back to OAuth for them. ``include_missing`` also reports
+    accounts with **no** cookie at all (``state='none'``) — those are the ones
+    that hit ``oauth_429`` and need a paste or an Accept/Reject decision.
+    Accounts the operator already decided about are skipped so nobody gets
+    nagged twice.
+    """
+    try:
+        threshold = max(0, int(threshold_sec))
+    except (TypeError, ValueError):
+        threshold = 1800
+    rows = load_accounts(base_dir)
+    cookies = load_cookies(base_dir)
+    out: List[Dict[str, Any]] = []
+    now = time.time()
+    for row in rows:
+        name = account_name(row) or "?"
+        uid = account_uid(row)
+        entry = cookies.get(uid) if uid else None
+        if not isinstance(entry, dict):
+            if not include_missing or not uid:
+                continue
+            if policy_for_uid(base_dir, uid, now=now)["mode"] != "auto":
+                continue
+            out.append(
+                {"name": name, "uid": uid, "ttl": 0, "saved_at": 0.0, "state": "none"}
+            )
+            continue
+        ttl = remaining_ttl(entry)
+        if ttl > threshold:
+            continue
+        if policy_for_uid(base_dir, uid, now=now)["mode"] != "auto":
+            continue
+        try:
+            saved_at = float(entry.get("saved_at") or 0)
+        except (TypeError, ValueError):
+            saved_at = 0.0
+        out.append(
+            {
+                "name": name,
+                "uid": uid,
+                "ttl": ttl,
+                "saved_at": saved_at,
+                "state": "live" if ttl > 0 else "expired",
+            }
+        )
+    out.sort(key=lambda item: item["ttl"])
+    return out
+
+
+# --------------------------------------------------------------- prompt state
+def load_prompt_state(base_dir: Any) -> Dict[str, Any]:
+    return _read_json_dict(prompt_state_path(base_dir))
+
+
+def save_prompt_state(base_dir: Any, doc: Dict[str, Any]) -> None:
+    _write_json_dict(prompt_state_path(base_dir), doc)
+
+
+def needs_prompt(
+    state_entry: Any,
+    cookie_saved_at: float,
+    now: float,
+    resend_sec: float = 3 * 3600,
+) -> bool:
+    """DM once per cookie generation, plus at most one reminder per window."""
+    if not isinstance(state_entry, dict):
+        return True
+    try:
+        prompted_for = float(state_entry.get("prompted_for") or 0)
+        last_at = float(state_entry.get("last_at") or 0)
+    except (TypeError, ValueError):
+        return True
+    try:
+        saved = float(cookie_saved_at or 0)
+    except (TypeError, ValueError):
+        saved = 0.0
+    if abs(prompted_for - saved) > 1.0:  # naya cookie → dobara poochho
+        return True
+    return (float(now) - last_at) >= max(0.0, float(resend_sec))
+
+
+# --------------------------------------------------------------- grind pause
+# ``data/verifyguard_pause.json`` is owned by NeuraSelf
+# (``modules.verify_guard.PauseStore``) and is keyed by *account name*, not uid.
+# Reject → pause that one account (grind commands stop, captcha solving still
+# runs, which is what lowers an OwO warning). Accept / naya cookie → resume.
+PAUSE_FILENAME = "verifyguard_pause.json"
+
+
+def pause_path(base_dir: Any) -> Path:
+    return Path(base_dir) / "data" / PAUSE_FILENAME
+
+
+def pause_account(
+    base_dir: Any,
+    account: str,
+    seconds: float = 24 * 3600,
+    reason: str = "operator: cookie expired",
+) -> Dict[str, Any]:
+    rows = load_accounts(base_dir)
+    row = find_account(rows, account)
+    name = account_name(row) if row else str(account or "").strip()
+    if not name:
+        return {"ok": False, "error": "account name nahi mila"}
+    doc = _read_json_dict(pause_path(base_dir))
+    now = time.time()
+    doc[name] = {
+        "until": now + max(60.0, float(seconds)),
+        "reason": str(reason)[:64],
+        "since": now,
+    }
+    _write_json_dict(pause_path(base_dir), doc)
+    return {"ok": True, "account": name, "until": doc[name]["until"]}
+
+
+def resume_account(base_dir: Any, account: str) -> Dict[str, Any]:
+    rows = load_accounts(base_dir)
+    row = find_account(rows, account)
+    name = account_name(row) if row else str(account or "").strip()
+    if not name:
+        return {"ok": False, "error": "account name nahi mila"}
+    doc = _read_json_dict(pause_path(base_dir))
+    removed = doc.pop(name, None) is not None
+    if removed:
+        _write_json_dict(pause_path(base_dir), doc)
+    return {"ok": True, "account": name, "resumed": removed}
