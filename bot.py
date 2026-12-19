@@ -55,6 +55,7 @@ from verify_guard_feed import (
     normalise_event,
 )
 import owo_cookies
+import server_joiner
 
 load_dotenv()
 
@@ -111,6 +112,9 @@ COOKIE_WATCH_SEC = 300          # har 5 min TTL check
 COOKIE_PROMPT_TTL_SEC = 1800    # 30 min bache to DM
 COOKIE_PROMPT_RESEND_SEC = 3 * 3600  # ek hi cookie ke liye reminder gap
 COOKIE_PROMPT_MAX_PER_CYCLE = 3      # ek baar mei itne se zyada DM nahi
+
+# ── Bulk server join (tokens + invite link) ─────────────────────────────────
+JOIN_DELAY_SEC = float(os.getenv("JOIN_DELAY_SEC", "15") or 15)  # per account gap
 
 # Lines NeuraSelf / blue-toolkit print the instant a captcha is solved.
 IMAGE_SOLVE_RE = re.compile(
@@ -417,6 +421,41 @@ def build_panel_embed(
     return embed
 
 
+def picks_for_join(bot: "VPSControllerBot", raw_tokens: str) -> List[Dict[str, str]]:
+    """Jo accounts abhi paste hue unhi ke (name, token) pairs — join ke liye."""
+    wanted = set(server_joiner.tokens_from_raw(raw_tokens))
+    if not wanted:
+        return []
+    picks: List[Dict[str, str]] = []
+    for acc in bot.accounts_mgr.load_accounts():
+        token = str(acc.get("token") or "")
+        if token in wanted and acc.get("enabled", True):
+            picks.append({"name": str(acc.get("name") or "acc"), "token": token})
+    return picks
+
+
+def enabled_join_picks(bot: "VPSControllerBot") -> List[Dict[str, str]]:
+    """Saare enabled accounts (panel ke 🔗 Join Server button ke liye)."""
+    picks: List[Dict[str, str]] = []
+    for acc in bot.accounts_mgr.load_accounts():
+        token = str(acc.get("token") or "")
+        if token and acc.get("enabled", True):
+            picks.append({"name": str(acc.get("name") or "acc"), "token": token})
+    return picks
+
+
+def build_join_report_embed(summary: Dict[str, Any]) -> discord.Embed:
+    counts = summary.get("counts") or {}
+    joined = counts.get(server_joiner.JOINED, 0) + counts.get(server_joiner.JOINED_VERIFY, 0)
+    trouble = [k for k in counts if k not in server_joiner.OK_STATES and counts[k]]
+    color = COLOR_ONLINE if joined and not trouble else (
+        COLOR_RESTARTING if joined else COLOR_STOPPED
+    )
+    return build_toast_embed(
+        "🔗 Bulk Join Report", server_joiner.summarize(summary), color
+    )
+
+
 async def _process_bulk_accounts_submission(
     bot: "VPSControllerBot",
     raw_tokens: str,
@@ -549,9 +588,17 @@ class AddAccountsModal(discord.ui.Modal, title="Nexcord Account Vault — Add ID
             required=False,
             max_length=20,
         )
+        self.invite_input = discord.ui.TextInput(
+            label="Server invite (optional — auto join)",
+            placeholder="https://discord.gg/abc123 (blank = join nahi)",
+            style=discord.TextStyle.short,
+            required=False,
+            max_length=200,
+        )
         self.add_item(self.tokens_input)
         self.add_item(self.channels_input)
         self.add_item(self.prefix_input)
+        self.add_item(self.invite_input)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if not await self.bot.ensure_authorized(interaction):
@@ -564,6 +611,13 @@ class AddAccountsModal(discord.ui.Modal, title="Nexcord Account Vault — Add ID
             default_channels_raw=self.channels_input.value or "",
             name_prefix=self.prefix_input.value or "acc",
         )
+        invite_raw = str(self.invite_input.value or "").strip()
+        if invite_raw:
+            picks = picks_for_join(self.bot, self.tokens_input.value or "")
+            if picks:
+                asyncio.create_task(
+                    self.bot.run_bulk_join(interaction, invite_raw, picks)
+                )
 
         if self.public_panel_message is not None:
             await self.bot.edit_message_with_dashboard(self.public_panel_message)
@@ -698,6 +752,36 @@ class RemoveAccountSelect(discord.ui.Select):
         await interaction.edit_original_response(embed=embed, view=new_view)
 
 
+class JoinServerModal(discord.ui.Modal, title="🔗 Bulk Join — Server Invite"):
+    """Saare enabled accounts ko ek invite se join karao."""
+
+    invite = discord.ui.TextInput(
+        label="Invite link / code",
+        placeholder="https://discord.gg/abc123 ya sirf abc123",
+        style=discord.TextStyle.short,
+        required=True,
+        max_length=200,
+    )
+
+    def __init__(self, bot: "VPSControllerBot") -> None:
+        super().__init__()
+        self.bot = bot
+        try:
+            total = len(enabled_join_picks(bot))
+            self.invite.placeholder = f"{total} enabled account(s) join honge"[:100]
+        except Exception:
+            pass
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        picks = await asyncio.to_thread(enabled_join_picks, self.bot)
+        asyncio.create_task(
+            self.bot.run_bulk_join(interaction, str(self.invite.value or ""), picks)
+        )
+
+
 class AccountVaultView(discord.ui.View):
     """
     Private Account / Token Manager for accounts.json.
@@ -748,6 +832,18 @@ class AccountVaultView(discord.ui.View):
         if not await self.bot.ensure_authorized(interaction):
             return
         await interaction.response.send_modal(AddAccountsModal(self.bot))
+
+    @discord.ui.button(
+        label="🔗  Join Server",
+        style=discord.ButtonStyle.primary,
+        row=0,
+    )
+    async def join_server_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.send_modal(JoinServerModal(self.bot))
 
     @discord.ui.button(
         label="📡  Set Channels",
@@ -2899,6 +2995,72 @@ class VPSControllerBot(commands.Bot):
         self._target_task = asyncio.create_task(self._target_watchdog_loop())
         self._cookie_expiry_task = asyncio.create_task(self._cookie_expiry_loop())
         self._restore_cookie_prompt_views()
+
+    async def run_bulk_join(
+        self,
+        interaction: discord.Interaction,
+        invite_raw: str,
+        picks: List[Dict[str, str]],
+    ) -> Dict[str, Any]:
+        """Tokens ko ek invite se join karao (15s gap) aur report bhejo."""
+        code = server_joiner.parse_invite(invite_raw)
+        if not code:
+            try:
+                await interaction.followup.send(
+                    embed=build_toast_embed(
+                        "Invite Invalid ⛔",
+                        f"`{str(invite_raw)[:80]}` samajh nahi aaya.\n"
+                        "Format: `https://discord.gg/abc123` ya sirf `abc123`",
+                        COLOR_STOPPED,
+                    ),
+                    ephemeral=True,
+                )
+            except Exception:
+                pass
+            return {"error": "invalid_invite"}
+
+        if not picks:
+            try:
+                await interaction.followup.send(
+                    embed=build_toast_embed(
+                        "Koi Account Nahi Mila",
+                        "Pehle 👤 Accounts se tokens add karo (enabled hone chahiye).",
+                        COLOR_STANDBY,
+                    ),
+                    ephemeral=True,
+                )
+            except Exception:
+                pass
+            return {"error": "no_accounts"}
+
+        minutes = max(1, int(len(picks) * JOIN_DELAY_SEC / 60))
+        try:
+            await interaction.followup.send(
+                embed=build_toast_embed(
+                    "🔗 Join Started",
+                    f"**{len(picks)}** account(s) → `discord.gg/{code}`\n"
+                    f"Gap: {int(JOIN_DELAY_SEC)}s per account (~{minutes} min)\n"
+                    "Result alag message mei aayega — panel band kar sakte ho.",
+                    COLOR_RESTARTING,
+                ),
+                ephemeral=True,
+            )
+        except Exception as exc:
+            logger.debug("Join start notice failed: %s", exc)
+
+        summary = await server_joiner.join_accounts(
+            code, picks, delay=JOIN_DELAY_SEC
+        )
+        try:
+            await interaction.followup.send(
+                embed=build_join_report_embed(summary), ephemeral=True
+            )
+        except Exception as exc:
+            logger.warning("Join report send failed: %s", exc)
+        logger.info(
+            "Bulk join %s finished: %s", code, summary.get("counts")
+        )
+        return summary
 
     def _restore_cookie_prompt_views(self) -> None:
         """Restart ke baad bhi DM ke Accept/Reject buttons kaam karein."""
