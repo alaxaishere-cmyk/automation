@@ -135,8 +135,17 @@ data/remote/<id>.res.json      engine writes {ok, accounts | results, moved_tota
 
 `action: "cash"` sends `owo cash` from every account; `action: "give"` sends
 `owo give <@target> <amount>` per planned step, then **clicks OwO's ✅ Confirm**
-(`bot.interactions.click_button`) because the 2026 flow asks for a confirmation
-before moving cowoncy. Each transfer is verified from OwO's reply (balance-delta
+because the 2026 flow asks for a confirmation before moving cowoncy. The prompt
+is a **Components V2** message (`container` → `text_display` + `action_row`), so
+`message.components` is empty and the button lives only in the raw payload: the
+cog listens on `on_socket_raw_receive`, parses it with `parse_v2_message`, and
+clicks through `bot.interactions.click_button_raw` (one retry after 1.2 s, then
+`click_button` / `button.click` fallbacks). If the socket event was missed
+(reconnect, late cog load) it refetches the channel's last 8 messages over HTTP
+(`http.logs_from`) and clicks the freshest prompt. Log lines
+`[REMOTE] give confirm (<uid>): clicked/raw [custom_id]`,
+`[REMOTE] confirm prompt fetched (<uid>) msg=…` and `confirm engine v2-raw-3`
+show which path ran. Each transfer is verified from OwO's reply (balance-delta
 fallback), with 8 s between accounts. Results are written back atomically, so
 a restart mid-run never leaves a half-written file.
 

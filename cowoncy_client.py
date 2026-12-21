@@ -591,9 +591,15 @@ def give_report_lines(summary: Dict[str, Any]) -> str:
             "confirm_failed",
         ):
             _failed += 1
-        detail = row.get("detail") or (
-            f"moved {format_amount(row.get('moved'))}" if row.get("moved") else ""
-        )
+        bits = []
+        if row.get("detail"):
+            bits.append(str(row["detail"]))
+        elif row.get("moved"):
+            bits.append(f"moved {format_amount(row.get('moved'))}")
+        # Confirm engine chala ya nahi — card par seedha dikhta hai.
+        if row.get("confirm"):
+            bits.append(f"confirm:{row['confirm']}")
+        detail = " · ".join(bits)
         lines.append(
             f"{icon} `{row.get('name')}` — {format_amount(row.get('amount'))}"
             + (f" ({detail})" if detail else "")

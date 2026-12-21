@@ -43,6 +43,21 @@ GIVE_PROMPT_HINTS = (
 PROMPT_CONFIRM_HINTS = ("confirm", "✅", "yes")
 PROMPT_CANCEL_HINTS = ("cancel", "❌", "no")
 
+# Component type numbers (Components V2 / legacy action rows).
+COMP_TYPE_NAMES = {
+    1: "action_row",
+    2: "button",
+    3: "select_menu",
+    9: "section",
+    10: "text_display",
+    11: "thumbnail",
+    12: "media_gallery",
+    13: "file",
+    14: "separator",
+    17: "container",
+    18: "label",
+}
+
 GIVE_DISABLED_PATTERNS = (
     "owo give is disabled",
     "gifts are disabled",
@@ -149,6 +164,82 @@ def find_confirm_button(components: Any) -> Dict[str, Any]:
                     "button": child,
                 }
     return {}
+
+
+def _comp_field(component: Any, field: str) -> Any:
+    if isinstance(component, dict):
+        return component.get(field)
+    return getattr(component, field, None)
+
+
+def comp_type(component: Any) -> Optional[int]:
+    """Component ka numeric ``type`` (dict ya object shape, dono)."""
+    value = _comp_field(component, "type")
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def comp_name(component: Any) -> str:
+    name = _comp_field(component, "name")
+    if isinstance(name, str) and name:
+        return name
+    return COMP_TYPE_NAMES.get(comp_type(component) or 0, "unknown")
+
+
+def find_confirm_button_v2(components: Any) -> Dict[str, Any]:
+    """Flat V2 component list (``parse_v2_message`` output) me se ✅ Confirm.
+
+    ``find_confirm_button`` sirf ActionRow (``row.children``) samajhta hai — OwO
+    ka naya prompt Components V2 ``container`` ke andar aata hai, jahan
+    ``message.components`` khali hota hai. Isliye raw gateway JSON se parse kiye
+    gaye flat components ke liye ye alag helper hai.
+    """
+    for comp in list(components or []):
+        if comp_type(comp) not in (None, 2):
+            continue  # sirf buttons
+        label = _label_of(comp)
+        custom_id = str(_comp_field(comp, "custom_id") or "")
+        low = f"{label} {custom_id}".lower()
+        if not low.strip():
+            continue
+        if any(hint in low for hint in PROMPT_CANCEL_HINTS):
+            continue
+        if any(hint in low for hint in PROMPT_CONFIRM_HINTS):
+            return {
+                "custom_id": custom_id,
+                "label": label or custom_id,
+                "button": comp,
+            }
+    return {}
+
+
+def v2_prompt_text(components: Any) -> str:
+    """V2 components ka poora visible text (prompt detect karne ke liye)."""
+    parts: List[str] = []
+    for comp in list(components or []):
+        for value in (
+            _comp_field(comp, "content"),
+            _comp_field(comp, "label"),
+        ):
+            if isinstance(value, str) and value.strip():
+                parts.append(value.strip())
+    return "\n".join(parts)
+
+
+def describe_components(components: Any, limit: int = 14) -> str:
+    """``"17:container | 10:text_display | 2:button(✅ Confirm#give_yes)"`` — logs."""
+    out: List[str] = []
+    for comp in list(components or [])[:limit]:
+        name = comp_name(comp)
+        label = _label_of(comp)
+        custom_id = str(_comp_field(comp, "custom_id") or "")
+        extra = label or custom_id
+        if label and custom_id:
+            extra = f"{label}#{custom_id}"
+        out.append(f"{comp_type(comp)}:{name}" + (f"({extra})" if extra else ""))
+    return " | ".join(out)
 
 
 def format_amount(value: Any) -> str:
