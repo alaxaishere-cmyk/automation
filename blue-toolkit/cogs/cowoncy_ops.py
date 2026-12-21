@@ -76,6 +76,8 @@ DEFAULT_OWO_ID = "408785106942164992"
 CONFIRM_ENGINE = "v2-raw-3"
 # Reply/report accuracy ka marker (give card me "via reply / via balance" dikhta hai).
 REPORT_ENGINE = "reply-poll-1"
+# Join context marker — panel ab engine ke asli give-channel ka guild use karta hai.
+JOIN_ENGINE = "info-1"
 
 try:
     from component_v2_neura import parse_v2_message
@@ -244,7 +246,7 @@ class CowoncyOps(commands.Cog):
             self.task = asyncio.create_task(self._poll_loop())
         self._log(
             f"[REMOTE] cowoncy ops ready (confirm engine {CONFIRM_ENGINE}, "
-            f"report {REPORT_ENGINE})"
+            f"report {REPORT_ENGINE}, join {JOIN_ENGINE})"
         )
 
     # ------------------------------------------------------------- poll loop
@@ -291,7 +293,39 @@ class CowoncyOps(commands.Cog):
             return await self._action_cash(request)
         if action == "give":
             return await self._action_give(request)
+        if action == "info":
+            return await self._action_info(request)
         return {"ok": False, "error": f"unknown action '{action}'"}
+
+    # ----------------------------------------------------------------- info
+    async def _action_info(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """Har account ka **asli give channel + guild** — panel isi server me
+        membership check aur invite karta hai (command wale server me nahi)."""
+        wanted = {str(uid) for uid in (request.get("uids") or [])}
+        rows = []
+        for client in _clients():
+            try:
+                uid = str(client.user.id)
+            except Exception:
+                continue
+            if wanted and uid not in wanted:
+                continue
+            channel = str(getattr(client, "channel_id", "") or "")
+            guild = ""
+            try:
+                chan = client.get_channel(int(channel)) if channel else None
+                guild = str(getattr(getattr(chan, "guild", None), "id", "") or "")
+            except Exception:
+                guild = ""
+            rows.append(
+                {
+                    "uid": uid,
+                    "name": str(getattr(client, "username", "") or uid),
+                    "channel_id": channel,
+                    "guild_id": guild,
+                }
+            )
+        return {"ok": True, "accounts": rows}
 
     # ----------------------------------------------------------------- cash
     async def _action_cash(self, request: Dict[str, Any]) -> Dict[str, Any]:
@@ -439,6 +473,17 @@ class CowoncyOps(commands.Cog):
                 )
             elif reply["state"] == "insufficient":
                 entry.update({"state": "insufficient", "detail": "OwO: not enough cowoncy"})
+            elif reply["state"] == "no_user":
+                entry.update(
+                    {
+                        "state": "no_user",
+                        "detail": (
+                            "OwO ko client nahi mila — wo us server me nahi hai "
+                            "jahan give chalti hai. Pehle 📨 Invite Client / token se "
+                            "join karwao, phir dobara."
+                        ),
+                    }
+                )
             elif reply["state"] == "refused":
                 entry.update({"state": "refused", "detail": "OwO ne give refuse kiya"})
             elif before is not None and after is not None and before != after:
@@ -647,14 +692,17 @@ class CowoncyOps(commands.Cog):
         return "clicked" if clicked else ("failed" if custom_id else "no_button")
 
     def _give_reply(self, uid: str, since: float) -> Dict[str, Any]:
-        """Us account ka latest ``owo give`` reply (prompt text ko chhod kar)."""
+        """Us account ka latest ``owo give`` reply (prompt text ko chhod kar).
+
+        Har text ``parse_give`` se guzarta hai — isliye ``cannot find that user``
+        jaisa jawab (jisme "give"/"cowoncy" word nahi hota) bhi pakda jata hai.
+        """
         for text in reversed(_owo_texts(uid, since)):
-            low = text.lower()
-            if not any(word in low for word in ("give", "gave", "cowoncy")):
-                continue
             if is_give_prompt(text):
                 continue  # "you are about to give..." — reply nahi hai
-            return parse_give(text)
+            parsed = parse_give(text)
+            if parsed["state"] != "unknown":
+                return parsed
         return {"state": "unknown", "amount": None}
 
     def _last_owo_text(self, uid: str, since: float) -> str:

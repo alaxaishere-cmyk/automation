@@ -154,11 +154,13 @@ Buttons: **➕ Add Unlimited Keys** (Captchaly) · **🔄 Refresh Balances** · 
 4. **Target auto-join** — target us server me hai kya? Nahi hai aur uska token Accounts me hai → bot usi channel me invite banata hai aur target ko **join karata hai**, 2s baad membership verify, phir transfer.
    - Membership check pehle **bot token** se, aur `403` (GUILD_MEMBERS intent off) par **engine account ke user token** se — isliye intent ki zaroorat nahi. Verify na ho paye to give block nahi hota (OwO khud batata hai).
    - Client ka token nahi hai → bot **invite link banata hai aur DM karta hai**, saath me card me link (1 hour valid) — client join kare, phir **✅ Execute**. **📨 Invite Client** button se kabhi bhi dobara invite bhej sakte ho.
+   - Membership check aur invite **usi server** me hote hain jahan engine `owo give` bhejta hai (engine se `action: "info"`), na ki us server me jahan `!give` type kiya — warna client galat server me join hota tha aur OwO `Cannot find that user` deta tha.
+   - Bot token ke saare REST calls me **`Authorization: Bot <token>`** prefix lagta hai (bina prefix Discord `401` deta hai). Bot us server me na ho / permission na ho to invite us **account ke user token** se banti hai.
    - **Create Invite** permission nahi hai → card me asli reason (permission/channel) + fix steps, koi transfer nahi hota.
 5. **OwO Confirm auto-click** — OwO ab `owo give` par "you are about to give cowoncy" prompt bhejta hai (✅ Confirm / ❌ Cancel). Prompt **Components V2** (`container`) me aata hai, jahan `message.components` khali hota hai — isliye engine **raw gateway JSON** (`on_socket_raw_receive` + `parse_v2_message`) se button nikal kar `click_button_raw` (interactions POST) se **khud ✅ Confirm click** karta hai, fail par ek retry (1.2s), phir success reply se verify. Card par har step ke saath `confirm:clicked/no_prompt/failed` dikhta hai; click fail ho to 🖐 `confirm_failed`. Transfer ka verify: OwO ka success reply **15s tak poll** hota hai, aur give ke baad us account se fresh `owo cash` bhi liya jata hai — isliye card par asli amount (`moved 100 · confirm:clicked · via reply|balance`) dikhta hai, `moved 0` nahi. Engine load hone par log me `confirm engine v2-raw-3, report reply-poll-1` aata hai — update apply hua ya nahi, isi se pata chalta hai.
-6. **Whitelist** — default sirf `GIVE_ALLOWED_IDS` wali IDs ko give allowed hai.
 6. **Gap** — har give ke beech 7–8s, taaki OwO rate-limit / farming flag na lage.
-7. **Verify + log** — har step ka balance delta check hota hai aur `data/give_log.jsonl` me record jata hai.
+7. **Verify + log** — har step OwO reply (15s poll) + fresh `owo cash` se verify hota hai aur `data/give_log.jsonl` me record jata hai.
+8. **Target** — koi bhi user allowed hai (client ho ya dost); command khud **admin-only** hai. OwO ko target na mile to card par 🚷 `no_user` aata hai: *"client us server me nahi hai — pehle 📨 Invite Client"*.
 
 `.env` knobs (optional):
 
@@ -166,7 +168,6 @@ Buttons: **➕ Add Unlimited Keys** (Captchaly) · **🔄 Refresh Balances** · 
 GIVE_RESERVE=1000
 GIVE_MAX_TOTAL=5000000
 GIVE_MIN=10
-GIVE_ALLOWED_IDS=1413976491439554631
 ```
 
 > ⚠️ Ek hi target ko bahut saare accounts se cowoncy bhejna OwO ki nazar me farming lagta hai. Chhote amounts, lambe gaps rakhein — ban ka risk aapke accounts par hai.

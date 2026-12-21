@@ -107,6 +107,7 @@ class FakeClient:
         cash_after_give=4900,
         cash_reply_ok=True,
         insufficient_after_give=False,
+        no_user_after_give=False,
     ):
         self.user = type("U", (), {"id": int(UID)})()
         self.username = "killer"
@@ -120,6 +121,7 @@ class FakeClient:
         self.cash_after_give = cash_after_give
         self.cash_reply_ok = cash_reply_ok
         self.insufficient_after_give = insufficient_after_give
+        self.no_user_after_give = no_user_after_give
         self._cog = None
         self._msg_seq = 0
         self._tasks = []
@@ -143,6 +145,9 @@ class FakeClient:
         elif self.insufficient_after_give:
             await asyncio.sleep(0.05)
             add_text("you don't have enough cowoncy to give that much!")
+        elif self.no_user_after_give:
+            await asyncio.sleep(0.05)
+            add_text("I cannot find that user!")
 
     async def _cash_flow(self):
         await asyncio.sleep(0.05)
@@ -270,6 +275,16 @@ class GiveReportTests(unittest.IsolatedAsyncioTestCase):
         client, cog = self.make(reply_after_give=False, cash_reply_ok=False)
         add_text(PROMPT_TEXT)
         self.assertEqual(cog._give_reply(UID, time.time() - 5)["state"], "unknown")
+
+    async def test_no_user_reply_tells_to_invite_first(self):
+        client, cog = self.make(
+            reply_after_give=False, no_user_after_give=True, cash_after_give=5000
+        )
+        result = await self.run_give(cog)
+        row = result["results"][0]
+        self.assertEqual(row["state"], "no_user")
+        self.assertIn("Invite Client", row["detail"])
+        self.assertEqual(result["moved_total"], 0)
 
     async def test_insufficient_reply_is_reported(self):
         client, cog = self.make(reply_after_give=False, insufficient_after_give=True)

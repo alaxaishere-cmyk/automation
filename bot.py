@@ -120,12 +120,6 @@ GIVE_MAX_TOTAL = int(os.getenv("GIVE_MAX_TOTAL", "5000000") or 5_000_000)
 GIVE_MIN = int(os.getenv("GIVE_MIN", "10") or 10)
 GIVE_TIMEOUT_SEC = int(os.getenv("GIVE_TIMEOUT_SEC", "600") or 600)
 STOCK_TIMEOUT_SEC = int(os.getenv("STOCK_TIMEOUT_SEC", "75") or 75)
-# Sirf in IDs ko give allowed hai (comma separated). Khaali = sab allowed.
-GIVE_ALLOWED_IDS = {
-    part.strip()
-    for part in str(os.getenv("GIVE_ALLOWED_IDS", "1413976491439554631")).split(",")
-    if part.strip()
-}
 
 # Lines NeuraSelf / blue-toolkit print the instant a captcha is solved.
 IMAGE_SOLVE_RE = re.compile(
@@ -1643,6 +1637,50 @@ class GiveConfirmView(discord.ui.View):
                     continue
         return guild_id, channel_id
 
+    async def _engine_give_context(self, base: Path) -> Tuple[str, str]:
+        """Engine ke asli give channel + guild (jahan ``owo give`` jayegi).
+
+        Panel bot kisi doosre server me ho sakta hai — membership check aur
+        invite hamesha usi server me hone chahiye jahan transfer hota hai.
+        """
+        steps = self.plan.get("steps") or []
+        uid = str((steps[0] or {}).get("uid") or "") if steps else ""
+        if not uid:
+            return "", ""
+        try:
+            rid = await asyncio.to_thread(
+                cowoncy_client.submit_request, base, {"action": "info", "uids": [uid]}
+            )
+            info = await self.bot.await_remote_result(base, rid, 15.0)
+        except Exception as exc:
+            logger.debug("Engine give-context lookup failed: %s", exc)
+            info = None
+        for row in (info or {}).get("accounts") or []:
+            if str(row.get("uid") or "") == uid:
+                return (
+                    str(row.get("guild_id") or ""),
+                    str(row.get("channel_id") or ""),
+                )
+        return "", ""
+
+    async def _link_context(
+        self, interaction: discord.Interaction, base: Path
+    ) -> Tuple[str, str, str]:
+        """``(guild_id, channel_id, note)`` — engine server ko priority."""
+        guild_id, channel_id = self._context_ids(interaction)
+        engine_guild, engine_channel = await self._engine_give_context(base)
+        note = ""
+        if engine_guild:
+            if engine_channel:
+                channel_id = engine_channel
+            if engine_guild != guild_id:
+                guild_id = engine_guild
+                note = (
+                    "ℹ️ Join/invite us server me hoga jahan `owo give` chalti hai "
+                    f"(guild `{engine_guild}`)."
+                )
+        return guild_id, channel_id, note
+
     @discord.ui.button(label="📨  Invite Client", style=discord.ButtonStyle.secondary)
     async def invite_client_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -1652,21 +1690,33 @@ class GiveConfirmView(discord.ui.View):
             return
         await interaction.response.defer()
         bot_token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
-        _, channel_id = self._context_ids(interaction)
-        if not bot_token or not channel_id:
+        base = cowoncy_dir(self.bot)
+        _, channel_id, ctx_note = await self._link_context(interaction, base)
+        user_tokens = [
+            str(acc.get("token") or "")
+            for acc in self.bot.accounts_mgr.load_accounts()
+            if str(acc.get("token") or "").strip()
+        ]
+        if not channel_id:
             await interaction.followup.send(
-                "Bot token / channel missing — command server ke text channel me chalao.",
+                "Channel missing — command server ke text channel me chalao.",
                 ephemeral=True,
             )
             return
-        share = await cowoncy_client.invite_for_share(bot_token, channel_id)
+        share = await cowoncy_client.invite_for_share(
+            bot_token, channel_id, user_tokens=user_tokens
+        )
         link = str(share.get("link") or "")
         if not link:
             await interaction.followup.send(
                 embed=build_toast_embed(
                     "Invite Nahi Ban Payi",
-                    f"{cowoncy_client.invite_error_text(share.get('reason'))}\n"
-                    "Channel → Permissions → **NEXCORD** → **Create Invite** ON karo.",
+                    f"{cowoncy_client.invite_error_text(share.get('reason'))}"
+                    + (
+                        ""
+                        if str(share.get("reason") or "").startswith("http_")
+                        else "\nChannel → Permissions → **NEXCORD** → **Create Invite** ON karo."
+                    ),
                     COLOR_STOPPED,
                 ),
                 ephemeral=True,
@@ -1681,7 +1731,8 @@ class GiveConfirmView(discord.ui.View):
         await interaction.followup.send(
             embed=build_toast_embed(
                 "Invite Ready",
-                f"{link}\n{dm_line}\n\nClient join kare, phir **✅ Execute** dabao.",
+                f"{link}\n{dm_line}\n\nClient join kare, phir **✅ Execute** dabao."
+                + (f"\n{ctx_note}" if ctx_note else ""),
                 COLOR_ONLINE,
             ),
             ephemeral=True,
@@ -1696,8 +1747,8 @@ class GiveConfirmView(discord.ui.View):
         accounts = self.bot.accounts_mgr.load_accounts()
         bot_token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
 
-        # Jis server me command chali wahi target server hai.
-        guild_id, channel_id = self._context_ids(interaction)
+        # Server wahi lo jahan engine `owo give` bhejta hai (command wala nahi).
+        guild_id, channel_id, ctx_note = await self._link_context(interaction, base)
 
         # 1) Target server me hai? Nahi to pehle join karao (token ho to).
         join_note = ""
@@ -1754,11 +1805,15 @@ class GiveConfirmView(discord.ui.View):
                         "⚠️ Join call hua par membership confirm nahi hui — target ko "
                         "manually join karao, phir dobara `!give`."
                     )
+            if ctx_note:
+                join_note = f"{join_note}\n{ctx_note}" if join_note else ctx_note
         else:
             reason = str(join.get("reason") or "")
             extra = ""
             if reason in ("no_token", "invite_failed", "forbidden", "not_found"):
-                share = await cowoncy_client.invite_for_share(bot_token, channel_id)
+                share = await cowoncy_client.invite_for_share(
+                    bot_token, channel_id, user_tokens=user_tokens
+                )
                 link = str(share.get("link") or "")
                 if link:
                     dm = await cowoncy_client.dm_invite(bot_token, self.target_uid, link)
@@ -1769,10 +1824,13 @@ class GiveConfirmView(discord.ui.View):
                     }.get(dm, "")
                     extra = f"\n\n**Invite link (1 hour valid):**\n{link}\n{dm_line}"
                 else:
-                    extra = (
-                        f"\n\n{cowoncy_client.invite_error_text(share.get('reason'))}"
-                        "\nChannel → Permissions → **NEXCORD** → **Create Invite** ON karo."
+                    reason_text = cowoncy_client.invite_error_text(share.get("reason"))
+                    perm_hint = (
+                        ""
+                        if str(share.get("reason") or "").startswith("http_")
+                        else "\nChannel → Permissions → **NEXCORD** → **Create Invite** ON karo."
                     )
+                    extra = f"\n\n{reason_text}{perm_hint}"
                 if reason == "no_token":
                     extra += (
                         "\n\nPermanent fix: us client ka token 👤 **Accounts** me add karo — "
@@ -3969,17 +4027,6 @@ def register_commands(bot: VPSControllerBot) -> None:
                 embed=build_toast_embed(
                     "Target Samajh Nahi Aaya",
                     "Use: `!give 500000 @user` ya `!give 500000 1413976491439554631`",
-                    COLOR_STOPPED,
-                )
-            )
-            return
-        if GIVE_ALLOWED_IDS and target_uid not in GIVE_ALLOWED_IDS:
-            await ctx.send(
-                embed=build_toast_embed(
-                    "Target Allowed Nahi Hai 🔒",
-                    f"Sirf in IDs ko give allowed hai: "
-                    f"{', '.join(f'`{one}`' for one in sorted(GIVE_ALLOWED_IDS))}\n"
-                    "Badalna ho to `.env` me `GIVE_ALLOWED_IDS=id1,id2` set karo.",
                     COLOR_STOPPED,
                 )
             )

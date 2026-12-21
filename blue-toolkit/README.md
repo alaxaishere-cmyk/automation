@@ -133,7 +133,9 @@ data/remote/<id>.claimed       this cog takes it
 data/remote/<id>.res.json      engine writes {ok, accounts | results, moved_total}
 ```
 
-`action: "cash"` sends `owo cash` from every account; `action: "give"` sends
+`action: "info"` returns each account's real give `channel_id` + `guild_id`
+(the panel then runs membership check / invite in *that* server, not in the
+server where `!give` was typed); `action: "cash"` sends `owo cash` from every account; `action: "give"` sends
 `owo give <@target> <amount>` per planned step, then **clicks OwO's ✅ Confirm**
 because the 2026 flow asks for a confirmation before moving cowoncy. The prompt
 is a **Components V2** message (`container` → `text_display` + `action_row`), so
@@ -145,7 +147,9 @@ clicks through `bot.interactions.click_button_raw` (one retry after 1.2 s, then
 (`http.logs_from`) and clicks the freshest prompt. Log lines
 `[REMOTE] give confirm (<uid>): clicked/raw [custom_id]`,
 `[REMOTE] confirm prompt fetched (<uid>) msg=…` and `confirm engine v2-raw-3`
-show which path ran. After the click the success reply is polled for up to
+show which path ran. When OwO answers *"cannot find that user"* the step is
+reported as `no_user` (card 🚷) instead of a generic refusal — that means the
+client is not in the server where `owo give` runs. After the click the success reply is polled for up to
 15 s (`GIVE_REPLY_WAIT`), and the account is asked for a fresh `owo cash` so
 `state.account_stats.current_cash` is not stale — that is why the give card shows
 the real amount (`moved 100 · confirm:clicked · via reply|balance`) instead of
