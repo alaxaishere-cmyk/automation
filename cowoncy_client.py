@@ -599,6 +599,9 @@ def give_report_lines(summary: Dict[str, Any]) -> str:
         # Confirm engine chala ya nahi — card par seedha dikhta hai.
         if row.get("confirm"):
             bits.append(f"confirm:{row['confirm']}")
+        # Transfer kaise verify hua: OwO reply se ya fresh balance delta se.
+        if row.get("verified"):
+            bits.append(f"via {row['verified']}")
         detail = " · ".join(bits)
         lines.append(
             f"{icon} `{row.get('name')}` — {format_amount(row.get('amount'))}"
