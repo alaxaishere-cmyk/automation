@@ -177,6 +177,27 @@ class TestMisc(unittest.TestCase):
         self.assertIn("⚠️", text)
         self.assertIn("1,500", text)
 
+    def test_report_shows_confirm_state(self):
+        text = cc.give_report_lines(
+            {
+                "target": TARGET,
+                "moved_total": 500,
+                "results": [
+                    {
+                        "name": "a",
+                        "state": "ok",
+                        "amount": 500,
+                        "moved": 500,
+                        "confirm": "clicked",
+                    },
+                    {"name": "b", "state": "confirm_failed", "amount": 100, "confirm": "failed"},
+                ],
+            }
+        )
+        self.assertIn("confirm:clicked", text)
+        self.assertIn("confirm:failed", text)
+        self.assertIn("🖐", text)
+
 
 class TestEnsureMember(unittest.IsolatedAsyncioTestCase):
     """`!give` ka auto-join: pehle server me, phir transfer."""
