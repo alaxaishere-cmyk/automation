@@ -1,0 +1,371 @@
+"""Captcha provider management (panel side).
+
+Do do cheezein sambhalta hai — bilkul additive:
+
+1. **YesCaptcha key vault** — ``<engine>/.nexcord_yescaptcha_pool.json``
+   (Captchaly ka pool pehle se ``.nexcord_captchaly_pool.json`` me hai; usse
+   chhua nahi jata).
+2. **Provider settings** — ``config/settings.json`` ke andar
+   ``security.captcha_solver`` me sirf teen naye field likhe jate hain:
+   ``provider_order``, ``min_credits`` aur ``yescaptcha_api_keys``.
+   Baaki saara settings file jaisa hai waisa hi rehta hai.
+
+Engine inhi fields ko padhta hai (``modules/captcha_gate.py``), isliye panel
+badalne par engine restart ki zaroorat nahi — web_solver settings ka mtime
+dekhkar khud reload kar leta hai.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+PROVIDERS = ("captchaly", "yescaptcha")
+DEFAULT_ORDER = ["captchaly", "yescaptcha"]
+DEFAULT_MIN_CREDITS = 2
+SOLVE_COST = {"captchaly": 0.10, "yescaptcha": 30.0}
+YESCOPTCHA_POOL_FILENAME = ".nexcord_yescaptcha_pool.json"
+YESCOPTCHA_BALANCE_URL = "https://api.yescaptcha.com/getBalance"
+PAUSE_FILE = ("data", "captcha_pause.json")
+
+
+# --------------------------------------------------------------------- paths
+def engine_dir(base_dir: Any) -> Path:
+    return Path(base_dir)
+
+
+def settings_path(base_dir: Any) -> Path:
+    return engine_dir(base_dir) / "config" / "settings.json"
+
+
+def yescaptcha_pool_path(base_dir: Any) -> Path:
+    return engine_dir(base_dir) / YESCOPTCHA_POOL_FILENAME
+
+
+def pause_path(base_dir: Any) -> Path:
+    return engine_dir(base_dir).joinpath(*PAUSE_FILE)
+
+
+def _read_json(path: Path) -> Dict[str, Any]:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _atomic_write(path: Path, doc: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(doc, indent=4), encoding="utf-8")
+    tmp.replace(path)
+
+
+# ------------------------------------------------------------------ settings
+def solver_settings(base_dir: Any) -> Dict[str, Any]:
+    cfg = _read_json(settings_path(base_dir))
+    security = cfg.get("security")
+    if not isinstance(security, dict):
+        return {}
+    solver = security.get("captcha_solver")
+    return solver if isinstance(solver, dict) else {}
+
+
+def update_solver_settings(base_dir: Any, patch: Dict[str, Any]) -> bool:
+    """Sirf diye gaye fields update karta hai; baaki file as-is rehti hai."""
+    path = settings_path(base_dir)
+    cfg = _read_json(path)
+    if not cfg:
+        return False
+    security = cfg.setdefault("security", {})
+    if not isinstance(security, dict):
+        security = {}
+        cfg["security"] = security
+    solver = security.setdefault("captcha_solver", {})
+    if not isinstance(solver, dict):
+        solver = {}
+        security["captcha_solver"] = solver
+    changed = False
+    for key, value in patch.items():
+        if solver.get(key) != value:
+            solver[key] = value
+            changed = True
+    if changed:
+        _atomic_write(path, cfg)
+    return changed
+
+
+def provider_order(base_dir: Any) -> List[str]:
+    raw = solver_settings(base_dir).get("provider_order")
+    return normalize_order(raw)
+
+
+def normalize_order(raw: Any) -> List[str]:
+    if isinstance(raw, str):
+        items: Sequence[str] = raw.replace(";", ",").replace(" ", ",").split(",")
+    elif isinstance(raw, (list, tuple)):
+        items = [str(item) for item in raw]
+    else:
+        items = []
+    order: List[str] = []
+    for item in items:
+        name = str(item or "").strip().lower()
+        if name in PROVIDERS and name not in order:
+            order.append(name)
+    for name in DEFAULT_ORDER:
+        if name not in order:
+            order.append(name)
+    return order
+
+
+def set_provider_order(base_dir: Any, order: Sequence[str]) -> List[str]:
+    clean = normalize_order(list(order))
+    update_solver_settings(base_dir, {"provider_order": clean})
+    return clean
+
+
+def flip_order(base_dir: Any) -> List[str]:
+    current = provider_order(base_dir)
+    return set_provider_order(base_dir, list(reversed(current)))
+
+
+def min_credits(base_dir: Any) -> int:
+    raw = solver_settings(base_dir).get("min_credits")
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_MIN_CREDITS
+
+
+def set_min_credits(base_dir: Any, value: int) -> int:
+    clean = max(0, min(10, int(value)))
+    update_solver_settings(base_dir, {"min_credits": clean})
+    return clean
+
+
+def cycle_min_credits(base_dir: Any, options: Sequence[int] = (1, 2, 3)) -> int:
+    current = min_credits(base_dir)
+    options = list(options) or [DEFAULT_MIN_CREDITS]
+    nxt = options[(options.index(current) + 1) % len(options)] if current in options else options[0]
+    return set_min_credits(base_dir, nxt)
+
+
+# ------------------------------------------------------------------ yescaptcha
+def load_yescaptcha_entries(base_dir: Any) -> List[Dict[str, Any]]:
+    doc = _read_json(yescaptcha_pool_path(base_dir))
+    raw = doc.get("keys") if isinstance(doc.get("keys"), list) else doc.get("pool")
+    entries: List[Dict[str, Any]] = []
+    for item in raw or []:
+        if isinstance(item, str):
+            key, balance, status = item.strip(), None, "ready"
+        elif isinstance(item, dict):
+            key = str(item.get("key") or "").strip()
+            balance = item.get("balance")
+            status = str(item.get("status") or "ready")
+            try:
+                balance = None if balance is None else float(balance)
+            except (TypeError, ValueError):
+                balance = None
+        else:
+            continue
+        if not key:
+            continue
+        entries.append(
+            {
+                "key": key,
+                "balance": balance,
+                "status": status,
+                "last_checked": float((item.get("last_checked") if isinstance(item, dict) else 0) or 0),
+            }
+        )
+    return entries
+
+
+def yescaptcha_keys(base_dir: Any) -> List[str]:
+    return [entry["key"] for entry in load_yescaptcha_entries(base_dir)]
+
+
+def save_yescaptcha_entries(base_dir: Any, entries: Sequence[Dict[str, Any]]) -> None:
+    doc = {
+        "provider": "yescaptcha",
+        "updated_at": time.time(),
+        "keys": [
+            {
+                "key": entry["key"],
+                "balance": entry.get("balance"),
+                "status": entry.get("status", "ready"),
+                "last_checked": entry.get("last_checked", 0),
+            }
+            for entry in entries
+        ],
+    }
+    _atomic_write(yescaptcha_pool_path(base_dir), doc)
+    _sync_yescaptcha_settings(base_dir, entries)
+
+
+def _sync_yescaptcha_settings(base_dir: Any, entries: Sequence[Dict[str, Any]]) -> None:
+    """Engine ke liye ``yescaptcha_api_key`` + ``yescaptcha_api_keys`` sync."""
+    ready = [e["key"] for e in entries if str(e.get("status") or "ready") != "exhausted"]
+    keys = ready or [e["key"] for e in entries]
+    update_solver_settings(
+        base_dir,
+        {
+            "yescaptcha_api_keys": keys,
+            "yescaptcha_api_key": keys[0] if keys else "",
+        },
+    )
+
+
+def add_yescaptcha_keys(
+    base_dir: Any,
+    keys: Sequence[str],
+    balances: Optional[Sequence[Optional[float]]] = None,
+) -> List[Dict[str, Any]]:
+    """Naye keys add karo (duplicate skip), balances optional."""
+    existing = load_yescaptcha_entries(base_dir)
+    seen = {entry["key"] for entry in existing}
+    for index, raw in enumerate(keys):
+        key = str(raw or "").strip()
+        if not key or key in seen:
+            continue
+        balance = None
+        if balances is not None and index < len(balances):
+            balance = balances[index]
+        existing.append(
+            {
+                "key": key,
+                "balance": balance,
+                "status": "ready" if (balance is None or float(balance) > 0) else "exhausted",
+                "last_checked": time.time(),
+            }
+        )
+        seen.add(key)
+    save_yescaptcha_entries(base_dir, existing)
+    return existing
+
+
+def update_yescaptcha_balances(base_dir: Any, balances: Dict[str, Optional[float]]) -> List[Dict[str, Any]]:
+    entries = load_yescaptcha_entries(base_dir)
+    for entry in entries:
+        if entry["key"] in balances:
+            entry["balance"] = balances[entry["key"]]
+            entry["last_checked"] = time.time()
+            if entry["balance"] is None:
+                # Network/unknown — status ko waisa hi rehne do
+                continue
+            entry["status"] = "exhausted" if float(entry["balance"]) <= 0 else "ready"
+    save_yescaptcha_entries(base_dir, entries)
+    return entries
+
+
+async def check_yescaptcha_balance(api_key: str, timeout_sec: float = 10.0) -> Optional[float]:
+    """YesCaptcha ``getBalance`` — error par ``None`` (unknown), crash nahi."""
+    key = str(api_key or "").strip()
+    if not key:
+        return None
+    try:
+        import aiohttp
+
+        timeout = aiohttp.ClientTimeout(total=timeout_sec)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                YESCOPTCHA_BALANCE_URL, json={"clientKey": key}
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                doc = await resp.json(content_type=None)
+    except Exception:
+        return None
+    if not isinstance(doc, dict) or doc.get("errorId") not in (0, "0"):
+        return None
+    for field in ("balance", "credit", "credits"):
+        if field in doc:
+            try:
+                return float(doc[field])
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+async def refresh_yescaptcha_balances(base_dir: Any) -> List[Dict[str, Any]]:
+    entries = load_yescaptcha_entries(base_dir)
+    if not entries:
+        return entries
+    import asyncio
+
+    results = await asyncio.gather(
+        *(check_yescaptcha_balance(entry["key"]) for entry in entries),
+        return_exceptions=True,
+    )
+    balances: Dict[str, Optional[float]] = {}
+    for entry, result in zip(entries, results):
+        balances[entry["key"]] = None if isinstance(result, BaseException) else result
+    return update_yescaptcha_balances(base_dir, balances)
+
+
+# ------------------------------------------------------------------- helpers
+def solve_cost(provider: str) -> float:
+    return SOLVE_COST.get(str(provider or "").strip().lower(), 0.0)
+
+
+def credit_floor(provider: str, minimum: int = DEFAULT_MIN_CREDITS) -> float:
+    return round(solve_cost(provider) * max(0, int(minimum)), 6)
+
+
+def solves_left(balance: Optional[float], provider: str) -> Optional[int]:
+    cost = solve_cost(provider)
+    if balance is None or cost <= 0:
+        return None
+    try:
+        return max(0, int(float(balance) / cost))
+    except (TypeError, ValueError):
+        return None
+
+
+def provider_state(balance: Optional[float], provider: str, minimum: int = DEFAULT_MIN_CREDITS) -> str:
+    if balance is None:
+        return "unknown"
+    try:
+        value = float(balance)
+    except (TypeError, ValueError):
+        return "unknown"
+    if value <= 0:
+        return "empty"
+    if value <= credit_floor(provider, minimum):
+        return "low"
+    return "ok"
+
+
+def format_amount(value: Optional[float], provider: str) -> str:
+    if value is None:
+        return "—"
+    if provider == "captchaly":
+        return f"${float(value):.2f}"
+    try:
+        return f"{int(float(value)):,} cr"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def read_pause_state(base_dir: Any) -> Dict[str, Any]:
+    """Engine ne auto-pause kiya to uska record (``data/captcha_pause.json``)."""
+    return _read_json(pause_path(base_dir))
+
+
+DISPLAY_NAMES = {"captchaly": "Captchaly", "yescaptcha": "YesCaptcha"}
+
+
+def display_name(provider: str) -> str:
+    name = str(provider or "").strip().lower()
+    return DISPLAY_NAMES.get(name, name.capitalize())
+
+
+def mask(key: str) -> str:
+    text = str(key or "")
+    if not text:
+        return ""
+    if len(text) <= 6:
+        return text
+    return f"{text[:6]}…{text[-4:]}"

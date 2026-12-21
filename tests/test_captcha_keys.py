@@ -148,8 +148,10 @@ class InstantSwitchTests(unittest.TestCase):
                 solver = WebSolver(bot)
                 solver.key_pool = KeyPool(base)
                 solver.key_pool.add_keys([KEY_B])
-                solver.key_pool.set_balance(KEY_A, 0.05)
-                solver.key_pool.set_balance(KEY_B, 0.1)
+                # NOTE: provider gate pauses at <= 2 solves left (0.20 USD),
+                # so rotation is exercised with healthy balances.
+                solver.key_pool.set_balance(KEY_A, 0.35)
+                solver.key_pool.set_balance(KEY_B, 1.0)
 
                 async def _no_refresh(stale_after=120.0, force=False):
                     return None

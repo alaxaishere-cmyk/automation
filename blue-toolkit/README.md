@@ -113,6 +113,7 @@ blue-toolkit/
 │   ├── nhuntbotsolver.py    glyph templates + fuzzy matcher (new)
 │   ├── web_solver.py        hCaptcha solver, sitekey auto-detect (rebuilt)
 │   ├── cowoncy_ops.py       cash/give parsing + transfer planning (pure helpers)
+│   ├── captcha_gate.py      provider order, low-credit floor, auto-pause (pure)
 │   └── services/            captchaly / yescaptcha / nopecha / anticaptcha
 ├── dashboard/               Flask UI (templates, css, js)
 ├── models/best.onnx         local letter model
@@ -136,6 +137,26 @@ data/remote/<id>.res.json      engine writes {ok, accounts | results, moved_tota
 `owo give <@target> <amount>` per planned step, waits 7 s between accounts and
 verifies each transfer by balance delta. Results are written back atomically, so
 a restart mid-run never leaves a half-written file.
+
+---
+
+## 🔑 Captcha provider gate (Captchaly ⇄ YesCaptcha)
+
+`modules/captcha_gate.py` decides *who* solves and *when to stop paying*:
+
+* `provider_order` (default `captchaly, yescaptcha`) — each solve goes to the
+  first provider that can pay; if it runs out, the next one takes over.
+* `min_credits` (default `2`) — a provider is paused once only that many solves
+  are left (`captchaly 0.10`, `yescaptcha 30` credits per solve).
+* **Both providers out** → `bot.paused = True`, `bot.pause_reason = "credits"`
+  and `data/captcha_pause.json` written, so the panel shows a red “AUTO-PAUSED”.
+  A 5-minute gate loop lifts that pause automatically as soon as a provider is
+  topped up (a pause set by the verify guard is never touched).
+* **No captcha, no spend:** if click-verify reports `no_challenge` /
+  `no_captcha_token`, paid services are not called at all.
+
+Configure from Discord (`/apikey`) — the panel writes the three new fields into
+`config/settings.json`, and the solver reloads settings when the file changes.
 
 ---
 

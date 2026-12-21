@@ -29,6 +29,7 @@ Web (hCaptcha) captcha solver with:
 
 import asyncio
 import aiohttp
+import json
 import time
 import re
 import webbrowser
@@ -42,6 +43,11 @@ from modules.services.yescaptcha import YesCaptchaService
 from modules.services.nopecha import NopeCaptchaService
 from modules.services.anticaptcha import AntiCaptchaService
 from modules.captcha_keys import SOLVE_COST, load_pool, mask_key
+from modules.captcha_gate import (
+    CaptchaGate,
+    DEFAULT_MIN_CREDITS,
+    needs_paid_solve,
+)
 from modules.owo_verify import OwOVerifier, acquire_solve_slot, jitter
 from modules.services.captchaly import CaptchalyService
 
@@ -87,6 +93,9 @@ class WebSolver:
         self.auth_url = OAUTH_URL
         self.key_pool = None
         self.last_solve_error: Optional[str] = None
+        self.gate = CaptchaGate()
+        self._cfg_stamp = 0.0
+        self._gate_loop_started = False
         self._reload_service()
 
     # ---------------------------------------------------------------- helpers
@@ -96,13 +105,38 @@ class WebSolver:
         except Exception:
             pass
 
+    def _settings_stamp(self) -> float:
+        """``config/settings.json`` ka mtime — panel badle to engine khud reload kare."""
+        try:
+            base = getattr(self.bot, "base_dir", "") or ""
+            return os.path.getmtime(os.path.join(base, "config", "settings.json"))
+        except Exception:
+            return 0.0
+
     def _reload_service(self):
+        stamp = self._settings_stamp()
+        if stamp and stamp != self._cfg_stamp:
+            self._cfg_stamp = stamp
+            loader = getattr(self.bot, "_load_config", None)
+            if callable(loader):
+                try:
+                    loader()
+                except Exception:
+                    pass
         cfg = self.bot.config.get("security", {}).get("captcha_solver", {})
         self.api_key = cfg.get("api_key", "")
         self.active_service_name = (cfg.get("service") or "captchaly").lower()
         self.enabled = cfg.get("enabled", True)
         self.browser_cfg = cfg.get("browser_config", {})
         self.solver_cfg = cfg
+        try:
+            self.gate.configure(
+                order=cfg.get("provider_order"),
+                min_credits=cfg.get("min_credits", DEFAULT_MIN_CREDITS),
+            )
+        except Exception:
+            pass
+        self._ensure_gate_loop()
         if self.key_pool is None:
             base_dir = getattr(self.bot, "base_dir", None)
             if base_dir:
@@ -234,6 +268,14 @@ class WebSolver:
                 # Nothing to solve server-side; asking a captcha service cannot help.
                 return False
 
+        # ── Captcha hai hi nahi? To ek rupaya bhi kharch nahi hoga. ──
+        if not needs_paid_solve(self.last_solve_error):
+            self._log(
+                "SYS",
+                f"Captcha nahi mila ({self.last_solve_error}) — paid solve skip, credits safe.",
+            )
+            return False
+
         services = self._configured_services()
         if not services:
             self._log(
@@ -242,28 +284,35 @@ class WebSolver:
             )
             return False
 
-        for service_name in services:
+        # ── Provider gate: order + low-credit pause + auto switch ──
+        await self._refresh_gate(services)
+        if self.gate.exhausted():
+            await self._pause_no_credits()
+            return False
+        self._maybe_resume()
+
+        ordered = [name for name in self.gate.order if name in services]
+        ordered += [name for name in services if name not in ordered]
+        for service_name in ordered:
+            state = self.gate.state_of(service_name)
+            if state not in ("ok", "unknown"):
+                self._log(
+                    "WARN",
+                    f"{service_name} credits kam ({self.gate.summary()}) — next provider.",
+                )
+                continue
+            if self.gate.last_switch and self.gate.last_switch.get("to") == service_name:
+                self._log(
+                    "SYS",
+                    f"🔀 Auto-switch: {self.gate.last_switch['from']} → {service_name}",
+                )
+
             if service_name == "captchaly" and self.key_pool is not None:
                 if await self._auto_verify_captchaly(max(1, tries), page_url):
                     return True
                 continue
 
             self._build_service(service_name)
-            balance_ok = True
-            try:
-                balance = await self.service.get_balance()
-                if hasattr(self.service, "balance_is_empty") and balance <= 0:
-                    balance_ok = False
-                if service_name == "yescaptcha" and balance and balance < 30:
-                    balance_ok = False
-                if service_name in ("captchaly", "nopecha", "anticaptcha") and balance is not None and balance < 0.002:
-                    balance_ok = False
-            except Exception:
-                pass
-
-            if not balance_ok:
-                self._log("WARN", f"{service_name.capitalize()} balance too low - trying next service.")
-                continue
 
             self._log("SYS", f"Auto-solve using {service_name.capitalize()}...")
             for attempt in range(1, max(1, tries) + 1):
@@ -275,8 +324,238 @@ class WebSolver:
                     self._log("SYS", f"{service_name.capitalize()} attempt {attempt} failed - retrying in {delay}s...")
                     await asyncio.sleep(delay)
 
+            last_error = getattr(self.service, "last_error", None)
+            if last_error in ("insufficient", "invalid_key"):
+                self.gate.mark_empty(service_name)
+                self._log("WARN", f"{service_name} out of credits — switching provider.")
             self._log("WARN", f"{service_name.capitalize()} could not solve - failing over.")
+
+        if self.gate.exhausted():
+            await self._pause_no_credits()
+        else:
+            self._maybe_resume()
         return False
+
+    # ------------------------------------------------------------ provider gate
+    def _gate_balance_getter(self, name: str):
+        """Provider balance checker (network) — balance unknown par ``None``."""
+        name = (name or "").lower()
+
+        async def _captchaly_balance():
+            cfg = self.solver_cfg or {}
+            key = cfg.get("captchaly_api_key", "")
+            if self.key_pool is not None:
+                try:
+                    await self.key_pool.refresh()
+                    known = [
+                        float(entry.get("balance"))
+                        for entry in self.key_pool.entries
+                        if (entry or {}).get("balance") is not None
+                    ]
+                    if known:
+                        return sum(value for value in known if value > 0)
+                except Exception:
+                    pass
+            if not key:
+                return None
+            return await self._captchaly_balance_one(key)
+
+        async def _yescaptcha_balance():
+            cfg = self.solver_cfg or {}
+            keys = cfg.get("yescaptcha_api_keys") or []
+            if not isinstance(keys, (list, tuple)):
+                keys = []
+            keys = [str(k).strip() for k in keys if str(k or "").strip()]
+            fallback = str(cfg.get("yescaptcha_api_key", "") or "").strip()
+            if fallback and fallback not in keys:
+                keys.insert(0, fallback)
+            if not keys:
+                return None
+            total, seen_any = 0.0, False
+            for key in keys[:5]:
+                value = await self._yescaptcha_balance_one(key)
+                if value is None:
+                    continue
+                seen_any = True
+                total += float(value)
+            return total if seen_any else None
+
+        async def _other_balance():
+            try:
+                self._build_service(name)
+                return await self.service.get_balance()
+            except Exception:
+                return None
+
+        if name == "captchaly":
+            return _captchaly_balance
+        if name == "yescaptcha":
+            return _yescaptcha_balance
+        return _other_balance
+
+    async def _captchaly_balance_one(self, key: str) -> Optional[float]:
+        """Captchaly account balance; network/HTTP error par ``None`` (unknown).
+
+        ``CaptchalyService.get_balance()`` error par ``0`` lautata hai — wahi 0
+        galti se "credits khatam" ban jata tha, isliye yahan seedha HTTP.
+        """
+        try:
+            timeout = aiohttp.ClientTimeout(total=12)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(
+                    "https://v1.captchaly.com/account", params={"apikey": key}
+                ) as resp:
+                    if resp.status != 200:
+                        return None
+                    doc = await resp.json(content_type=None)
+        except Exception:
+            return None
+        if not isinstance(doc, dict):
+            return None
+        for field in ("balance", "credits", "amount"):
+            if field in doc:
+                try:
+                    return float(doc[field])
+                except (TypeError, ValueError):
+                    return None
+        return None
+
+    async def _yescaptcha_balance_one(self, key: str) -> Optional[float]:
+        """YesCaptcha balance; network/API error par ``None`` (unknown)."""
+        try:
+            timeout = aiohttp.ClientTimeout(total=10)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(
+                    "https://api.yescaptcha.com/getBalance",
+                    json={"clientKey": key},
+                ) as resp:
+                    if resp.status != 200:
+                        return None
+                    doc = await resp.json(content_type=None)
+        except Exception:
+            return None
+        if not isinstance(doc, dict) or str(doc.get("errorId")) != "0":
+            return None
+        try:
+            return float(doc.get("balance") or 0)
+        except (TypeError, ValueError):
+            return None
+
+    async def _refresh_gate(self, services=None) -> None:
+        """Jo provider stale hain unke live balance gate me daal do."""
+        candidates = [n for n in (services or self._configured_services()) if n]
+        stale = [n for n in candidates if not self.gate.is_fresh(n)]
+        if not stale:
+            return
+        for name in stale:
+            getter = self._gate_balance_getter(name)
+            try:
+                balance = await getter()
+            except Exception as exc:
+                self._log("WARN", f"{name} balance check failed: {exc}")
+                balance = None
+            self.gate.note(name, balance)
+        self._log("SYS", f"Captcha credits: {self.gate.summary()}")
+
+    def _pause_file(self):
+        base = getattr(self.bot, "base_dir", "") or ""
+        return os.path.join(base, "data", "captcha_pause.json") if base else ""
+
+    def _write_pause_file(self) -> None:
+        """Panel (``/apikey``) ko dikhane ke liye chhota record."""
+        path = self._pause_file()
+        if not path:
+            return
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        **self.gate.snapshot(),
+                        "reason": "credits",
+                        "paused_at": time.time(),
+                    },
+                    handle,
+                    indent=2,
+                )
+        except Exception:
+            pass
+
+    def _clear_pause_file(self) -> None:
+        path = self._pause_file()
+        if not path:
+            return
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except Exception:
+            pass
+
+    async def _pause_no_credits(self) -> None:
+        """Saare providers khatam — bot auto-pause (grind rukta hai, keys safe)."""
+        if getattr(self.bot, "pause_reason", None) == "credits":
+            return
+        try:
+            self.bot.paused = True
+            self.bot.pause_reason = "credits"
+        except Exception:
+            pass
+        if not self.last_solve_error:
+            self.last_solve_error = "no_credits"
+        self._write_pause_file()
+        self._log(
+            "WARN",
+            f"⏸ Auto-pause: captcha credits khatam ({self.gate.summary()}) — "
+            "top-up karke /apikey se refresh karo.",
+        )
+
+    def _maybe_resume(self) -> None:
+        """Sirf wahi pause hatao jo humne credits ki wajah se lagaya tha."""
+        if getattr(self.bot, "pause_reason", None) != "credits":
+            return
+        path = self._pause_file()
+        if path and not os.path.exists(path):
+            # Kisi aur ne pause lagaya hai — usse chhedna nahi.
+            return
+        if self.gate.exhausted():
+            return
+        try:
+            self.bot.paused = False
+            self.bot.pause_reason = None
+        except Exception:
+            pass
+        self._clear_pause_file()
+        self._log("SYS", f"▶ Auto-resume: credits wapas aa gaye ({self.gate.summary()})")
+
+    def _ensure_gate_loop(self) -> None:
+        """Background loop: har 5 min balance refresh + auto-resume check."""
+        if self._gate_loop_started:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._gate_loop_started = True
+        try:
+            asyncio.create_task(self._gate_loop())
+        except Exception:
+            self._gate_loop_started = False
+
+    async def _gate_loop(self) -> None:
+        await asyncio.sleep(30)
+        while True:
+            try:
+                services = self._configured_services()
+                if services:
+                    self.gate._checked.clear()  # periodic refresh
+                    await self._refresh_gate(services)
+                    if self.gate.exhausted():
+                        await self._pause_no_credits()
+                    else:
+                        self._maybe_resume()
+            except Exception as exc:
+                self._log("DEBUG", f"gate loop: {exc}")
+            await asyncio.sleep(300)
 
     async def _captchaly_token(self, sitekey: str, page_url: str = "") -> Optional[str]:
         """hCaptcha token for ``sitekey`` using the pooled Captchaly keys."""
