@@ -1603,12 +1603,18 @@ class GiveConfirmView(discord.ui.View):
         plan: Dict[str, Any],
         target_uid: str,
         author_id: int,
+        *,
+        guild_id: str = "",
+        channel_id: str = "",
     ) -> None:
         super().__init__(timeout=180)
         self.bot = bot
         self.plan = plan
         self.target_uid = target_uid
         self.author_id = author_id
+        # Jis server/channel me command chali — auto-join isi me hota hai.
+        self.guild_id = str(guild_id or "")
+        self.channel_id = str(channel_id or "")
         if not (plan.get("steps") or []):
             self.execute.disabled = True
 
@@ -1627,44 +1633,96 @@ class GiveConfirmView(discord.ui.View):
         await interaction.response.defer()
         base = cowoncy_dir(self.bot)
         accounts = self.bot.accounts_mgr.load_accounts()
-        channel_ids = []
-        for acc in accounts:
-            for chan in acc.get("channels") or []:
-                if str(chan).strip():
-                    channel_ids.append(str(chan).strip())
-                    break
-            if channel_ids:
-                break
+        bot_token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
 
-        # 1) Target server mei hai? Nahi to pehle join karao (agar token hai).
+        # Jis server me command chali wahi target server hai.
+        guild_id = self.guild_id
+        channel_id = self.channel_id
+        if not guild_id and getattr(interaction, "guild_id", None):
+            guild_id = str(interaction.guild_id)
+        if not channel_id and getattr(interaction, "channel_id", None):
+            channel_id = str(interaction.channel_id)
+        if not channel_id and interaction.guild is not None:
+            for chan in interaction.guild.text_channels:
+                perms = chan.permissions_for(interaction.guild.me)
+                if perms.create_instant_invite:
+                    channel_id = str(chan.id)
+                    break
+        if not guild_id and interaction.guild is not None:
+            guild_id = str(interaction.guild.id)
+
+        # 1) Target server me hai? Nahi to pehle join karao (token ho to).
         join_note = ""
-        bot_token = os.getenv("DISCORD_BOT_TOKEN", "")
         target_token = cowoncy_client.token_for_uid(accounts, self.target_uid)
-        if channel_ids and bot_token:
-            try:
-                join = await cowoncy_client.ensure_member(
-                    bot_token, channel_ids[0], self.target_uid, target_token
-                )
-            except Exception as exc:
-                join = {"ok": False, "reason": f"error: {exc}"}
-            if join.get("ok"):
-                join_note = (
-                    "🔗 Target pehle se member tha."
-                    if join.get("reason") == "already_member"
-                    else f"🔗 Target ko server mei join karaya (invite `{join.get('invite')}`)."
-                )
+        if not bot_token:
+            await interaction.edit_original_response(
+                embed=build_toast_embed(
+                    "Bot Token Missing",
+                    "`.env` me `DISCORD_BOT_TOKEN` set karo — auto-join usi se hota hai.",
+                    COLOR_STOPPED,
+                ),
+                view=None,
+            )
+            return
+
+        try:
+            join = await cowoncy_client.ensure_member(
+                bot_token,
+                channel_id,
+                self.target_uid,
+                target_token,
+                guild_id=guild_id,
+            )
+        except Exception as exc:
+            join = {"ok": False, "reason": f"error: {exc}"}
+
+        if join.get("ok"):
+            if join.get("reason") == "already_member":
+                join_note = "🔗 Target pehle se server me tha."
             else:
-                await interaction.edit_original_response(
-                    embed=build_toast_embed(
-                        "Target Server Mei Nahi Hai ⛔",
-                        f"{cowoncy_client.join_error_text(join.get('reason'))}\n\n"
-                        "Give tabhi chalega jab target usi server mei ho. "
-                        "Usse manually join karao (ya us id ka token 👤 Accounts me add karo).",
-                        COLOR_STOPPED,
-                    ),
-                    view=None,
+                join_note = (
+                    f"🔗 Target ko server me join karaya (`{join.get('invite')}`) — ab give."
                 )
-                return
+                await asyncio.sleep(2.0)  # Discord membership settle hone do
+                still_in = await cowoncy_client.is_member(
+                    bot_token, str(join.get("guild_id") or guild_id), self.target_uid
+                )
+                if not still_in:
+                    join_note = (
+                        "⚠️ Join hua par membership confirm nahi hui — target ko "
+                        "manually join karao, phir dobara `!give`."
+                    )
+        else:
+            reason = str(join.get("reason") or "")
+            extra = ""
+            link = ""
+            if reason == "no_token":
+                link = await cowoncy_client.invite_link(bot_token, channel_id)
+                extra = (
+                    "\n\n**Ye invite link us client ko bhej do:**\n"
+                    f"{link}\n"
+                    "Join hone ke baad **Execute** dobara dabao (ya `!give` dobara chalao).\n"
+                    "Permanent fix: us id ka token 👤 **Accounts** me add karo — phir auto-join khud ho jayega."
+                    if link
+                    else "\n\nPersistent fix: us id ka token 👤 **Accounts** me add karo."
+                )
+            elif reason == "invite_failed":
+                extra = (
+                    "\n\nChannel → Permissions → **NEXCORD** → "
+                    "**Create Invite** ON karo, phir **✅ Execute** dobara dabao."
+                )
+            elif reason == "guild_unknown":
+                extra = "\n\nCommand usi server ke channel me chalao jahan give karna hai."
+            await interaction.edit_original_response(
+                embed=build_toast_embed(
+                    "Target Server Me Nahi Hai ⛔",
+                    f"{cowoncy_client.join_error_text(reason)}{extra}\n\n"
+                    "Koi cowoncy transfer nahi hua — fix karke **✅ Execute** dobara dabao.",
+                    COLOR_STOPPED,
+                ),
+                view=self,
+            )
+            return
 
         # 2) Engine ko transfer bhejo
         rid = await asyncio.to_thread(
@@ -3874,9 +3932,18 @@ def register_commands(bot: VPSControllerBot) -> None:
             min_give=GIVE_MIN,
             exclude=[target_uid],
         )
+        guild_id = str(ctx.guild.id) if ctx.guild else ""
+        channel_id = str(ctx.channel.id) if ctx.channel else ""
         await ctx.send(
             embed=build_give_plan_embed(plan, target_uid, cowoncy_client.total(rows)),
-            view=GiveConfirmView(bot, plan, target_uid, ctx.author.id),
+            view=GiveConfirmView(
+                bot,
+                plan,
+                target_uid,
+                ctx.author.id,
+                guild_id=guild_id,
+                channel_id=channel_id,
+            ),
         )
 
     @bot.hybrid_command(
