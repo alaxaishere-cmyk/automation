@@ -198,6 +198,23 @@ class TestMisc(unittest.TestCase):
         self.assertIn("confirm:failed", text)
         self.assertIn("🖐", text)
 
+    def test_report_shows_verified_via(self):
+        text = cc.give_report_lines(
+            {
+                "target": TARGET,
+                "moved_total": 200,
+                "results": [
+                    {"name": "a", "state": "ok", "amount": 100, "moved": 100,
+                     "confirm": "clicked", "verified": "reply"},
+                    {"name": "b", "state": "ok", "amount": 100, "moved": 100,
+                     "confirm": "clicked", "verified": "balance"},
+                ],
+            }
+        )
+        self.assertIn("via reply", text)
+        self.assertIn("via balance", text)
+        self.assertIn("moved 100", text)
+
 
 class TestEnsureMember(unittest.IsolatedAsyncioTestCase):
     """`!give` ka auto-join: pehle server me, phir transfer."""

@@ -145,7 +145,11 @@ clicks through `bot.interactions.click_button_raw` (one retry after 1.2 s, then
 (`http.logs_from`) and clicks the freshest prompt. Log lines
 `[REMOTE] give confirm (<uid>): clicked/raw [custom_id]`,
 `[REMOTE] confirm prompt fetched (<uid>) msg=…` and `confirm engine v2-raw-3`
-show which path ran. Each transfer is verified from OwO's reply (balance-delta
+show which path ran. After the click the success reply is polled for up to
+15 s (`GIVE_REPLY_WAIT`), and the account is asked for a fresh `owo cash` so
+`state.account_stats.current_cash` is not stale — that is why the give card shows
+the real amount (`moved 100 · confirm:clicked · via reply|balance`) instead of
+`moved 0 / balance same`. Marker: `report reply-poll-1` in the startup log. Each transfer is verified from OwO's reply (balance-delta
 fallback), with 8 s between accounts. Results are written back atomically, so
 a restart mid-run never leaves a half-written file.
 

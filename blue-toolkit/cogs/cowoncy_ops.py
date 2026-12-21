@@ -66,10 +66,16 @@ GIVE_WAIT_SEC = 8.0          # owo give ke beech gap (rate-limit friendly)
 CONFIRM_WAIT_SEC = 12.0      # "confirm this transaction" prompt ka wait
 CONFIRM_SETTLE_SEC = 3.0     # Confirm click ke baad reply ka wait
 CONFIRM_RETRY_SEC = 1.2      # fail click ke baad ek retry
+GIVE_REPLY_WAIT = 15.0       # give ke baad OwO ke success reply ka max wait
+GIVE_POLL_SEC = 0.6          # reply poll interval
+CASH_REFRESH_WAIT = 8.0      # give ke baad "owo cash" reply ka max wait
+GIVE_TERMINAL_STATES = ("ok", "insufficient", "refused")
 MAX_STEPS = 30
 DEFAULT_OWO_ID = "408785106942164992"
 # Panel/log par dikhne wala marker — update apply hua ya nahi, isi se pata chalta hai.
 CONFIRM_ENGINE = "v2-raw-3"
+# Reply/report accuracy ka marker (give card me "via reply / via balance" dikhta hai).
+REPORT_ENGINE = "reply-poll-1"
 
 try:
     from component_v2_neura import parse_v2_message
@@ -236,7 +242,10 @@ class CowoncyOps(commands.Cog):
         if not _POLLER_STARTED:
             _POLLER_STARTED = True
             self.task = asyncio.create_task(self._poll_loop())
-        self._log(f"[REMOTE] cowoncy ops ready (confirm engine {CONFIRM_ENGINE})")
+        self._log(
+            f"[REMOTE] cowoncy ops ready (confirm engine {CONFIRM_ENGINE}, "
+            f"report {REPORT_ENGINE})"
+        )
 
     # ------------------------------------------------------------- poll loop
     async def _poll_loop(self) -> None:
@@ -402,24 +411,40 @@ class CowoncyOps(commands.Cog):
             entry["confirm"] = confirm
             if confirm == "clicked":
                 await asyncio.sleep(CONFIRM_SETTLE_SEC)
-            elif confirm == "no_prompt":
-                await asyncio.sleep(GIVE_WAIT_SEC)
 
+            # Reply ko poll karo — pehle sirf 3s sleep thi, isliye late reply
+            # miss ho jaati thi aur card par "moved 0" aata tha.
+            reply = await self._wait_give_reply(step["uid"], sent_at, GIVE_REPLY_WAIT)
+            entry["reply_state"] = reply["state"]
+            if reply["state"] == "unknown":
+                last = self._last_owo_text(step["uid"], sent_at)
+                if last:
+                    self._log(f"[REMOTE] give reply missing ({step['uid']}): {last[:160]}")
+
+            # Balance bhi fresh karo — stats stale hone se before == after ho jaata hai.
+            before = _cash_of(step["uid"]) if before is None else before
+            if confirm == "clicked" or reply["state"] == "unknown":
+                await self._refresh_cash(client, step["uid"], sent_at, channel_id=channel)
             after = _cash_of(step["uid"])
             entry["before"] = before
             entry["after"] = after
 
-            reply = self._give_reply(step["uid"], sent_at)
             if reply["state"] == "ok":
-                entry.update({"state": "ok", "moved": int(reply["amount"] or step["amount"])})
+                entry.update(
+                    {
+                        "state": "ok",
+                        "moved": int(reply["amount"] or step["amount"]),
+                        "verified": "reply",
+                    }
+                )
             elif reply["state"] == "insufficient":
                 entry.update({"state": "insufficient", "detail": "OwO: not enough cowoncy"})
             elif reply["state"] == "refused":
                 entry.update({"state": "refused", "detail": "OwO ne give refuse kiya"})
             elif before is not None and after is not None and before != after:
-                # Reply parse nahi hua par balance gir gaya — transfer ho gaya
+                # Reply parse nahi hua par fresh balance gir gaya — transfer ho gaya
                 moved = before - after
-                entry.update({"state": "ok", "moved": abs(moved)})
+                entry.update({"state": "ok", "moved": abs(moved), "verified": "balance"})
             elif confirm == "failed" and before is not None and after == before:
                 entry.update(
                     {
@@ -429,13 +454,21 @@ class CowoncyOps(commands.Cog):
                 )
             elif before is not None and after is not None and after == before:
                 entry.update(
-                    {"state": "unchanged", "detail": "no reply + balance same (cooldown?)"}
+                    {
+                        "state": "unchanged",
+                        "detail": "OwO reply nahi mili + balance same (give block/cooldown?)",
+                    }
                 )
             else:
                 entry.update({"state": "unknown", "detail": "balance not tracked"})
+            extra = ""
+            if entry.get("moved"):
+                extra = f", moved {format_amount(entry['moved'])}"
+            if entry.get("verified"):
+                extra += f", via {entry['verified']}"
             self._log(
                 f"[REMOTE] give {step['name']} → {format_amount(step['amount'])} "
-                f"({entry['state']})"
+                f"({entry['state']}{extra})"
             )
             results.append(entry)
 
@@ -614,12 +647,68 @@ class CowoncyOps(commands.Cog):
         return "clicked" if clicked else ("failed" if custom_id else "no_button")
 
     def _give_reply(self, uid: str, since: float) -> Dict[str, Any]:
-        """Us account ka latest ``owo give`` reply."""
+        """Us account ka latest ``owo give`` reply (prompt text ko chhod kar)."""
         for text in reversed(_owo_texts(uid, since)):
             low = text.lower()
-            if "give" in low or "gave" in low or "cowoncy" in low:
-                return parse_give(text)
+            if not any(word in low for word in ("give", "gave", "cowoncy")):
+                continue
+            if is_give_prompt(text):
+                continue  # "you are about to give..." — reply nahi hai
+            return parse_give(text)
         return {"state": "unknown", "amount": None}
+
+    def _last_owo_text(self, uid: str, since: float) -> str:
+        texts = _owo_texts(uid, since)
+        return texts[-1] if texts else ""
+
+    async def _wait_give_reply(
+        self, uid: str, since: float, timeout: float
+    ) -> Dict[str, Any]:
+        """``timeout`` tak poll karo jab tak give ka final reply na mile."""
+        deadline = time.time() + max(0.0, float(timeout))
+        last: Dict[str, Any] = {"state": "unknown", "amount": None}
+        while True:
+            last = self._give_reply(uid, since)
+            if last["state"] in GIVE_TERMINAL_STATES:
+                return last
+            if time.time() >= deadline:
+                return last
+            await asyncio.sleep(GIVE_POLL_SEC)
+
+    def _store_cash(self, uid: str, value: int) -> None:
+        """Fresh balance ``state.account_stats`` me likho (panel/!stock isi se padhta hai)."""
+        try:
+            entry = state.account_stats.setdefault(str(uid), {})
+            entry["current_cash"] = int(value)
+            entry["last_cash_update"] = time.time()
+            state.save_account_stats()
+        except Exception:
+            pass
+
+    async def _refresh_cash(
+        self,
+        client: Any,
+        uid: str,
+        since: float,
+        channel_id: Any = None,
+    ) -> Optional[int]:
+        """Give ke baad fresh ``owo cash`` — reply se parse, stats update."""
+        channel = channel_id or getattr(client, "channel_id", None)
+        sent_at = time.time()
+        try:
+            await client.send_message("owo cash", target_channel_id=channel)
+        except Exception as exc:
+            self._log(f"[REMOTE] cash refresh send failed ({uid}): {exc}")
+            return None
+        deadline = time.time() + CASH_REFRESH_WAIT
+        while time.time() < deadline:
+            for text in reversed(_owo_texts(uid, sent_at)):
+                value = parse_cash(text)
+                if value is not None:
+                    self._store_cash(uid, value)
+                    return int(value)
+            await asyncio.sleep(GIVE_POLL_SEC)
+        return None
 
     # ------------------------------------------------------------- listeners
     def _uid(self) -> str:
