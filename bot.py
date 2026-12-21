@@ -54,6 +54,7 @@ from verify_guard_feed import (
     event_key,
     normalise_event,
 )
+import cowoncy_client
 import owo_cookies
 
 load_dotenv()
@@ -111,6 +112,19 @@ COOKIE_WATCH_SEC = 300          # har 5 min TTL check
 COOKIE_PROMPT_TTL_SEC = 1800    # 30 min bache to DM
 COOKIE_PROMPT_RESEND_SEC = 3 * 3600  # ek hi cookie ke liye reminder gap
 COOKIE_PROMPT_MAX_PER_CYCLE = 3      # ek baar mei itne se zyada DM nahi
+
+# ── Cowoncy (!stock / !give) ────────────────────────────────────────────────
+GIVE_RESERVE = int(os.getenv("GIVE_RESERVE", "1000") or 1000)          # per account
+GIVE_MAX_TOTAL = int(os.getenv("GIVE_MAX_TOTAL", "5000000") or 5_000_000)
+GIVE_MIN = int(os.getenv("GIVE_MIN", "10") or 10)
+GIVE_TIMEOUT_SEC = int(os.getenv("GIVE_TIMEOUT_SEC", "360") or 360)
+STOCK_TIMEOUT_SEC = int(os.getenv("STOCK_TIMEOUT_SEC", "75") or 75)
+# Sirf in IDs ko give allowed hai (comma separated). Khaali = sab allowed.
+GIVE_ALLOWED_IDS = {
+    part.strip()
+    for part in str(os.getenv("GIVE_ALLOWED_IDS", "1413976491439554631")).split(",")
+    if part.strip()
+}
 
 # Lines NeuraSelf / blue-toolkit print the instant a captcha is solved.
 IMAGE_SOLVE_RE = re.compile(
@@ -923,6 +937,80 @@ def owo_cookie_dir(bot: "VPSControllerBot") -> Path:
     return detect_neuraself_dir(os.getenv("TARGET_COMMAND", "") or DEFAULT_TARGET_COMMAND)
 
 
+def cowoncy_dir(bot: "VPSControllerBot") -> Path:
+    """Engine ka base dir (jahan data/stats.json aur data/remote/ rehte hain)."""
+    return owo_cookie_dir(bot)
+
+
+def build_stock_embed(
+    rows: List[Dict[str, Any]], *, live: bool = False, note: str = ""
+) -> discord.Embed:
+    total = cowoncy_client.total(rows)
+    head = f"📊 Cowoncy Stock — {len(rows)} account(s)"
+    if live:
+        head += " · live"
+    body = "\n".join([cowoncy_client.stock_lines(rows), "", f"**TOTAL: {cowoncy_client.format_amount(total)}** cowoncy"])
+    stale = [row for row in rows if row.get("stale")]
+    if stale:
+        body += f"\n\n⚠️ **{len(stale)}** account se reply nahi aaya — purana figure dikh raha hai."
+    if note:
+        body += f"\n\n{note}"
+    return build_toast_embed(head, body, COLOR_ONLINE if total else COLOR_STANDBY)
+
+
+def build_give_plan_embed(
+    plan: Dict[str, Any], target_uid: str, balances_total: int
+) -> discord.Embed:
+    steps = plan.get("steps") or []
+    lines = [
+        f"Target: <@{target_uid}>",
+        f"Requested: **{cowoncy_client.format_amount(plan.get('requested'))}**",
+        "",
+    ]
+    if steps:
+        for step in steps:
+            lines.append(
+                f"• `{step['name']}` → **{cowoncy_client.format_amount(step['amount'])}**"
+                f"  (balance {cowoncy_client.format_amount(step['balance'])})"
+            )
+        lines.append("")
+        lines.append(f"Total jayega: **{cowoncy_client.format_amount(plan.get('total'))}**")
+        if plan.get("shortfall"):
+            lines.append(
+                f"⚠️ Short by **{cowoncy_client.format_amount(plan['shortfall'])}**"
+                " (reserve aur balances ki wajah se)"
+            )
+        if plan.get("capped"):
+            lines.append(f"⚠️ Cap lag gaya: max {cowoncy_client.format_amount(GIVE_MAX_TOTAL)}")
+        if plan.get("truncated"):
+            lines.append(
+                "⚠️ Sirf pehle "
+                f"{len(steps)} accounts use ho rahe hain (ek command ki limit)."
+            )
+        lines.append("")
+        lines.append(
+            f"Reserve: har account mei {cowoncy_client.format_amount(GIVE_RESERVE)} bacha rahega\n"
+            f"Total fleet cash: {cowoncy_client.format_amount(balances_total)}\n"
+            "Balances last-known hain — Execute par har step OwO reply se verify hota hai."
+        )
+        color = COLOR_RESTARTING if plan.get("shortfall") else COLOR_ONLINE
+    else:
+        lines.append("❌ Kisi account ke paas give karne layak cowoncy nahi hai.")
+        color = COLOR_STOPPED
+    return build_toast_embed("💸 Give Plan — confirm karo", "\n".join(lines), color)
+
+
+def _append_give_log(base: Path, doc: Dict[str, Any]) -> None:
+    try:
+        path = Path(base) / "data" / "give_log.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record = {"at": datetime.now(timezone.utc).isoformat(), **doc}
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception as exc:
+        logger.debug("Give log write skipped: %s", exc)
+
+
 def build_cookie_status_embed(bot: "VPSControllerBot") -> discord.Embed:
     base = owo_cookie_dir(bot)
     text, live = owo_cookies.status_text(base)
@@ -1253,6 +1341,190 @@ def cookie_prompt_embed(row: Dict[str, Any]) -> discord.Embed:
         text=f"COOKIE WATCH · {row.get('uid') or '—'}", icon_url=NEXCORD_LOGO_URL
     )
     return embed
+
+
+class StockRefreshView(discord.ui.View):
+    """`!stock` card ke saath 🔄 Refresh (live balances via engine)."""
+
+    def __init__(self, bot: "VPSControllerBot") -> None:
+        super().__init__(timeout=300)
+        self.bot = bot
+
+    @discord.ui.button(label="🔄  Refresh (live)", style=discord.ButtonStyle.primary)
+    async def refresh_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.defer()
+        base = cowoncy_dir(self.bot)
+        rid = await asyncio.to_thread(
+            cowoncy_client.submit_request, base, {"action": "cash"}
+        )
+        result = await self.bot.await_remote_result(base, rid, STOCK_TIMEOUT_SEC)
+        if not result:
+            await interaction.followup.send(
+                embed=build_toast_embed(
+                    "Engine Jawab Nahi Diya",
+                    "Engine (blue-toolkit) chal raha hai? Panel se ▶ Start dabao, "
+                    "ya 1 min baad dobara try karo.",
+                    COLOR_STOPPED,
+                )
+            )
+            return
+        names = cowoncy_client.account_names(self.bot.accounts_mgr.load_accounts())
+        rows = []
+        for row in result.get("accounts") or []:
+            uid = str(row.get("uid") or "")
+            rows.append(
+                {
+                    "uid": uid,
+                    "name": names.get(uid) or row.get("name") or uid,
+                    "cash": int(row.get("cash") or 0),
+                    "stale": bool(row.get("stale")),
+                }
+            )
+        rows.sort(key=lambda item: item["cash"], reverse=True)
+        await interaction.edit_original_response(
+            embed=build_stock_embed(
+                rows, live=True, note=f"Live read: {result.get('took', '?')}s"
+            ),
+            view=StockRefreshView(self.bot),
+        )
+
+
+class GiveConfirmView(discord.ui.View):
+    """`!give` ka safety step: pehle plan, fir Execute."""
+
+    def __init__(
+        self,
+        bot: "VPSControllerBot",
+        plan: Dict[str, Any],
+        target_uid: str,
+        author_id: int,
+    ) -> None:
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.plan = plan
+        self.target_uid = target_uid
+        self.author_id = author_id
+        if not (plan.get("steps") or []):
+            self.execute.disabled = True
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                "Ye card sirf command chalane wale ke liye hai.", ephemeral=True
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="✅  Execute", style=discord.ButtonStyle.success)
+    async def execute(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.defer()
+        base = cowoncy_dir(self.bot)
+        accounts = self.bot.accounts_mgr.load_accounts()
+        channel_ids = []
+        for acc in accounts:
+            for chan in acc.get("channels") or []:
+                if str(chan).strip():
+                    channel_ids.append(str(chan).strip())
+                    break
+            if channel_ids:
+                break
+
+        # 1) Target server mei hai? Nahi to pehle join karao (agar token hai).
+        join_note = ""
+        bot_token = os.getenv("DISCORD_BOT_TOKEN", "")
+        target_token = cowoncy_client.token_for_uid(accounts, self.target_uid)
+        if channel_ids and bot_token:
+            try:
+                join = await cowoncy_client.ensure_member(
+                    bot_token, channel_ids[0], self.target_uid, target_token
+                )
+            except Exception as exc:
+                join = {"ok": False, "reason": f"error: {exc}"}
+            if join.get("ok"):
+                join_note = (
+                    "🔗 Target pehle se member tha."
+                    if join.get("reason") == "already_member"
+                    else f"🔗 Target ko server mei join karaya (invite `{join.get('invite')}`)."
+                )
+            else:
+                await interaction.edit_original_response(
+                    embed=build_toast_embed(
+                        "Target Server Mei Nahi Hai ⛔",
+                        f"{cowoncy_client.join_error_text(join.get('reason'))}\n\n"
+                        "Give tabhi chalega jab target usi server mei ho. "
+                        "Usse manually join karao (ya us id ka token 👤 Accounts me add karo).",
+                        COLOR_STOPPED,
+                    ),
+                    view=None,
+                )
+                return
+
+        # 2) Engine ko transfer bhejo
+        rid = await asyncio.to_thread(
+            cowoncy_client.submit_request,
+            base,
+            {
+                "action": "give",
+                "target": self.target_uid,
+                "steps": [
+                    {"uid": s["uid"], "name": s["name"], "amount": s["amount"]}
+                    for s in self.plan.get("steps") or []
+                ],
+            },
+        )
+        result = await self.bot.await_remote_result(base, rid, GIVE_TIMEOUT_SEC)
+        if not result:
+            await interaction.edit_original_response(
+                embed=build_toast_embed(
+                    "Engine Jawab Nahi Diya",
+                    "Give queue mei hai par engine ne 4 min mei reply nahi kiya.\n"
+                    "📋 Check: panel se ▶ Start (engine chal raha ho) aur "
+                    "`data/remote/` folder.",
+                    COLOR_STOPPED,
+                ),
+                view=None,
+            )
+            return
+
+        total_moved = int(result.get("moved_total") or 0)
+        body = cowoncy_client.give_report_lines(result)
+        if join_note:
+            body = f"{join_note}\n\n{body}"
+        _append_give_log(
+            base,
+            {
+                "target": self.target_uid,
+                "planned": self.plan.get("total"),
+                "moved": total_moved,
+                "by": self.author_id,
+                "results": result.get("results"),
+            },
+        )
+        await interaction.edit_original_response(
+            embed=build_toast_embed(
+                "💸 Give Complete",
+                body,
+                COLOR_ONLINE if total_moved else COLOR_RESTARTING,
+            ),
+            view=None,
+        )
+
+    @discord.ui.button(label="❌  Cancel", style=discord.ButtonStyle.danger)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.edit_message(
+            embed=build_toast_embed(
+                "Cancelled", "Koi cowoncy transfer nahi hua.", COLOR_STANDBY
+            ),
+            view=None,
+        )
 
 
 class ControlPanelView(discord.ui.View):
@@ -2900,6 +3172,19 @@ class VPSControllerBot(commands.Bot):
         self._cookie_expiry_task = asyncio.create_task(self._cookie_expiry_loop())
         self._restore_cookie_prompt_views()
 
+    async def await_remote_result(
+        self, base: Path, rid: str, timeout_sec: float = 60.0
+    ) -> Optional[Dict[str, Any]]:
+        """Engine ke jawab ka wait (file queue, koi port nahi)."""
+        deadline = time.monotonic() + max(5.0, float(timeout_sec))
+        while time.monotonic() < deadline:
+            result = await asyncio.to_thread(cowoncy_client.fetch_result, base, rid)
+            if result:
+                await asyncio.to_thread(cowoncy_client.clear_result, base, rid)
+                return result
+            await asyncio.sleep(1.5)
+        return None
+
     def _restore_cookie_prompt_views(self) -> None:
         """Restart ke baad bhi DM ke Accept/Reject buttons kaam karein."""
         try:
@@ -3265,6 +3550,133 @@ def register_commands(bot: VPSControllerBot) -> None:
             )
             return
         await bot.send_dashboard_panel(ctx)
+
+    async def _deny_access(ctx: commands.Context, text: str) -> None:
+        embed = build_toast_embed("Access Restricted", text, COLOR_STOPPED)
+        if ctx.interaction is not None:
+            await ctx.send(embed=embed, ephemeral=True)
+        else:
+            await ctx.send(embed=embed)
+
+    async def _stock_rows(bot_ref: "VPSControllerBot"):
+        base = cowoncy_dir(bot_ref)
+        names = cowoncy_client.account_names(bot_ref.accounts_mgr.load_accounts())
+        return base, await asyncio.to_thread(cowoncy_client.read_balances, base, names)
+
+    @bot.hybrid_command(
+        name="stock",
+        description="OwO cowoncy — saare accounts ka total (panel)",
+    )
+    @app_commands.describe(
+        live="True = har account se 'owo cash' bhejke fresh balance (~15s)"
+    )
+    async def stock_cmd(ctx: commands.Context, live: bool = False) -> None:
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await ctx.defer()
+        if not await bot.is_user_authorized(ctx.author):
+            await _deny_access(ctx, "Sirf admin/owner hi `!stock` chala sakta hai.")
+            return
+
+        base, rows = await _stock_rows(bot)
+        if not live:
+            await ctx.send(
+                embed=build_stock_embed(
+                    rows,
+                    note="Tip: 🔄 **Refresh (live)** = har account se `owo cash` bhejke fresh figure.",
+                ),
+                view=StockRefreshView(bot),
+            )
+            return
+
+        rid = await asyncio.to_thread(
+            cowoncy_client.submit_request, base, {"action": "cash"}
+        )
+        result = await bot.await_remote_result(base, rid, STOCK_TIMEOUT_SEC)
+        if not result:
+            await ctx.send(
+                embed=build_toast_embed(
+                    "Engine Jawab Nahi Diya",
+                    "Engine (blue-toolkit) band hai ya abhi busy hai. Panel se ▶ Start karo, "
+                    "fir dobara try karo.",
+                    COLOR_STOPPED,
+                )
+            )
+            return
+        names = cowoncy_client.account_names(bot.accounts_mgr.load_accounts())
+        fresh = []
+        for row in result.get("accounts") or []:
+            uid = str(row.get("uid") or "")
+            fresh.append(
+                {
+                    "uid": uid,
+                    "name": names.get(uid) or row.get("name") or uid,
+                    "cash": int(row.get("cash") or 0),
+                    "stale": bool(row.get("stale")),
+                }
+            )
+        fresh.sort(key=lambda item: item["cash"], reverse=True)
+        await ctx.send(
+            embed=build_stock_embed(
+                fresh, live=True, note=f"Live read: {result.get('took', '?')}s"
+            ),
+            view=StockRefreshView(bot),
+        )
+
+    @bot.hybrid_command(
+        name="give",
+        description="Cowoncy transfer — multi-account, plan ke saath (admin only)",
+    )
+    @app_commands.describe(
+        amount="Kitna cowoncy bhejna hai (e.g. 500000)",
+        target="Discord user — @mention ya user ID",
+    )
+    async def give_cmd(ctx: commands.Context, amount: int, target: str) -> None:
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await ctx.defer()
+        if not await bot.is_user_authorized(ctx.author):
+            await _deny_access(ctx, "Sirf admin/owner hi `!give` chala sakta hai.")
+            return
+
+        target_uid = cowoncy_client.parse_target(target)
+        if not target_uid:
+            await ctx.send(
+                embed=build_toast_embed(
+                    "Target Samajh Nahi Aaya",
+                    "Use: `!give 500000 @user` ya `!give 500000 1413976491439554631`",
+                    COLOR_STOPPED,
+                )
+            )
+            return
+        if GIVE_ALLOWED_IDS and target_uid not in GIVE_ALLOWED_IDS:
+            await ctx.send(
+                embed=build_toast_embed(
+                    "Target Allowed Nahi Hai 🔒",
+                    f"Sirf in IDs ko give allowed hai: "
+                    f"{', '.join(f'`{one}`' for one in sorted(GIVE_ALLOWED_IDS))}\n"
+                    "Badalna ho to `.env` me `GIVE_ALLOWED_IDS=id1,id2` set karo.",
+                    COLOR_STOPPED,
+                )
+            )
+            return
+        if amount <= 0:
+            await ctx.send(
+                embed=build_toast_embed("Amount Galat", "Amount 0 se bada hona chahiye.", COLOR_STOPPED)
+            )
+            return
+
+        base, rows = await _stock_rows(bot)
+        plan = cowoncy_client.plan_give(
+            rows,
+            amount,
+            reserve=GIVE_RESERVE,
+            max_total=GIVE_MAX_TOTAL,
+            min_give=GIVE_MIN,
+            exclude=[target_uid],
+        )
+        await ctx.send(
+            embed=build_give_plan_embed(plan, target_uid, cowoncy_client.total(rows)),
+            view=GiveConfirmView(bot, plan, target_uid, ctx.author.id),
+        )
 
     @bot.hybrid_command(
         name="accounts",
