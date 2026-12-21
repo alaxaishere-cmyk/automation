@@ -15,7 +15,9 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 from modules.cowoncy_ops import (  # noqa: E402
+    find_confirm_button,
     format_amount,
+    is_give_prompt,
     parse_cash,
     parse_give,
     plan_transfer,
@@ -120,6 +122,52 @@ class TestStockRows(unittest.TestCase):
         text = steps_summary([{"name": "a", "amount": 500}])
         self.assertIn("a", text)
         self.assertIn("500", text)
+
+
+class FakeButton:
+    def __init__(self, label, custom_id="", disabled=False):
+        self.label = label
+        self.custom_id = custom_id
+        self.disabled = disabled
+
+
+class FakeRow:
+    def __init__(self, children):
+        self.children = children
+
+
+class TestGiveConfirmPrompt(unittest.TestCase):
+    PROMPT = (
+        "you are about to give cowoncy to ~ BLUEX\n"
+        "To confirm this transaction, click ✅ Confirm."
+    )
+
+    def test_prompt_detected(self):
+        self.assertTrue(is_give_prompt(self.PROMPT))
+        self.assertTrue(is_give_prompt("ARE ABOUT TO GIVE COWONCY"))
+        self.assertFalse(is_give_prompt("**KILLER** gave **100** cowoncy to **x**!"))
+        self.assertFalse(is_give_prompt(""))
+
+    def test_confirm_button_found(self):
+        row = FakeRow(
+            [FakeButton("✅ Confirm", "give_confirm"), FakeButton("❌ Cancel", "give_cancel")]
+        )
+        found = find_confirm_button([row])
+        self.assertEqual(found["custom_id"], "give_confirm")
+        self.assertEqual(found["label"], "✅ Confirm")
+
+    def test_cancel_never_chosen(self):
+        row = FakeRow([FakeButton("❌ Cancel", "give_cancel")])
+        self.assertEqual(find_confirm_button([row]), {})
+
+    def test_dict_shape_supported(self):
+        row = {"components": [{"label": "Confirm", "custom_id": "c1"}]}
+        found = find_confirm_button([row])
+        self.assertEqual(found["custom_id"], "c1")
+
+    def test_no_components(self):
+        self.assertEqual(find_confirm_button(None), {})
+        self.assertEqual(find_confirm_button([]), {})
 
 
 if __name__ == "__main__":

@@ -134,8 +134,10 @@ data/remote/<id>.res.json      engine writes {ok, accounts | results, moved_tota
 ```
 
 `action: "cash"` sends `owo cash` from every account; `action: "give"` sends
-`owo give <@target> <amount>` per planned step, waits 7 s between accounts and
-verifies each transfer by balance delta. Results are written back atomically, so
+`owo give <@target> <amount>` per planned step, then **clicks OwO's ✅ Confirm**
+(`bot.interactions.click_button`) because the 2026 flow asks for a confirmation
+before moving cowoncy. Each transfer is verified from OwO's reply (balance-delta
+fallback), with 8 s between accounts. Results are written back atomically, so
 a restart mid-run never leaves a half-written file.
 
 ---

@@ -27,7 +27,7 @@ DEFAULT_RESERVE = 1_000
 DEFAULT_MAX_TOTAL = 5_000_000
 DEFAULT_MIN_GIVE = 10
 DEFAULT_GIVE_DELAY_SEC = 8.0
-DEFAULT_MAX_STEPS = 30
+DEFAULT_MAX_STEPS = 20
 
 INVITE_RE = re.compile(r"([a-zA-Z0-9\-_]{2,32})")
 
@@ -577,12 +577,19 @@ def give_report_lines(summary: Dict[str, Any]) -> str:
         "no_client": "⚪",
         "send_failed": "❌",
         "insufficient": "⛔",
+        "confirm_failed": "🖐",
         "refused": "🚫",
         "unknown": "❓",
     }
     for row in results:
         icon = icons.get(str(row.get("state")), "•")
-        if row.get("state") in ("insufficient", "refused", "send_failed", "no_client"):
+        if row.get("state") in (
+            "insufficient",
+            "refused",
+            "send_failed",
+            "no_client",
+            "confirm_failed",
+        ):
             _failed += 1
         detail = row.get("detail") or (
             f"moved {format_amount(row.get('moved'))}" if row.get("moved") else ""
