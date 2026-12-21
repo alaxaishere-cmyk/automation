@@ -155,7 +155,8 @@ Buttons: **➕ Add Unlimited Keys** (Captchaly) · **🔄 Refresh Balances** · 
    - Membership check pehle **bot token** se, aur `403` (GUILD_MEMBERS intent off) par **engine account ke user token** se — isliye intent ki zaroorat nahi. Verify na ho paye to give block nahi hota (OwO khud batata hai).
    - Client ka token nahi hai → bot **invite link banata hai aur DM karta hai**, saath me card me link (1 hour valid) — client join kare, phir **✅ Execute**. **📨 Invite Client** button se kabhi bhi dobara invite bhej sakte ho.
    - **Create Invite** permission nahi hai → card me asli reason (permission/channel) + fix steps, koi transfer nahi hota.
-5. **Whitelist** — default sirf `GIVE_ALLOWED_IDS` wali IDs ko give allowed hai.
+5. **OwO Confirm auto-click** — OwO ab `owo give` par "you are about to give cowoncy" prompt bhejta hai (✅ Confirm / ❌ Cancel). Engine us prompt ko detect karke **khud ✅ Confirm click** karta hai, phir success reply se verify. Click fail ho to report me 🖐 `confirm_failed`.
+6. **Whitelist** — default sirf `GIVE_ALLOWED_IDS` wali IDs ko give allowed hai.
 6. **Gap** — har give ke beech 7–8s, taaki OwO rate-limit / farming flag na lage.
 7. **Verify + log** — har step ka balance delta check hota hai aur `data/give_log.jsonl` me record jata hai.
 

@@ -23,7 +23,13 @@ import core.state as state
 from discord.ext import commands
 
 try:
-    from modules.cowoncy_ops import format_amount, parse_cash, parse_give
+    from modules.cowoncy_ops import (
+        find_confirm_button,
+        format_amount,
+        is_give_prompt,
+        parse_cash,
+        parse_give,
+    )
 except Exception:  # pragma: no cover - path safety
     def format_amount(value: Any) -> str:  # type: ignore
         return str(value)
@@ -34,11 +40,19 @@ except Exception:  # pragma: no cover - path safety
     def parse_give(text: str):  # type: ignore
         return {"state": "unknown", "amount": None}
 
+    def is_give_prompt(text: str):  # type: ignore
+        return False
+
+    def find_confirm_button(components):  # type: ignore
+        return {}
+
 REMOTE_DIRNAME = os.path.join("data", "remote")
 POLL_SEC = 1.5
 CASH_WAIT_SEC = 4.0          # pehle reply ka minimum wait
 CASH_MAX_WAIT = 25.0         # sab accounts fresh hone tak max wait
 GIVE_WAIT_SEC = 8.0          # owo give ke beech gap (rate-limit friendly)
+CONFIRM_WAIT_SEC = 12.0      # "confirm this transaction" prompt ka wait
+CONFIRM_SETTLE_SEC = 3.0     # Confirm click ke baad reply ka wait
 MAX_STEPS = 30
 DEFAULT_OWO_ID = "408785106942164992"
 
@@ -48,6 +62,17 @@ _POLLER_STARTED = False
 # OwO replies (per account) — listener bharta hai, poller padhta hai.
 # Same process, isliye module-level queue enough hai.
 _INBOX: "collections.deque" = collections.deque(maxlen=400)
+
+# OwO ka give-confirm prompt (message + button), per account.
+_PROMPTS: "collections.deque" = collections.deque(maxlen=120)
+
+
+def _prompt_for(uid: str, since: float):
+    """``since`` ke baad is account ke liye aaya give-confirm prompt."""
+    for item in reversed(list(_PROMPTS)):
+        if item["uid"] == str(uid) and item["at"] >= since:
+            return item
+    return None
 
 
 def _owo_texts(uid: str, since: float) -> List[str]:
@@ -272,7 +297,15 @@ class CowoncyOps(commands.Cog):
                 entry.update({"state": "send_failed", "detail": str(exc)[:120]})
                 results.append(entry)
                 continue
-            await asyncio.sleep(GIVE_WAIT_SEC)
+            # OwO naya flow: "you are about to give cowoncy" prompt aata hai —
+            # usme ✅ Confirm click karna padta hai, warna transfer nahi hota.
+            confirm = await self._confirm_give(client, step["uid"], sent_at)
+            entry["confirm"] = confirm
+            if confirm == "clicked":
+                await asyncio.sleep(CONFIRM_SETTLE_SEC)
+            elif confirm == "no_prompt":
+                await asyncio.sleep(GIVE_WAIT_SEC)
+
             after = _cash_of(step["uid"])
             entry["before"] = before
             entry["after"] = after
@@ -288,6 +321,13 @@ class CowoncyOps(commands.Cog):
                 # Reply parse nahi hua par balance gir gaya — transfer ho gaya
                 moved = before - after
                 entry.update({"state": "ok", "moved": abs(moved)})
+            elif confirm == "failed" and before is not None and after == before:
+                entry.update(
+                    {
+                        "state": "confirm_failed",
+                        "detail": "OwO ka Confirm click nahi lag paya — manually Confirm karo",
+                    }
+                )
             elif before is not None and after is not None and after == before:
                 entry.update(
                     {"state": "unchanged", "detail": "no reply + balance same (cooldown?)"}
@@ -307,6 +347,50 @@ class CowoncyOps(commands.Cog):
             "results": results,
             "moved_total": moved_total,
         }
+
+    async def _confirm_give(self, client: Any, uid: str, since: float) -> str:
+        """Give-confirm prompt par ✅ Confirm click karo.
+
+        Returns ``clicked`` / ``no_prompt`` / ``failed`` / ``no_button``.
+        """
+        deadline = time.time() + CONFIRM_WAIT_SEC
+        prompt = None
+        while time.time() < deadline:
+            prompt = _prompt_for(uid, since)
+            if prompt:
+                break
+            await asyncio.sleep(0.6)
+        if not prompt:
+            return "no_prompt"
+
+        message = prompt.get("message")
+        custom_id = str(prompt.get("custom_id") or "")
+        clicked = False
+
+        manager = getattr(client, "interactions", None)
+        if manager is not None and custom_id:
+            try:
+                clicked = bool(await manager.click_button(custom_id, message))
+            except Exception as exc:
+                self._log(f"[REMOTE] confirm click error ({uid}): {exc}")
+                clicked = False
+
+        if not clicked:
+            button = prompt.get("button")
+            click = getattr(button, "click", None)
+            if callable(click):
+                try:
+                    await click()
+                    clicked = True
+                except Exception as exc:
+                    self._log(f"[REMOTE] confirm button.click error ({uid}): {exc}")
+
+        self._log(
+            f"[REMOTE] give confirm ({uid}): "
+            + ("clicked" if clicked else "fail")
+            + (f" [{custom_id}]" if custom_id else " [no custom_id]")
+        )
+        return "clicked" if clicked else ("failed" if custom_id else "no_button")
 
     def _give_reply(self, uid: str, since: float) -> Dict[str, Any]:
         """Us account ka latest ``owo give`` reply."""
@@ -328,9 +412,20 @@ class CowoncyOps(commands.Cog):
             low = content.lower()
             if not any(word in low for word in ("cowoncy", "gave", "give")):
                 return
-            _INBOX.append(
-                {"uid": str(self.bot.user.id), "at": time.time(), "text": content}
-            )
+            uid = str(self.bot.user.id)
+            _INBOX.append({"uid": uid, "at": time.time(), "text": content})
+            if is_give_prompt(content):
+                found = find_confirm_button(getattr(message, "components", None))
+                if found:
+                    _PROMPTS.append(
+                        {
+                            "uid": uid,
+                            "at": time.time(),
+                            "message": message,
+                            "custom_id": found.get("custom_id", ""),
+                            "button": found.get("button"),
+                        }
+                    )
         except Exception:
             pass
 

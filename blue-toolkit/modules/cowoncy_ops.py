@@ -32,6 +32,17 @@ INSUFFICIENT_PATTERNS = (
     "cannot give",
 )
 
+# OwO ka naya transaction confirm prompt (Dec 2026):
+#   "you are about to give cowoncy to ~ user"  +  [✅ Confirm] [❌ Cancel]
+GIVE_PROMPT_HINTS = (
+    "about to give cowoncy",
+    "to confirm this transaction",
+    "give cowoncy to",
+)
+
+PROMPT_CONFIRM_HINTS = ("confirm", "✅", "yes")
+PROMPT_CANCEL_HINTS = ("cancel", "❌", "no")
+
 GIVE_DISABLED_PATTERNS = (
     "owo give is disabled",
     "gifts are disabled",
@@ -85,6 +96,59 @@ def parse_give(text: str) -> Dict[str, Any]:
         if match:
             return {"state": "ok", "amount": parse_number(match.group(1))}
     return {"state": "unknown", "amount": None}
+
+
+def is_give_prompt(text: str) -> bool:
+    """Kya ye OwO ka "confirm this transaction" prompt hai?"""
+    body = str(text or "").lower()
+    if not body:
+        return False
+    return any(hint in body for hint in GIVE_PROMPT_HINTS)
+
+
+def _label_of(component: Any) -> str:
+    fields = ("label", "placeholder", "custom_id")
+    if isinstance(component, dict):
+        for field in fields:
+            value = component.get(field)
+            if isinstance(value, str) and value.strip():
+                return value
+        return ""
+    for attr in fields:
+        value = getattr(component, attr, None)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+def find_confirm_button(components: Any) -> Dict[str, Any]:
+    """Prompt ke components me se ✅ Confirm button dhundo.
+
+    Returns ``{"custom_id": str, "label": str, "button": obj}`` — kuch na mile
+    to ``{}``. ``api`` field ke liye discord.py / discord.py-self dono shape
+    (ActionRow.children) handle hote hain.
+    """
+    rows = list(components or [])
+    for row in rows:
+        children = getattr(row, "children", None)
+        if children is None and isinstance(row, dict):
+            children = row.get("components") or []
+        for child in list(children or []):
+            label = _label_of(child).lower()
+            if not label:
+                continue
+            if any(hint in label for hint in PROMPT_CANCEL_HINTS):
+                continue
+            if any(hint in label for hint in PROMPT_CONFIRM_HINTS):
+                custom_id = getattr(child, "custom_id", "") or (
+                    child.get("custom_id", "") if isinstance(child, dict) else ""
+                )
+                return {
+                    "custom_id": str(custom_id or ""),
+                    "label": _label_of(child),
+                    "button": child,
+                }
+    return {}
 
 
 def format_amount(value: Any) -> str:
