@@ -151,7 +151,9 @@ Buttons: **➕ Add Unlimited Keys** (Captchaly) · **🔄 Refresh Balances** · 
 1. **Plan pehle** — kaunsa account kitna dega, total, aur shortfall. Kuch bhi tab tak nahi jata jab tak ✅ Execute nahi dabate.
 2. **Reserve** — har account me `GIVE_RESERVE` (default `1000`) cowoncy bacha rehta hai, poora account khali nahi hota.
 3. **Cap** — ek command me max `GIVE_MAX_TOTAL` (default `5000000`).
-4. **Target check** — target us server me hai kya? Nahi hai aur uska token Accounts me hai → bot invite banata hai aur target ko join karata hai, phir transfer hota hai. Token nahi hai → card saaf bata dega, kuch transfer nahi hota.
+4. **Target auto-join** — target us server me hai kya? Nahi hai aur uska token Accounts me hai → bot usi channel me invite banata hai aur target ko **join karata hai**, 2s baad membership verify, phir transfer.
+   - Token nahi hai → card ek **invite link** (`discord.gg/...`) deta hai — client join kare, phir **✅ Execute** dobara (button wahin rehta hai).
+   - Bot ko **Create Invite** permission nahi hai → wahi card bata deta hai, koi transfer nahi hota.
 5. **Whitelist** — default sirf `GIVE_ALLOWED_IDS` wali IDs ko give allowed hai.
 6. **Gap** — har give ke beech 7–8s, taaki OwO rate-limit / farming flag na lage.
 7. **Verify + log** — har step ka balance delta check hota hai aur `data/give_log.jsonl` me record jata hai.

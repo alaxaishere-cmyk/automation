@@ -3,6 +3,7 @@
 import json
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import cowoncy_client as cc
@@ -175,6 +176,119 @@ class TestMisc(unittest.TestCase):
         self.assertIn("✅", text)
         self.assertIn("⚠️", text)
         self.assertIn("1,500", text)
+
+
+class TestEnsureMember(unittest.IsolatedAsyncioTestCase):
+    """`!give` ka auto-join: pehle server me, phir transfer."""
+
+    async def test_already_member_needs_no_invite(self):
+        calls = {"invite": 0}
+
+        async def fake_member(bot_token, guild_id, uid):
+            return True
+
+        async def fake_invite(*args, **kwargs):
+            calls["invite"] += 1
+            return "abc"
+
+        with unittest.mock.patch.object(cc, "is_member", fake_member), \
+             unittest.mock.patch.object(cc, "create_invite", fake_invite):
+            out = await cc.ensure_member("bot", "chan", TARGET, None, guild_id="999")
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["reason"], "already_member")
+        self.assertEqual(calls["invite"], 0)
+
+    async def test_join_with_target_token(self):
+        async def fake_member(bot_token, guild_id, uid):
+            return False
+
+        async def fake_invite(bot_token, channel_id, **kwargs):
+            self.invite_kwargs = kwargs
+            return "code1"
+
+        async def fake_join(token, code):
+            return "ok"
+
+        with unittest.mock.patch.object(cc, "is_member", fake_member), \
+             unittest.mock.patch.object(cc, "create_invite", fake_invite), \
+             unittest.mock.patch.object(cc, "join_invite", fake_join):
+            out = await cc.ensure_member("bot", "chan", TARGET, "user-token", guild_id="999")
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["invite"], "code1")
+        self.assertEqual(out["guild_id"], "999")
+
+    async def test_no_target_token_gives_actionable_reason(self):
+        async def fake_member(bot_token, guild_id, uid):
+            return False
+
+        with unittest.mock.patch.object(cc, "is_member", fake_member):
+            out = await cc.ensure_member("bot", "chan", TARGET, "", guild_id="999")
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["reason"], "no_token")
+        self.assertIn("token", cc.join_error_text("no_token"))
+
+    async def test_guild_resolution_failure(self):
+        async def fake_guild(bot_token, channel_id):
+            return ""
+
+        with unittest.mock.patch.object(cc, "guild_id_for_channel", fake_guild):
+            out = await cc.ensure_member("bot", "", TARGET, "tok")
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["reason"], "guild_unknown")
+
+    async def test_rate_limited_join(self):
+        async def fake_member(bot_token, guild_id, uid):
+            return False
+
+        async def fake_invite(bot_token, channel_id, **kwargs):
+            return "code1"
+
+        async def fake_join(token, code):
+            return "rate_limited"
+
+        with unittest.mock.patch.object(cc, "is_member", fake_member), \
+             unittest.mock.patch.object(cc, "create_invite", fake_invite), \
+             unittest.mock.patch.object(cc, "join_invite", fake_join):
+            out = await cc.ensure_member("bot", "chan", TARGET, "tok", guild_id="1")
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["reason"], "rate_limited")
+
+    async def test_invite_link(self):
+        async def fake_invite(bot_token, channel_id, **kwargs):
+            return "abc123"
+
+        with unittest.mock.patch.object(cc, "create_invite", fake_invite):
+            self.assertEqual(
+                await cc.invite_link("bot", "chan"), "https://discord.gg/abc123"
+            )
+
+        async def broken(bot_token, channel_id, **kwargs):
+            return ""
+
+        with unittest.mock.patch.object(cc, "create_invite", broken):
+            self.assertEqual(await cc.invite_link("bot", "chan"), "")
+
+    async def test_create_invite_sends_max_age(self):
+        captured = {}
+
+        async def fake_request(method, url, token, **kwargs):
+            captured.update(kwargs)
+            captured["url"] = url
+            return 200, '{"code": "zzz"}'
+
+        with unittest.mock.patch.object(cc, "_request", fake_request):
+            code = await cc.create_invite("bot", "chan", max_age=1800)
+        self.assertEqual(code, "zzz")
+        self.assertEqual(captured["payload"]["max_age"], 1800)
+        self.assertIn("/channels/chan/invites", captured["url"])
+
+
+class TestGiveFlowText(unittest.TestCase):
+    def test_join_errors_are_human(self):
+        for reason in ("no_token", "invite_failed", "guild_unknown", "forbidden", "rate_limited"):
+            text = cc.join_error_text(reason)
+            self.assertTrue(text)
+            self.assertNotEqual(text, reason)
 
 
 if __name__ == "__main__":

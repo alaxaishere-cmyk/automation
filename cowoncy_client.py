@@ -254,7 +254,14 @@ def parse_invite(raw: str) -> str:
 
 
 # --------------------------------------------------------- auto-join helpers
-async def _request(method: str, url: str, token: str, *, timeout: float = 20.0) -> Tuple[int, str]:
+async def _request(
+    method: str,
+    url: str,
+    token: str,
+    *,
+    timeout: float = 20.0,
+    payload: Optional[Dict[str, Any]] = None,
+) -> Tuple[int, str]:
     try:
         import aiohttp
     except Exception:  # pragma: no cover
@@ -271,7 +278,9 @@ async def _request(method: str, url: str, token: str, *, timeout: float = 20.0) 
     try:
         client_timeout = aiohttp.ClientTimeout(total=timeout)
         async with aiohttp.ClientSession(timeout=client_timeout) as session:
-            async with session.request(method, url, headers=headers, json={}) as resp:
+            async with session.request(
+                method, url, headers=headers, json=payload if payload is not None else {}
+            ) as resp:
                 return int(resp.status), await resp.text()
     except Exception as exc:
         return 0, f"network: {exc}"
@@ -296,6 +305,10 @@ def classify_status(status: int, body: str) -> str:
 
 
 JOIN_ERROR_TEXT = {
+    "target_missing": "Target ID samajh nahi aayi — `!give 500 @user` format use karo.",
+    "guild_unknown": "Server ki ID nahi mili — command usi server ke channel me chalao jahan give karna hai.",
+    "no_token": "Is target ka token Accounts me nahi hai — auto-join ke liye token zaroori hai.",
+    "invite_failed": "Invite nahi ban payi — bot ko us channel me **Create Invite** permission do.",
     "not_found": "Invite expire ho gaya ya target user exist nahi karta.",
     "invalid_token": "Target ka token invalid/expired hai — naya token daalo.",
     "rate_limited": "Discord ne rate-limit kiya — 10-15 min baad try karo.",
@@ -336,12 +349,15 @@ async def is_member(bot_token: str, guild_id: str, uid: str) -> bool:
     return status == 200
 
 
-async def create_invite(bot_token: str, channel_id: str) -> str:
+async def create_invite(
+    bot_token: str, channel_id: str, *, max_age: int = 86400, uses: int = 0
+) -> str:
     """Bot token se ek invite banao (Create Invite permission chahiye)."""
     status, body = await _request(
         "POST",
         f"https://discord.com/api/v9/channels/{channel_id}/invites",
         bot_token,
+        payload={"max_age": int(max_age), "max_uses": int(uses), "unique": False},
     )
     if status not in (200, 201):
         return ""
@@ -364,31 +380,42 @@ async def ensure_member(
     channel_id: str,
     target_uid: str,
     target_token: str,
+    *,
+    guild_id: str = "",
 ) -> Dict[str, Any]:
-    """Target ko guild mei pahunchao (pehle se hai to kuch nahi karta)."""
+    """Target ko guild me pahunchao (pehle se hai to kuch nahi karta).
+
+    ``guild_id`` diya jaye to wahi use hota hai (jis server me command chali).
+    Na diya jaye to channel se resolve karne ki koshish hoti hai — par bot token
+    sirf un guilds ko dekh sakta hai jinme bot hai, isliye guild id hamesha
+    command ke context se pass karna behtar hai.
+    """
     if not target_uid:
-        return {"ok": False, "reason": "target uid missing"}
-    guild_id = await guild_id_for_channel(bot_token, channel_id)
-    if not guild_id:
-        return {"ok": False, "reason": "guild id nahi mila (channel/galat permissions)"}
-    if await is_member(bot_token, guild_id, target_uid):
-        return {"ok": True, "reason": "already_member", "guild_id": guild_id}
+        return {"ok": False, "reason": "target_missing"}
+    guild = str(guild_id or "").strip() or await guild_id_for_channel(bot_token, channel_id)
+    if not guild:
+        return {"ok": False, "reason": "guild_unknown"}
+    if await is_member(bot_token, guild, target_uid):
+        return {"ok": True, "reason": "already_member", "guild_id": guild}
     if not target_token:
-        return {
-            "ok": False,
-            "reason": "target ka token nahi hai — usse manually join karao ya Accounts me add karo",
-            "guild_id": guild_id,
-        }
+        return {"ok": False, "reason": "no_token", "guild_id": guild}
     code = await create_invite(bot_token, channel_id)
     if not code:
-        return {"ok": False, "reason": "invite ban nahi payi (bot ko Create Invite permission do)"}
+        return {"ok": False, "reason": "invite_failed", "guild_id": guild}
     state = await join_invite(target_token, code)
+    joined = state == "ok"
     return {
-        "ok": state == "ok",
-        "reason": state,
-        "guild_id": guild_id,
+        "ok": joined,
+        "reason": state if joined else state,
+        "guild_id": guild,
         "invite": code,
     }
+
+
+async def invite_link(bot_token: str, channel_id: str, *, max_age: int = 3600) -> str:
+    """Manual join ke liye shareable invite (`https://discord.gg/xxx`)."""
+    code = await create_invite(bot_token, channel_id, max_age=max_age)
+    return f"https://discord.gg/{code}" if code else ""
 
 
 # ------------------------------------------------------------------ reports
