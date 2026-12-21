@@ -184,14 +184,14 @@ class TestEnsureMember(unittest.IsolatedAsyncioTestCase):
     async def test_already_member_needs_no_invite(self):
         calls = {"invite": 0}
 
-        async def fake_member(bot_token, guild_id, uid):
-            return True
+        async def fake_state(*args, **kwargs):
+            return cc.MEMBER
 
         async def fake_invite(*args, **kwargs):
             calls["invite"] += 1
             return "abc"
 
-        with unittest.mock.patch.object(cc, "is_member", fake_member), \
+        with unittest.mock.patch.object(cc, "member_state", fake_state), \
              unittest.mock.patch.object(cc, "create_invite", fake_invite):
             out = await cc.ensure_member("bot", "chan", TARGET, None, guild_id="999")
         self.assertTrue(out["ok"])
@@ -199,8 +199,8 @@ class TestEnsureMember(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls["invite"], 0)
 
     async def test_join_with_target_token(self):
-        async def fake_member(bot_token, guild_id, uid):
-            return False
+        async def fake_state(*args, **kwargs):
+            return cc.NOT_MEMBER
 
         async def fake_invite(bot_token, channel_id, **kwargs):
             self.invite_kwargs = kwargs
@@ -209,7 +209,7 @@ class TestEnsureMember(unittest.IsolatedAsyncioTestCase):
         async def fake_join(token, code):
             return "ok"
 
-        with unittest.mock.patch.object(cc, "is_member", fake_member), \
+        with unittest.mock.patch.object(cc, "member_state", fake_state), \
              unittest.mock.patch.object(cc, "create_invite", fake_invite), \
              unittest.mock.patch.object(cc, "join_invite", fake_join):
             out = await cc.ensure_member("bot", "chan", TARGET, "user-token", guild_id="999")
@@ -218,10 +218,10 @@ class TestEnsureMember(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out["guild_id"], "999")
 
     async def test_no_target_token_gives_actionable_reason(self):
-        async def fake_member(bot_token, guild_id, uid):
-            return False
+        async def fake_state(*args, **kwargs):
+            return cc.NOT_MEMBER
 
-        with unittest.mock.patch.object(cc, "is_member", fake_member):
+        with unittest.mock.patch.object(cc, "member_state", fake_state):
             out = await cc.ensure_member("bot", "chan", TARGET, "", guild_id="999")
         self.assertFalse(out["ok"])
         self.assertEqual(out["reason"], "no_token")
@@ -237,8 +237,8 @@ class TestEnsureMember(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out["reason"], "guild_unknown")
 
     async def test_rate_limited_join(self):
-        async def fake_member(bot_token, guild_id, uid):
-            return False
+        async def fake_state(*args, **kwargs):
+            return cc.NOT_MEMBER
 
         async def fake_invite(bot_token, channel_id, **kwargs):
             return "code1"
@@ -246,7 +246,7 @@ class TestEnsureMember(unittest.IsolatedAsyncioTestCase):
         async def fake_join(token, code):
             return "rate_limited"
 
-        with unittest.mock.patch.object(cc, "is_member", fake_member), \
+        with unittest.mock.patch.object(cc, "member_state", fake_state), \
              unittest.mock.patch.object(cc, "create_invite", fake_invite), \
              unittest.mock.patch.object(cc, "join_invite", fake_join):
             out = await cc.ensure_member("bot", "chan", TARGET, "tok", guild_id="1")
@@ -281,6 +281,125 @@ class TestEnsureMember(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code, "zzz")
         self.assertEqual(captured["payload"]["max_age"], 1800)
         self.assertIn("/channels/chan/invites", captured["url"])
+
+
+class TestMemberState(unittest.IsolatedAsyncioTestCase):
+    """Bot token 403 (GUILD_MEMBERS off) ho to user token se verify."""
+
+    async def test_bot_token_200_is_member(self):
+        async def fake(method, url, token, **kw):
+            return 200, "{}"
+
+        with unittest.mock.patch.object(cc, "_request", fake):
+            self.assertEqual(await cc.member_state("bot", "1", TARGET), cc.MEMBER)
+
+    async def test_404_is_not_member(self):
+        async def fake(method, url, token, **kw):
+            return 404, "{}"
+
+        with unittest.mock.patch.object(cc, "_request", fake):
+            self.assertEqual(await cc.member_state("bot", "1", TARGET), cc.NOT_MEMBER)
+
+    async def test_403_falls_back_to_user_token(self):
+        calls = []
+
+        async def fake(method, url, token, **kw):
+            calls.append(token)
+            if token == "bot-token":
+                return 403, "Missing Access"
+            return 200, "{}"
+
+        with unittest.mock.patch.object(cc, "_request", fake):
+            state = await cc.member_state("bot-token", "1", TARGET, ["user-token"])
+        self.assertEqual(state, cc.MEMBER)
+        self.assertEqual(calls, ["bot-token", "user-token"])
+
+    async def test_all_403_is_unknown(self):
+        async def fake(method, url, token, **kw):
+            return 403, "Missing Access"
+
+        with unittest.mock.patch.object(cc, "_request", fake):
+            state = await cc.member_state("bot-token", "1", TARGET, ["u1", "u2"])
+        self.assertEqual(state, cc.UNKNOWN)
+
+    async def test_missing_ids_unknown(self):
+        self.assertEqual(await cc.member_state("bot", "", TARGET), cc.UNKNOWN)
+
+
+class TestEnsureMemberUnverified(unittest.IsolatedAsyncioTestCase):
+    async def test_unknown_without_token_does_not_block(self):
+        async def fake_state(*args, **kwargs):
+            return cc.UNKNOWN
+
+        with unittest.mock.patch.object(cc, "member_state", fake_state):
+            out = await cc.ensure_member("bot", "chan", TARGET, "", guild_id="9")
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["reason"], "unverified")
+
+    async def test_unknown_with_token_tries_join(self):
+        async def fake_state(*args, **kwargs):
+            return cc.UNKNOWN
+
+        async def fake_invite(bot_token, channel_id, **kw):
+            return "code"
+
+        async def fake_join(token, code):
+            return "ok"
+
+        with unittest.mock.patch.object(cc, "member_state", fake_state), \
+             unittest.mock.patch.object(cc, "create_invite", fake_invite), \
+             unittest.mock.patch.object(cc, "join_invite", fake_join):
+            out = await cc.ensure_member("bot", "chan", TARGET, "tok", guild_id="9")
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["invite"], "code")
+
+
+class TestInviteSharing(unittest.IsolatedAsyncioTestCase):
+    async def test_invite_for_share_ok(self):
+        async def fake(method, url, token, **kw):
+            return 201, json.dumps({"code": "xyz9"})
+
+        with unittest.mock.patch.object(cc, "_request", fake):
+            out = await cc.invite_for_share("bot", "chan")
+        self.assertEqual(out["link"], "https://discord.gg/xyz9")
+        self.assertEqual(out["reason"], "ok")
+
+    async def test_invite_for_share_forbidden(self):
+        async def fake(method, url, token, **kw):
+            return 403, ""
+
+        with unittest.mock.patch.object(cc, "_request", fake):
+            out = await cc.invite_for_share("bot", "chan")
+        self.assertEqual(out["link"], "")
+        self.assertIn("Create Invite", cc.invite_error_text(out["reason"]))
+
+    async def test_invite_for_share_missing_channel(self):
+        out = await cc.invite_for_share("bot", "")
+        self.assertEqual(out["reason"], "channel_missing")
+
+    async def test_dm_invite_sent(self):
+        calls = []
+
+        async def fake(method, url, token, **kw):
+            calls.append(url)
+            if url.endswith("/users/@me/channels"):
+                return 200, json.dumps({"id": "dm1"})
+            return 200, "{}"
+
+        with unittest.mock.patch.object(cc, "_request", fake):
+            state = await cc.dm_invite("bot", TARGET, "https://discord.gg/x")
+        self.assertEqual(state, "sent")
+        self.assertTrue(calls[1].endswith("/channels/dm1/messages"))
+
+    async def test_dm_blocked(self):
+        async def fake(method, url, token, **kw):
+            return 403, ""
+
+        with unittest.mock.patch.object(cc, "_request", fake):
+            self.assertEqual(await cc.dm_invite("bot", TARGET, "link"), "blocked")
+
+    async def test_dm_without_args(self):
+        self.assertEqual(await cc.dm_invite("bot", "", ""), "failed")
 
 
 class TestGiveFlowText(unittest.TestCase):

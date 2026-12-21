@@ -152,8 +152,9 @@ Buttons: **➕ Add Unlimited Keys** (Captchaly) · **🔄 Refresh Balances** · 
 2. **Reserve** — har account me `GIVE_RESERVE` (default `1000`) cowoncy bacha rehta hai, poora account khali nahi hota.
 3. **Cap** — ek command me max `GIVE_MAX_TOTAL` (default `5000000`).
 4. **Target auto-join** — target us server me hai kya? Nahi hai aur uska token Accounts me hai → bot usi channel me invite banata hai aur target ko **join karata hai**, 2s baad membership verify, phir transfer.
-   - Token nahi hai → card ek **invite link** (`discord.gg/...`) deta hai — client join kare, phir **✅ Execute** dobara (button wahin rehta hai).
-   - Bot ko **Create Invite** permission nahi hai → wahi card bata deta hai, koi transfer nahi hota.
+   - Membership check pehle **bot token** se, aur `403` (GUILD_MEMBERS intent off) par **engine account ke user token** se — isliye intent ki zaroorat nahi. Verify na ho paye to give block nahi hota (OwO khud batata hai).
+   - Client ka token nahi hai → bot **invite link banata hai aur DM karta hai**, saath me card me link (1 hour valid) — client join kare, phir **✅ Execute**. **📨 Invite Client** button se kabhi bhi dobara invite bhej sakte ho.
+   - **Create Invite** permission nahi hai → card me asli reason (permission/channel) + fix steps, koi transfer nahi hota.
 5. **Whitelist** — default sirf `GIVE_ALLOWED_IDS` wali IDs ko give allowed hai.
 6. **Gap** — har give ke beech 7–8s, taaki OwO rate-limit / farming flag na lage.
 7. **Verify + log** — har step ka balance delta check hota hai aur `data/give_log.jsonl` me record jata hai.
