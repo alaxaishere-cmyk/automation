@@ -216,6 +216,151 @@ class TestMisc(unittest.TestCase):
         self.assertIn("moved 100", text)
 
 
+class TestBotAuthHeader(unittest.TestCase):
+    """Bot token ke saath `Bot ` prefix — warna Discord 401 deta hai."""
+
+    def test_bot_prefix_added(self):
+        self.assertEqual(cc.auth_header("MTIz.abc.def", True), "Bot MTIz.abc.def")
+
+    def test_user_token_untouched(self):
+        self.assertEqual(cc.auth_header("MTIz.abc.def"), "MTIz.abc.def")
+
+    def test_prefix_not_doubled(self):
+        self.assertEqual(cc.auth_header("Bot MTIz.abc.def", True), "Bot MTIz.abc.def")
+
+    def test_empty(self):
+        self.assertEqual(cc.auth_header("", True), "")
+
+    def test_401_text_is_token_hint(self):
+        text = cc.invite_error_text("http_401")
+        self.assertIn("401", text)
+        self.assertIn("DISCORD_BOT_TOKEN", text)
+
+
+class TestInviteAuth(unittest.IsolatedAsyncioTestCase):
+    async def test_invite_uses_bot_auth(self):
+        calls = []
+
+        async def fake_request(method, url, token, **kwargs):
+            calls.append((token, kwargs.get("bot_auth")))
+            return 200, '{"code": "abc123"}'
+
+        with unittest.mock.patch.object(cc, "_request", fake_request):
+            share = await cc.invite_for_share("bottoken", "55")
+        self.assertEqual(share["link"], "https://discord.gg/abc123")
+        self.assertEqual(calls[0], ("bottoken", True))
+
+    async def test_invite_falls_back_to_user_token(self):
+        calls = []
+
+        async def fake_request(method, url, token, **kwargs):
+            calls.append((token, kwargs.get("bot_auth")))
+            if token == "bottoken":
+                return 401, '{"message": "401: Unauthorized"}'
+            return 200, '{"code": "usercode"}'
+
+        with unittest.mock.patch.object(cc, "_request", fake_request), \
+             unittest.mock.patch.object(cc, "dm_invite", lambda *a, **k: "sent"):
+            share = await cc.invite_for_share(
+                "bottoken", "55", user_tokens=["usertoken"]
+            )
+        self.assertEqual(share["link"], "https://discord.gg/usercode")
+        self.assertEqual(calls, [("bottoken", True), ("usertoken", False)])
+
+    async def test_member_state_uses_bot_prefix_then_user_tokens(self):
+        calls = []
+
+        async def fake_request(method, url, token, **kwargs):
+            calls.append((token, kwargs.get("bot_auth")))
+            if token == "bottoken":
+                return 403, "{}"
+            return 404, "{}"
+
+        with unittest.mock.patch.object(cc, "_request", fake_request):
+            state = await cc.member_state("bottoken", "g", "u", ["usertoken"])
+        self.assertEqual(state, cc.NOT_MEMBER)
+        self.assertEqual(calls[0], ("bottoken", True))
+        self.assertEqual(calls[1], ("usertoken", None))
+
+    async def test_dm_invite_uses_bot_auth(self):
+        calls = []
+
+        async def fake_request(method, url, token, **kwargs):
+            calls.append(kwargs.get("bot_auth"))
+            if url.endswith("/users/@me/channels"):
+                return 200, '{"id": "999"}'
+            return 200, "{}"
+
+        with unittest.mock.patch.object(cc, "_request", fake_request):
+            state = await cc.dm_invite("bottoken", "42", "https://discord.gg/abc")
+        self.assertEqual(state, "sent")
+        self.assertEqual(calls, [True, True])
+
+
+class TestEnsureMemberFallback(unittest.IsolatedAsyncioTestCase):
+    """Bot token 401 ho to invite target/user token se bane, phir join ho."""
+
+    async def test_invite_falls_back_to_target_token(self):
+        calls = []
+
+        async def fake_request(method, url, token, **kwargs):
+            calls.append((method, url, token, kwargs.get("bot_auth")))
+            if "/members/" in url:
+                if token == "bottoken":
+                    return 403, "{}"          # GUILD_MEMBERS intent off
+                return 404, "{}"              # target abhi member nahi
+            if "/invites" in url and method == "POST":
+                if token == "bottoken":
+                    return 401, '{"message": "401: Unauthorized"}'
+                return 200, '{"code": "xyz789"}'
+            if url.endswith("/invites/xyz789"):
+                return 204, ""
+            return 404, "{}"
+
+        with unittest.mock.patch.object(cc, "_request", fake_request):
+            out = await cc.ensure_member(
+                "bottoken", "55", TARGET, "targettoken",
+                guild_id="111", user_tokens=["targettoken"],
+            )
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["invite"], "xyz789")
+        # bot token call me prefix flag True, user token call me False/None
+        invite_calls = [c for c in calls if c[0] == "POST" and c[1].endswith("/invites")]
+        self.assertEqual(invite_calls[0][3], True)
+        self.assertIn(False, [c[3] for c in invite_calls[1:]])
+
+    async def test_invite_failure_reason_survives(self):
+        async def fake_request(method, url, token, **kwargs):
+            if "/members/" in url:
+                return 404, "{}"
+            return 401, '{"message": "401: Unauthorized"}'
+
+        with unittest.mock.patch.object(cc, "_request", fake_request):
+            out = await cc.ensure_member(
+                "bottoken", "55", TARGET, "targettoken", guild_id="111"
+            )
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["reason"], "invite_failed")
+
+
+class TestNoUserCard(unittest.TestCase):
+    """OwO ka 'cannot find that user' → 🚷 no_user card (parse engine side)."""
+
+    def test_card_shows_no_user(self):
+        text = cc.give_report_lines(
+            {
+                "target": TARGET,
+                "moved_total": 0,
+                "results": [
+                    {"name": "killer", "state": "no_user", "amount": 100,
+                     "confirm": "no_prompt"},
+                ],
+            }
+        )
+        self.assertIn("🚷", text)
+        self.assertIn("1 step(s) fail", text)
+
+
 class TestEnsureMember(unittest.IsolatedAsyncioTestCase):
     """`!give` ka auto-join: pehle server me, phir transfer."""
 

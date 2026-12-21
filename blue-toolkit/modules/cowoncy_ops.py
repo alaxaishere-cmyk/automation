@@ -58,11 +58,20 @@ COMP_TYPE_NAMES = {
     18: "label",
 }
 
+# OwO ko target hi nahi mila — client us server me join nahi hai.
+GIVE_NO_USER_PATTERNS = (
+    "cannot find that user",
+    "can't find that user",
+    "couldn't find that user",
+    "could not find that user",
+    "unknown user",
+    "no user found",
+    "that user doesn't exist",
+)
+
 GIVE_DISABLED_PATTERNS = (
     "owo give is disabled",
     "gifts are disabled",
-    "cannot find that user",
-    "unknown user",
     "you can't transfer",
 )
 
@@ -102,6 +111,8 @@ def parse_give(text: str) -> Dict[str, Any]:
     body = str(text or "").lower()
     if not body:
         return {"state": "unknown", "amount": None}
+    if any(needle in body for needle in GIVE_NO_USER_PATTERNS):
+        return {"state": "no_user", "amount": None}
     if any(needle in body for needle in INSUFFICIENT_PATTERNS):
         return {"state": "insufficient", "amount": None}
     if any(needle in body for needle in GIVE_DISABLED_PATTERNS):

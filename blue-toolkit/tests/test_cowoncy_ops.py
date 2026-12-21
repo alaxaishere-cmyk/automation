@@ -27,6 +27,25 @@ from modules.cowoncy_ops import (  # noqa: E402
 )
 
 
+class TestParseGiveNoUser(unittest.TestCase):
+    """OwO ko target nahi mila → ``no_user`` (refused/unknown nahi)."""
+
+    def test_cannot_find_that_user(self):
+        self.assertEqual(parse_give("I cannot find that user!").get("state"), "no_user")
+
+    def test_apostrophe_variant(self):
+        self.assertEqual(parse_give("couldn't find that user").get("state"), "no_user")
+
+    def test_unknown_user(self):
+        self.assertEqual(parse_give("unknown user").get("state"), "no_user")
+
+    def test_gave_still_ok(self):
+        self.assertEqual(
+            parse_give("**killer** gave **100** cowoncy to **BLUEX**!").get("state"),
+            "ok",
+        )
+
+
 class TestParseCash(unittest.TestCase):
     def test_has_form(self):
         self.assertEqual(
@@ -53,7 +72,7 @@ class TestParseGive(unittest.TestCase):
 
     def test_refused(self):
         self.assertEqual(parse_give("owo give is disabled here")["state"], "refused")
-        self.assertEqual(parse_give("i cannot find that user")["state"], "refused")
+        self.assertEqual(parse_give("you can't transfer to bots")["state"], "refused")
 
     def test_unknown(self):
         self.assertEqual(parse_give("")["state"], "unknown")
