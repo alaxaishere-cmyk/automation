@@ -308,7 +308,8 @@ JOIN_ERROR_TEXT = {
     "target_missing": "Target ID samajh nahi aayi — `!give 500 @user` format use karo.",
     "guild_unknown": "Server ki ID nahi mili — command usi server ke channel me chalao jahan give karna hai.",
     "no_token": "Is target ka token Accounts me nahi hai — auto-join ke liye token zaroori hai.",
-    "invite_failed": "Invite nahi ban payi — bot ko us channel me **Create Invite** permission do.",
+    "invite_failed": "Invite nahi ban payi.",
+    "unverified": "Membership verify nahi ho payi (bot me GUILD_MEMBERS intent nahi) — give try kiya ja raha hai.",
     "not_found": "Invite expire ho gaya ya target user exist nahi karta.",
     "invalid_token": "Target ka token invalid/expired hai — naya token daalo.",
     "rate_limited": "Discord ne rate-limit kiya — 10-15 min baad try karo.",
@@ -342,11 +343,53 @@ async def guild_id_for_channel(bot_token: str, channel_id: str) -> str:
     return str(doc.get("guild_id") or "") if isinstance(doc, dict) else ""
 
 
+MEMBER_URL = "https://discord.com/api/v9/guilds/{guild}/members/{uid}"
+
+MEMBER = "member"
+NOT_MEMBER = "not_member"
+UNKNOWN = "unknown"
+
+
 async def is_member(bot_token: str, guild_id: str, uid: str) -> bool:
+    """Purana bool helper — sirf 200 par True (unverified ko False maanta hai)."""
     status, _ = await _request(
-        "GET", f"https://discord.com/api/v9/guilds/{guild_id}/members/{uid}", bot_token
+        "GET", MEMBER_URL.format(guild=guild_id, uid=uid), bot_token
     )
     return status == 200
+
+
+async def member_state(
+    bot_token: str,
+    guild_id: str,
+    uid: str,
+    user_tokens: Sequence[str] = (),
+) -> str:
+    """``member`` / ``not_member`` / ``unknown``.
+
+    Bot token se Get Member sirf tab chalta hai jab bot me **GUILD_MEMBERS**
+    privileged intent ON ho — warna Discord 403 deta hai. Pehle bot token se
+    try, phir (403/unknown par) engine ke user tokens se — user token ko intent
+    ki zaroorat nahi hoti.
+    """
+    if not guild_id or not uid:
+        return UNKNOWN
+
+    url = MEMBER_URL.format(guild=guild_id, uid=uid)
+    status, _ = await _request("GET", url, bot_token)
+    if status == 200:
+        return MEMBER
+    if status == 404:
+        return NOT_MEMBER
+
+    for token in [str(t or "").strip() for t in user_tokens][:3]:
+        if not token:
+            continue
+        status, _ = await _request("GET", url, token)
+        if status == 200:
+            return MEMBER
+        if status == 404:
+            return NOT_MEMBER
+    return UNKNOWN
 
 
 async def create_invite(
@@ -382,6 +425,7 @@ async def ensure_member(
     target_token: str,
     *,
     guild_id: str = "",
+    user_tokens: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Target ko guild me pahunchao (pehle se hai to kuch nahi karta).
 
@@ -395,8 +439,13 @@ async def ensure_member(
     guild = str(guild_id or "").strip() or await guild_id_for_channel(bot_token, channel_id)
     if not guild:
         return {"ok": False, "reason": "guild_unknown"}
-    if await is_member(bot_token, guild, target_uid):
+
+    state = await member_state(bot_token, guild, target_uid, user_tokens)
+    if state == MEMBER:
         return {"ok": True, "reason": "already_member", "guild_id": guild}
+    if state == UNKNOWN and not target_token:
+        # Verify nahi ho paya — block mat karo, OwO khud batayega.
+        return {"ok": True, "reason": "unverified", "guild_id": guild}
     if not target_token:
         return {"ok": False, "reason": "no_token", "guild_id": guild}
     code = await create_invite(bot_token, channel_id)
@@ -416,6 +465,89 @@ async def invite_link(bot_token: str, channel_id: str, *, max_age: int = 3600) -
     """Manual join ke liye shareable invite (`https://discord.gg/xxx`)."""
     code = await create_invite(bot_token, channel_id, max_age=max_age)
     return f"https://discord.gg/{code}" if code else ""
+
+
+async def invite_for_share(
+    bot_token: str, channel_id: str, *, max_age: int = 3600
+) -> Dict[str, str]:
+    """Invite + uske fail hone ka asli reason (permission / channel type)."""
+    if not channel_id:
+        return {"link": "", "reason": "channel_missing"}
+    status, body = await _request(
+        "POST",
+        f"https://discord.com/api/v9/channels/{channel_id}/invites",
+        bot_token,
+        payload={"max_age": int(max_age), "max_uses": 0, "unique": False},
+    )
+    if status in (200, 201):
+        code = ""
+        try:
+            doc = json.loads(body)
+            code = str((doc or {}).get("code") or "") if isinstance(doc, dict) else ""
+        except Exception:
+            code = ""
+        if code:
+            return {"link": f"https://discord.gg/{code}", "reason": "ok"}
+        return {"link": "", "reason": "invite_unreadable"}
+    if status == 403:
+        return {"link": "", "reason": "forbidden"}
+    if status == 404:
+        return {"link": "", "reason": "channel_not_found"}
+    return {"link": "", "reason": f"http_{status}" if status else "network"}
+
+
+INVITE_ERROR_TEXT = {
+    "forbidden": "Bot ko us channel me **Create Invite** permission nahi mili.",
+    "channel_not_found": "Channel nahi mila — command kisi text channel me chalao.",
+    "channel_missing": "Channel ID nahi mili — command server ke text channel me chalao.",
+    "invite_unreadable": "Invite ban gaya par code nahi padha ja saka — dobara try karo.",
+}
+
+
+def invite_error_text(reason: Any) -> str:
+    text = str(reason or "").strip()
+    if text in INVITE_ERROR_TEXT:
+        return INVITE_ERROR_TEXT[text]
+    if text.startswith("http_"):
+        return f"Discord ne error diya ({text[5:]}) — thodi der baad try karo."
+    if text == "network":
+        return "Network error — VPS ka internet check karo."
+    return text or "Invite nahi ban payi."
+
+
+async def dm_invite(bot_token: str, uid: str, link: str) -> str:
+    """Client ko invite link DM karo. ``sent`` / ``blocked`` / ``failed``."""
+    if not uid or not link:
+        return "failed"
+    status, body = await _request(
+        "POST",
+        "https://discord.com/api/v9/users/@me/channels",
+        bot_token,
+        payload={"recipient_id": str(uid)},
+    )
+    if status not in (200, 201):
+        return "blocked" if status in (400, 403) else "failed"
+    try:
+        import json as _json
+
+        channel_id = str((_json.loads(body) or {}).get("id") or "")
+    except Exception:
+        channel_id = ""
+    if not channel_id:
+        return "failed"
+    status, _ = await _request(
+        "POST",
+        f"https://discord.com/api/v9/channels/{channel_id}/messages",
+        bot_token,
+        payload={
+            "content": (
+                f"Yeh raha invite — join karke mujhe bata dena, phir cowoncy aa jayegi: {link}"
+            )
+        },
+    )
+    if status in (200, 201):
+        return "sent"
+    return "blocked" if status == 403 else "failed"
 
 
 # ------------------------------------------------------------------ reports

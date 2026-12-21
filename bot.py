@@ -9,7 +9,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import discord
 import psutil
@@ -1626,6 +1626,67 @@ class GiveConfirmView(discord.ui.View):
             return False
         return True
 
+    def _context_ids(self, interaction: discord.Interaction) -> Tuple[str, str]:
+        """Command/button wale server + channel ki IDs."""
+        guild_id = self.guild_id or str(getattr(interaction, "guild_id", "") or "")
+        channel_id = self.channel_id or str(getattr(interaction, "channel_id", "") or "")
+        guild = getattr(interaction, "guild", None)
+        if not guild_id and guild is not None:
+            guild_id = str(guild.id)
+        if not channel_id and guild is not None:
+            for chan in guild.text_channels:
+                try:
+                    if chan.permissions_for(guild.me).create_instant_invite:
+                        channel_id = str(chan.id)
+                        break
+                except Exception:
+                    continue
+        return guild_id, channel_id
+
+    @discord.ui.button(label="📨  Invite Client", style=discord.ButtonStyle.secondary)
+    async def invite_client_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        """Client ko invite banao + DM karo (give se pehle join karane ke liye)."""
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.defer()
+        bot_token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
+        _, channel_id = self._context_ids(interaction)
+        if not bot_token or not channel_id:
+            await interaction.followup.send(
+                "Bot token / channel missing — command server ke text channel me chalao.",
+                ephemeral=True,
+            )
+            return
+        share = await cowoncy_client.invite_for_share(bot_token, channel_id)
+        link = str(share.get("link") or "")
+        if not link:
+            await interaction.followup.send(
+                embed=build_toast_embed(
+                    "Invite Nahi Ban Payi",
+                    f"{cowoncy_client.invite_error_text(share.get('reason'))}\n"
+                    "Channel → Permissions → **NEXCORD** → **Create Invite** ON karo.",
+                    COLOR_STOPPED,
+                ),
+                ephemeral=True,
+            )
+            return
+        dm = await cowoncy_client.dm_invite(bot_token, self.target_uid, link)
+        dm_line = {
+            "sent": "📨 Client ko DM bhej diya.",
+            "blocked": "📨 Client ke DM band hain — link khud bhej do.",
+            "failed": "📨 DM nahi gaya — link khud bhej do.",
+        }.get(dm, "")
+        await interaction.followup.send(
+            embed=build_toast_embed(
+                "Invite Ready",
+                f"{link}\n{dm_line}\n\nClient join kare, phir **✅ Execute** dabao.",
+                COLOR_ONLINE,
+            ),
+            ephemeral=True,
+        )
+
     @discord.ui.button(label="✅  Execute", style=discord.ButtonStyle.success)
     async def execute(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await self.bot.ensure_authorized(interaction):
@@ -1636,20 +1697,7 @@ class GiveConfirmView(discord.ui.View):
         bot_token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
 
         # Jis server me command chali wahi target server hai.
-        guild_id = self.guild_id
-        channel_id = self.channel_id
-        if not guild_id and getattr(interaction, "guild_id", None):
-            guild_id = str(interaction.guild_id)
-        if not channel_id and getattr(interaction, "channel_id", None):
-            channel_id = str(interaction.channel_id)
-        if not channel_id and interaction.guild is not None:
-            for chan in interaction.guild.text_channels:
-                perms = chan.permissions_for(interaction.guild.me)
-                if perms.create_instant_invite:
-                    channel_id = str(chan.id)
-                    break
-        if not guild_id and interaction.guild is not None:
-            guild_id = str(interaction.guild.id)
+        guild_id, channel_id = self._context_ids(interaction)
 
         # 1) Target server me hai? Nahi to pehle join karao (token ho to).
         join_note = ""
@@ -1665,6 +1713,11 @@ class GiveConfirmView(discord.ui.View):
             )
             return
 
+        user_tokens = [
+            str(acc.get("token") or "")
+            for acc in accounts
+            if str(acc.get("token") or "").strip()
+        ]
         try:
             join = await cowoncy_client.ensure_member(
                 bot_token,
@@ -1672,6 +1725,7 @@ class GiveConfirmView(discord.ui.View):
                 self.target_uid,
                 target_token,
                 guild_id=guild_id,
+                user_tokens=user_tokens,
             )
         except Exception as exc:
             join = {"ok": False, "reason": f"error: {exc}"}
@@ -1679,38 +1733,51 @@ class GiveConfirmView(discord.ui.View):
         if join.get("ok"):
             if join.get("reason") == "already_member":
                 join_note = "🔗 Target pehle se server me tha."
+            elif join.get("reason") == "unverified":
+                join_note = (
+                    "⚠️ Membership verify nahi ho payi (bot me **GUILD_MEMBERS** intent off hai) — "
+                    "give try kar rahe hain, OwO khud batayega."
+                )
             else:
                 join_note = (
                     f"🔗 Target ko server me join karaya (`{join.get('invite')}`) — ab give."
                 )
                 await asyncio.sleep(2.0)  # Discord membership settle hone do
-                still_in = await cowoncy_client.is_member(
-                    bot_token, str(join.get("guild_id") or guild_id), self.target_uid
+                after = await cowoncy_client.member_state(
+                    bot_token,
+                    str(join.get("guild_id") or guild_id),
+                    self.target_uid,
+                    user_tokens,
                 )
-                if not still_in:
+                if after == cowoncy_client.NOT_MEMBER:
                     join_note = (
-                        "⚠️ Join hua par membership confirm nahi hui — target ko "
+                        "⚠️ Join call hua par membership confirm nahi hui — target ko "
                         "manually join karao, phir dobara `!give`."
                     )
         else:
             reason = str(join.get("reason") or "")
             extra = ""
-            link = ""
-            if reason == "no_token":
-                link = await cowoncy_client.invite_link(bot_token, channel_id)
-                extra = (
-                    "\n\n**Ye invite link us client ko bhej do:**\n"
-                    f"{link}\n"
-                    "Join hone ke baad **Execute** dobara dabao (ya `!give` dobara chalao).\n"
-                    "Permanent fix: us id ka token 👤 **Accounts** me add karo — phir auto-join khud ho jayega."
-                    if link
-                    else "\n\nPersistent fix: us id ka token 👤 **Accounts** me add karo."
-                )
-            elif reason == "invite_failed":
-                extra = (
-                    "\n\nChannel → Permissions → **NEXCORD** → "
-                    "**Create Invite** ON karo, phir **✅ Execute** dobara dabao."
-                )
+            if reason in ("no_token", "invite_failed", "forbidden", "not_found"):
+                share = await cowoncy_client.invite_for_share(bot_token, channel_id)
+                link = str(share.get("link") or "")
+                if link:
+                    dm = await cowoncy_client.dm_invite(bot_token, self.target_uid, link)
+                    dm_line = {
+                        "sent": "📨 Invite **client ko DM** kar diya — join karte hi **✅ Execute** dabao.",
+                        "blocked": "📨 Client ke DM band hain — neeche wala link khud bhej do.",
+                        "failed": "📨 DM nahi gaya — neeche wala link khud bhej do.",
+                    }.get(dm, "")
+                    extra = f"\n\n**Invite link (1 hour valid):**\n{link}\n{dm_line}"
+                else:
+                    extra = (
+                        f"\n\n{cowoncy_client.invite_error_text(share.get('reason'))}"
+                        "\nChannel → Permissions → **NEXCORD** → **Create Invite** ON karo."
+                    )
+                if reason == "no_token":
+                    extra += (
+                        "\n\nPermanent fix: us client ka token 👤 **Accounts** me add karo — "
+                        "phir auto-join khud ho jayega."
+                    )
             elif reason == "guild_unknown":
                 extra = "\n\nCommand usi server ke channel me chalao jahan give karna hai."
             await interaction.edit_original_response(
