@@ -107,16 +107,35 @@ blue-toolkit/
 ├── neura_setup.py           interactive setup / repair
 ├── captcha_doctor.py        captcha health check (new)
 ├── install_blue_toolkit.sh  1-command installer (new)
-├── cogs/                    commands (grinding, quests, security, ...)
+├── cogs/                    commands (grinding, quests, security, cowoncy_ops)
 ├── modules/
 │   ├── captcha_solver.py    multi-engine letterword solver (rebuilt)
 │   ├── nhuntbotsolver.py    glyph templates + fuzzy matcher (new)
 │   ├── web_solver.py        hCaptcha solver, sitekey auto-detect (rebuilt)
+│   ├── cowoncy_ops.py       cash/give parsing + transfer planning (pure helpers)
 │   └── services/            captchaly / yescaptcha / nopecha / anticaptcha
 ├── dashboard/               Flask UI (templates, css, js)
 ├── models/best.onnx         local letter model
-└── tests/test_captcha.py    unit tests (new)
+└── tests/                   captcha + cowoncy_ops unit tests
 ```
+
+---
+
+### 📥 Remote cowoncy ops (panel queue)
+
+The panel (`/root/automation`) cannot share asyncio objects with the engine, so
+`cogs/cowoncy_ops.py` watches a file queue instead of opening a port:
+
+```
+data/remote/<id>.req.json      panel writes  {action: "cash" | "give", ...}
+data/remote/<id>.claimed       this cog takes it
+data/remote/<id>.res.json      engine writes {ok, accounts | results, moved_total}
+```
+
+`action: "cash"` sends `owo cash` from every account; `action: "give"` sends
+`owo give <@target> <amount>` per planned step, waits 7 s between accounts and
+verifies each transfer by balance delta. Results are written back atomically, so
+a restart mid-run never leaves a half-written file.
 
 ---
 

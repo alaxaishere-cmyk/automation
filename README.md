@@ -120,6 +120,38 @@ Apne Discord server ke kisi bhi channel me type karein:
 | `/start` or `!start` | Seedha cloud instance start karta hai |
 | `/stop` or `!stop` | Running cloud instance turant stop karta hai |
 | `/status` or `!status` | Current live telemetry aur dashboard dikhata hai |
+| `/stock` or `!stock` | **Cowoncy Stock** — saare accounts ka total ek card me. `live:True` ya card ka **🔄 Refresh** = har account se fresh `owo cash` |
+| `/give` or `!give` | **Cowoncy Give** (admin only) — `!give 500000 @user` → pehle plan card, phir **✅ Execute** par multi-account transfer. Target server me nahi hai to pehle usse join karaya jata hai (target ka token Accounts me hona chahiye) |
+
+
+### 💸 `!stock` / `!give` (admin only)
+
+```
+!stock                 → last-known balances + TOTAL (turant, 0 network)
+!stock live:True       → har account se `owo cash` bhejke fresh figure (~15s)
+!give 500000 @user     → plan card → ✅ Execute / ❌ Cancel
+```
+
+**Safe give kaise chalta hai**
+
+1. **Plan pehle** — kaunsa account kitna dega, total, aur shortfall. Kuch bhi tab tak nahi jata jab tak ✅ Execute nahi dabate.
+2. **Reserve** — har account me `GIVE_RESERVE` (default `1000`) cowoncy bacha rehta hai, poora account khali nahi hota.
+3. **Cap** — ek command me max `GIVE_MAX_TOTAL` (default `5000000`).
+4. **Target check** — target us server me hai kya? Nahi hai aur uska token Accounts me hai → bot invite banata hai aur target ko join karata hai, phir transfer hota hai. Token nahi hai → card saaf bata dega, kuch transfer nahi hota.
+5. **Whitelist** — default sirf `GIVE_ALLOWED_IDS` wali IDs ko give allowed hai.
+6. **Gap** — har give ke beech 7–8s, taaki OwO rate-limit / farming flag na lage.
+7. **Verify + log** — har step ka balance delta check hota hai aur `data/give_log.jsonl` me record jata hai.
+
+`.env` knobs (optional):
+
+```bash
+GIVE_RESERVE=1000
+GIVE_MAX_TOTAL=5000000
+GIVE_MIN=10
+GIVE_ALLOWED_IDS=1413976491439554631
+```
+
+> ⚠️ Ek hi target ko bahut saare accounts se cowoncy bhejna OwO ki nazar me farming lagta hai. Chhote amounts, lambe gaps rakhein — ban ka risk aapke accounts par hai.
 
 ---
 

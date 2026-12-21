@@ -1,0 +1,437 @@
+"""Panel ↔ engine bridge for Cowoncy (``!stock`` / ``!give``).
+
+The engine (blue-toolkit) is the only process that can act *as* the accounts.
+The panel cannot poke its RAM, so both sides talk through a tiny file queue:
+
+    <neuraself dir>/data/remote/<id>.req.json   ← panel likhta hai
+    <neuraself dir>/data/remote/<id>.res.json   ← engine jawab deta hai
+
+No ports, no tokens in URLs, restart-safe. Everything here is pure/sync except
+the optional auto-join helpers; the Discord layer lives in ``bot.py``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+STATS_FILENAME = "stats.json"
+REMOTE_DIRNAME = ("data", "remote")
+
+DEFAULT_RESERVE = 1_000
+DEFAULT_MAX_TOTAL = 5_000_000
+DEFAULT_MIN_GIVE = 10
+DEFAULT_GIVE_DELAY_SEC = 8.0
+DEFAULT_MAX_STEPS = 30
+
+INVITE_RE = re.compile(r"([a-zA-Z0-9\-_]{2,32})")
+
+
+# ------------------------------------------------------------------- paths
+def remote_dir(base_dir: Any) -> Path:
+    return Path(base_dir).joinpath(*REMOTE_DIRNAME)
+
+
+def stats_path(base_dir: Any) -> Path:
+    return Path(base_dir) / "data" / STATS_FILENAME
+
+
+def _read_json(path: Path) -> Dict[str, Any]:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+# ---------------------------------------------------------------- balances
+def read_balances(base_dir: Any, names: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
+    """Fast (last-known) balances from the engine's ``data/stats.json``."""
+    names = names or {}
+    doc = _read_json(stats_path(base_dir))
+    rows: List[Dict[str, Any]] = []
+    for uid, entry in doc.items():
+        if not isinstance(entry, dict):
+            continue
+        cash = entry.get("current_cash")
+        if cash is None:
+            cash = entry.get("cash")
+        try:
+            value = max(0, int(cash or 0))
+        except (TypeError, ValueError):
+            value = 0
+        rows.append(
+            {
+                "uid": str(uid),
+                "name": str(names.get(str(uid)) or entry.get("username") or uid),
+                "cash": value,
+            }
+        )
+    rows.sort(key=lambda row: row["cash"], reverse=True)
+    return rows
+
+
+def total(rows: Sequence[Dict[str, Any]]) -> int:
+    try:
+        return sum(max(0, int(row.get("cash") or 0)) for row in rows)
+    except (TypeError, ValueError):
+        return 0
+
+
+def account_names(accounts: Sequence[Dict[str, Any]]) -> Dict[str, str]:
+    """``accounts.json`` rows → ``{uid: name}``."""
+    out: Dict[str, str] = {}
+    for row in accounts or []:
+        token = str(row.get("token") or "")
+        uid = str(row.get("id") or row.get("user_id") or "")
+        if not uid and token:
+            uid = _uid_from_token(token)
+        name = str(row.get("name") or "").strip()
+        if uid and name:
+            out[uid] = name
+    return out
+
+
+def _uid_from_token(token: str) -> str:
+    try:
+        import base64
+
+        segment = str(token or "").split(".")[0]
+        padded = segment + "=" * (-len(segment) % 4)
+        value = base64.b64decode(padded).decode("utf-8", "ignore").strip()
+        return value if value.isdigit() else ""
+    except Exception:
+        return ""
+
+
+def token_for_uid(accounts: Sequence[Dict[str, Any]], uid: str) -> str:
+    uid = str(uid or "").strip()
+    for row in accounts or []:
+        token = str(row.get("token") or "")
+        row_uid = str(row.get("id") or row.get("user_id") or "") or _uid_from_token(token)
+        if row_uid == uid:
+            return token
+    return ""
+
+
+# ------------------------------------------------------------------- queue
+def submit_request(base_dir: Any, payload: Dict[str, Any]) -> str:
+    """Write a request for the engine; returns the request id."""
+    rid = uuid.uuid4().hex[:12]
+    folder = remote_dir(base_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    doc = dict(payload or {})
+    doc["id"] = rid
+    doc["created_at"] = time.time()
+    tmp = folder / f"{rid}.req.json.tmp"
+    tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    tmp.replace(folder / f"{rid}.req.json")
+    return rid
+
+
+def fetch_result(base_dir: Any, rid: str) -> Optional[Dict[str, Any]]:
+    path = remote_dir(base_dir) / f"{rid}.res.json"
+    if not path.is_file():
+        return None
+    doc = _read_json(path)
+    return doc or None
+
+
+def clear_result(base_dir: Any, rid: str) -> None:
+    for suffix in (".res.json", ".req.json", ".claimed"):
+        try:
+            (remote_dir(base_dir) / f"{rid}{suffix}").unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def pending_request(base_dir: Any, rid: str) -> bool:
+    folder = remote_dir(base_dir)
+    return (folder / f"{rid}.req.json").is_file() or (folder / f"{rid}.claimed").is_file()
+
+
+# ----------------------------------------------------------------- planning
+def plan_give(
+    balances: Sequence[Dict[str, Any]],
+    amount: int,
+    *,
+    reserve: int = DEFAULT_RESERVE,
+    max_total: int = DEFAULT_MAX_TOTAL,
+    min_give: int = DEFAULT_MIN_GIVE,
+    exclude: Sequence[str] = (),
+    max_steps: int = DEFAULT_MAX_STEPS,
+) -> Dict[str, Any]:
+    """Greedy plan: har account jitna de sakta hai, baaki agli id se."""
+    skip = {str(uid) for uid in exclude or ()}
+    try:
+        requested = max(0, int(amount))
+    except (TypeError, ValueError):
+        requested = 0
+    capped = False
+    if max_total and requested > int(max_total):
+        requested = int(max_total)
+        capped = True
+
+    steps: List[Dict[str, Any]] = []
+    remaining = requested
+    ordered = sorted(
+        (row for row in balances or [] if str(row.get("uid")) not in skip),
+        key=lambda row: int(row.get("cash") or 0),
+        reverse=True,
+    )
+    for row in ordered:
+        if remaining <= 0 or len(steps) >= int(max_steps or 0 or 10_000):
+            break
+        try:
+            cash = max(0, int(row.get("cash") or 0))
+        except (TypeError, ValueError):
+            cash = 0
+        spare = cash - max(0, int(reserve))
+        if spare < min_give:
+            continue
+        take = min(spare, remaining)
+        if take < min_give:
+            continue
+        steps.append(
+            {
+                "uid": str(row.get("uid") or ""),
+                "name": str(row.get("name") or row.get("uid") or "account"),
+                "amount": int(take),
+                "balance": cash,
+            }
+        )
+        remaining -= take
+
+    total_planned = sum(step["amount"] for step in steps)
+    return {
+        "steps": steps,
+        "total": total_planned,
+        "shortfall": max(0, requested - total_planned),
+        "capped": capped,
+        "requested": requested,
+        "truncated": bool(remaining > 0 and len(steps) >= int(max_steps or 0)),
+    }
+
+
+def format_amount(value: Any) -> str:
+    try:
+        return f"{int(value):,}"
+    except (TypeError, ValueError):
+        return "0"
+
+
+def parse_target(raw: str) -> str:
+    """``<@123>`` / ``<@!123>`` / ``123`` / ``@user#1234`` → ``"123"``."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    match = re.search(r"<@!?(\d{15,25})>", text)
+    if match:
+        return match.group(1)
+    match = re.search(r"(\d{15,25})", text)
+    if match:
+        return match.group(1)
+    return ""
+
+
+def parse_invite(raw: str) -> str:
+    text = str(raw or "").strip()
+    match = re.search(
+        r"(?:discord(?:app)?\.com/invite|discord\.gg|discord\.me)/([a-zA-Z0-9\-_]{2,32})",
+        text,
+        re.IGNORECASE,
+    )
+    if match:
+        return match.group(1)
+    if " " not in text and "/" not in text and INVITE_RE.fullmatch(text):
+        return text
+    return ""
+
+
+# --------------------------------------------------------- auto-join helpers
+async def _request(method: str, url: str, token: str, *, timeout: float = 20.0) -> Tuple[int, str]:
+    try:
+        import aiohttp
+    except Exception:  # pragma: no cover
+        return 0, "aiohttp missing"
+    headers = {
+        "Authorization": token,
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+    try:
+        client_timeout = aiohttp.ClientTimeout(total=timeout)
+        async with aiohttp.ClientSession(timeout=client_timeout) as session:
+            async with session.request(method, url, headers=headers, json={}) as resp:
+                return int(resp.status), await resp.text()
+    except Exception as exc:
+        return 0, f"network: {exc}"
+
+
+def classify_status(status: int, body: str) -> str:
+    """Discord membership/join response → short state string."""
+    if status in (200, 201, 204):
+        return "ok"
+    if status == 404:
+        return "not_found"
+    if status == 401:
+        return "invalid_token"
+    if status == 429:
+        return "rate_limited"
+    if status == 403:
+        lowered = str(body or "").lower()
+        if "verif" in lowered:
+            return "verification_required"
+        return "forbidden"
+    return f"http_{status}"
+
+
+JOIN_ERROR_TEXT = {
+    "not_found": "Invite expire ho gaya ya target user exist nahi karta.",
+    "invalid_token": "Target ka token invalid/expired hai — naya token daalo.",
+    "rate_limited": "Discord ne rate-limit kiya — 10-15 min baad try karo.",
+    "verification_required": "Target account par verification/captcha aa gaya — browser se solve karo.",
+    "forbidden": "Bot ko **Create Invite** permission nahi mili us channel me.",
+}
+
+
+def join_error_text(reason: Any) -> str:
+    """Engine/Discord reason → operator ke liye seedha message."""
+    text = str(reason or "").strip()
+    if not text:
+        return "Target ko server me join nahi karaya ja saka."
+    if text in JOIN_ERROR_TEXT:
+        return JOIN_ERROR_TEXT[text]
+    if text.startswith("http_"):
+        return f"Discord ne error diya ({text[5:]}) — thodi der baad try karo."
+    return text
+
+
+async def guild_id_for_channel(bot_token: str, channel_id: str) -> str:
+    status, body = await _request(
+        "GET", f"https://discord.com/api/v9/channels/{channel_id}", bot_token
+    )
+    if status != 200:
+        return ""
+    try:
+        doc = json.loads(body)
+    except Exception:
+        return ""
+    return str(doc.get("guild_id") or "") if isinstance(doc, dict) else ""
+
+
+async def is_member(bot_token: str, guild_id: str, uid: str) -> bool:
+    status, _ = await _request(
+        "GET", f"https://discord.com/api/v9/guilds/{guild_id}/members/{uid}", bot_token
+    )
+    return status == 200
+
+
+async def create_invite(bot_token: str, channel_id: str) -> str:
+    """Bot token se ek invite banao (Create Invite permission chahiye)."""
+    status, body = await _request(
+        "POST",
+        f"https://discord.com/api/v9/channels/{channel_id}/invites",
+        bot_token,
+    )
+    if status not in (200, 201):
+        return ""
+    try:
+        doc = json.loads(body)
+    except Exception:
+        return ""
+    return str(doc.get("code") or "") if isinstance(doc, dict) else ""
+
+
+async def join_invite(user_token: str, code: str) -> str:
+    status, body = await _request(
+        "POST", f"https://discord.com/api/v9/invites/{code}", user_token
+    )
+    return classify_status(status, body)
+
+
+async def ensure_member(
+    bot_token: str,
+    channel_id: str,
+    target_uid: str,
+    target_token: str,
+) -> Dict[str, Any]:
+    """Target ko guild mei pahunchao (pehle se hai to kuch nahi karta)."""
+    if not target_uid:
+        return {"ok": False, "reason": "target uid missing"}
+    guild_id = await guild_id_for_channel(bot_token, channel_id)
+    if not guild_id:
+        return {"ok": False, "reason": "guild id nahi mila (channel/galat permissions)"}
+    if await is_member(bot_token, guild_id, target_uid):
+        return {"ok": True, "reason": "already_member", "guild_id": guild_id}
+    if not target_token:
+        return {
+            "ok": False,
+            "reason": "target ka token nahi hai — usse manually join karao ya Accounts me add karo",
+            "guild_id": guild_id,
+        }
+    code = await create_invite(bot_token, channel_id)
+    if not code:
+        return {"ok": False, "reason": "invite ban nahi payi (bot ko Create Invite permission do)"}
+    state = await join_invite(target_token, code)
+    return {
+        "ok": state == "ok",
+        "reason": state,
+        "guild_id": guild_id,
+        "invite": code,
+    }
+
+
+# ------------------------------------------------------------------ reports
+def stock_lines(rows: Sequence[Dict[str, Any]], *, limit: int = 25) -> str:
+    if not rows:
+        return "Koi account balance nahi mila (`owo cash` chalao ya 🔄 Refresh dabao)."
+    lines = [
+        f"• `{row['name']}` — **{format_amount(row['cash'])}**"
+        + (" ⚠️ *stale*" if row.get("stale") else "")
+        for row in rows[:limit]
+    ]
+    if len(rows) > limit:
+        lines.append(f"… +{len(rows) - limit} more")
+    return "\n".join(lines)
+
+
+def give_report_lines(summary: Dict[str, Any]) -> str:
+    results = summary.get("results") or []
+    if not results:
+        return f"Engine ne jawab diya par koi result nahi: `{summary.get('error', 'unknown')}`"
+    moved = int(summary.get("moved_total") or 0)
+    _failed = 0
+    lines = [f"💸 Target: <@{summary.get('target') or '?'}> · moved **{format_amount(moved)}**"]
+    icons = {
+        "ok": "✅",
+        "unchanged": "⚠️",
+        "no_client": "⚪",
+        "send_failed": "❌",
+        "insufficient": "⛔",
+        "refused": "🚫",
+        "unknown": "❓",
+    }
+    for row in results:
+        icon = icons.get(str(row.get("state")), "•")
+        if row.get("state") in ("insufficient", "refused", "send_failed", "no_client"):
+            _failed += 1
+        detail = row.get("detail") or (
+            f"moved {format_amount(row.get('moved'))}" if row.get("moved") else ""
+        )
+        lines.append(
+            f"{icon} `{row.get('name')}` — {format_amount(row.get('amount'))}"
+            + (f" ({detail})" if detail else "")
+        )
+    if _failed:
+        lines.append(f"\n⚠️ {_failed} step(s) fail — details upar dekh lo.")
+    return "\n".join(lines)
