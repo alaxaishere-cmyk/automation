@@ -94,6 +94,7 @@ class NeuraBot(commands.Bot):
         self.modules = {}
         self.active = True
         self.paused = False
+        self.pause_reason = None  # e.g. "credits" (captcha provider gate)
         self.warmup_until = time.time() + 10
         self.throttle_until = 0.0
         self.last_sent_time = 0

@@ -124,6 +124,20 @@ Apne Discord server ke kisi bhi channel me type karein:
 | `/give` or `!give` | **Cowoncy Give** (admin only) — `!give 500000 @user` → pehle plan card, phir **✅ Execute** par multi-account transfer. Target server me nahi hai to pehle usse join karaya jata hai (target ka token Accounts me hona chahiye) |
 
 
+### 🔑 `/apikey` — Captchaly + YesCaptcha (auto switch + auto pause)
+
+```
+/apikey        → dono providers ek card me (keys, live balance, order, pause state)
+```
+Buttons: **➕ Add Unlimited Keys** (Captchaly) · **🔄 Refresh Balances** · **🔑 YesCaptcha Keys** · **🔀 Switch Order** · **🛟 Min Credits**
+
+- Ek provider ke credits khatam → solve **automatically doosre provider** se (order badal sakte ho).
+- Har provider me **`Min Credits` (default 2) solve bache** → us provider par naye solve nahi bheje jate.
+- **Dono** khatam → engine **auto-pause** (`⏸`, grind ruk jata hai) aur card red ho jata hai.
+- Top-up karke **🔄 Refresh** → auto-resume, grind wapas chalu.
+- Captcha **pehle check** hota hai: asli challenge nahi mila (`no_challenge`) to paid solve **skip** — ek credit bhi kharch nahi.
+- Settings sirf 3 naye field: `provider_order`, `min_credits`, `yescaptcha_api_keys`. Captchaly ka purana vault/pool waisa hi hai.
+
 ### 💸 `!stock` / `!give` (admin only)
 
 ```

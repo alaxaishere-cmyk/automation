@@ -55,6 +55,7 @@ from verify_guard_feed import (
     normalise_event,
 )
 import cowoncy_client
+import captcha_providers
 import owo_cookies
 
 load_dotenv()
@@ -816,6 +817,88 @@ class AccountVaultView(discord.ui.View):
         )
 
 
+# ------------------------------------------------------- captcha providers UI
+def provider_engine_dir(bot: "VPSControllerBot") -> Path:
+    """Engine base dir (jahan config/settings.json + key pools rehte hain)."""
+    return cowoncy_dir(bot)
+
+
+def build_providers_embed(
+    bot: "VPSControllerBot",
+    *,
+    note: str = "",
+    yes_entries: Optional[List[Dict[str, Any]]] = None,
+) -> discord.Embed:
+    """Dono providers ek card me: keys, balance, order aur auto-pause state."""
+    base = provider_engine_dir(bot)
+    order = captcha_providers.provider_order(base)
+    minimum = captcha_providers.min_credits(base)
+    pause = captcha_providers.read_pause_state(base)
+
+    cap_total = float(bot.captchaly.total_pool_credits() or 0.0)
+    cap_keys = len(bot.captchaly.pool)
+    yes_list = yes_entries if yes_entries is not None else captcha_providers.load_yescaptcha_entries(base)
+    yes_total = 0.0
+    for entry in yes_list:
+        try:
+            yes_total += max(0.0, float(entry.get("balance") or 0))
+        except (TypeError, ValueError):
+            continue
+
+    cap_state = captcha_providers.provider_state(cap_total, "captchaly", minimum)
+    yes_state = captcha_providers.provider_state(
+        yes_total if yes_list else None, "yescaptcha", minimum
+    )
+    marks = {"ok": "🟢", "low": "🟡", "empty": "🔴", "unknown": "⚪"}
+
+    def line(name: str, keys: int, total: Optional[float], state: str) -> str:
+        amount = captcha_providers.format_amount(total, name)
+        left = captcha_providers.solves_left(total, name)
+        tail = f" · ~{left} solve" if left is not None else ""
+        floor = captcha_providers.credit_floor(name, minimum)
+        if state == "low":
+            tail += f" · ⏸ floor {captcha_providers.format_amount(floor, name)}"
+        return (
+            f"{marks.get(state, '•')} **{captcha_providers.display_name(name)}** — "
+            f"{keys} key(s) · **{amount}**{tail}"
+        )
+
+    rows = [
+        line("captchaly", cap_keys, cap_total if cap_keys else None, cap_state),
+        line("yescaptcha", len(yes_list), yes_total if yes_list else None, yes_state),
+    ]
+    active = captcha_providers.display_name(order[0]) if order else "—"
+    body = [
+        "\n".join(rows),
+        "",
+        f"Order: **{' → '.join(captcha_providers.display_name(name) for name in order)}**  ·  "
+        f"Active: **{active}**",
+        f"Auto-pause: **{minimum} solve bache** par  ·  Low-credit switch: **ON**",
+    ]
+    if pause.get("reason") == "credits":
+        body.append("\n⏸ **ENGINE AUTO-PAUSED — credits khatam.** Top-up karke 🔄 Refresh dabao.")
+    if note:
+        body.append(f"\n{note}")
+
+    color = COLOR_STOPPED if pause.get("reason") == "credits" else (
+        COLOR_RESTARTING if "low" in (cap_state, yes_state) else COLOR_ONLINE
+    )
+    return build_toast_embed("🔑 Captcha Providers — auto switch", "\n".join(body), color)
+
+
+def build_provider_embeds(
+    bot: "VPSControllerBot",
+    *,
+    note: str = "",
+    yes_entries: Optional[List[Dict[str, Any]]] = None,
+) -> List[discord.Embed]:
+    """Providers card + purana Captchaly vault card (kuch hataya nahi)."""
+    return [
+        build_providers_embed(bot, note=note, yes_entries=yes_entries),
+        build_pool_status_embed(bot.captchaly),
+    ]
+
+
 class PoolManageView(discord.ui.View):
     """
     Ephemeral controls for the Unlimited Captchaly Vault.
@@ -830,6 +913,7 @@ class PoolManageView(discord.ui.View):
     @discord.ui.button(
         label="➕  Add Unlimited Keys",
         style=discord.ButtonStyle.success,
+        row=0,
     )
     async def add_keys_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -841,6 +925,7 @@ class PoolManageView(discord.ui.View):
     @discord.ui.button(
         label="🔄  Refresh Balances",
         style=discord.ButtonStyle.secondary,
+        row=0,
     )
     async def refresh_all_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -849,6 +934,11 @@ class PoolManageView(discord.ui.View):
             return
         await interaction.response.defer(ephemeral=True)
         rot = await self.bot.captchaly.refresh_all_balances()
+        yes_entries = []
+        try:
+            yes_entries = await captcha_providers.refresh_yescaptcha_balances(provider_engine_dir(self.bot))
+        except Exception:
+            pass
         notes = ["🔄 Live balances refreshed."]
         if rot.removed_count > 0:
             notes.append(f"⚡ Auto-removed **{rot.removed_count}** empty (`$0.00`) key(s).")
@@ -859,12 +949,19 @@ class PoolManageView(discord.ui.View):
                 f"✅ Switched active key to `{mask_api_key(rot.new_key)}`."
             )
         await self.bot.update_active_panel_once()
-        embed = build_pool_status_embed(self.bot.captchaly, headline_note=" ".join(notes))
-        await interaction.edit_original_response(embed=embed, view=self)
+        await interaction.edit_original_response(
+            embeds=build_provider_embeds(
+                self.bot,
+                note=" ".join(notes),
+                yes_entries=yes_entries or None,
+            ),
+            view=self,
+        )
 
     @discord.ui.button(
         label="☁️  Backup to DM",
         style=discord.ButtonStyle.secondary,
+        row=0,
     )
     async def backup_vault_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -878,6 +975,110 @@ class PoolManageView(discord.ui.View):
             embed=build_backup_embed(bundle),
             file=discord.File(io.BytesIO(bundle.zip_bytes), filename=bundle.filename),
             content=f"✅ Portable cloud backup generated{dm_note}!",
+            ephemeral=True,
+        )
+
+    # ── provider switch row (Captchaly ⇄ YesCaptcha) ──────────────────────
+    @discord.ui.button(
+        label="🔑  YesCaptcha Keys",
+        style=discord.ButtonStyle.primary,
+        row=1,
+    )
+    async def yescaptcha_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.send_modal(YesCaptchaKeyModal(self.bot))
+
+    @discord.ui.button(
+        label="🔀  Switch Order",
+        style=discord.ButtonStyle.secondary,
+        row=1,
+    )
+    async def switch_order_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        base = provider_engine_dir(self.bot)
+        order = captcha_providers.flip_order(base)
+        note = (
+            "🔀 Order: **"
+            + " → ".join(captcha_providers.display_name(name) for name in order)
+            + "**"
+        )
+        await interaction.edit_original_response(
+            embeds=build_provider_embeds(self.bot, note=note),
+            view=PoolManageView(self.bot),
+        )
+
+    @discord.ui.button(
+        label="🛟  Min Credits",
+        style=discord.ButtonStyle.secondary,
+        row=1,
+    )
+    async def min_credits_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        base = provider_engine_dir(self.bot)
+        value = captcha_providers.cycle_min_credits(base)
+        note = (
+            f"🛟 Auto-pause ab **{value}** solve bache par "
+            f"(captchaly {captcha_providers.format_amount(captcha_providers.credit_floor('captchaly', value), 'captchaly')}"
+            f" · yescaptcha {captcha_providers.format_amount(captcha_providers.credit_floor('yescaptcha', value), 'yescaptcha')})"
+        )
+        await interaction.edit_original_response(
+            embeds=build_provider_embeds(self.bot, note=note),
+            view=PoolManageView(self.bot),
+        )
+
+
+class YesCaptchaKeyModal(discord.ui.Modal, title="YesCaptcha API Keys"):
+    """YesCaptcha keys paste karo — balance turant verify hota hai."""
+
+    def __init__(self, bot: "VPSControllerBot") -> None:
+        super().__init__()
+        self.bot = bot
+        try:
+            existing = len(captcha_providers.load_yescaptcha_entries(provider_engine_dir(bot)))
+        except Exception:
+            existing = 0
+        self.api_keys_input = discord.ui.TextInput(
+            label="YesCaptcha Client Keys (1 per line)",
+            placeholder=f"Currently stored: {existing} key(s)\nPaste clientKey (1 per line)",
+            style=discord.TextStyle.paragraph,
+            required=True,
+            min_length=4,
+            max_length=4000,
+        )
+        self.add_item(self.api_keys_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        keys = parse_bulk_keys(self.api_keys_input.value)
+        base = provider_engine_dir(self.bot)
+        checks = await asyncio.gather(
+            *(captcha_providers.check_yescaptcha_balance(key) for key in keys),
+            return_exceptions=True,
+        )
+        balances: List[Optional[float]] = []
+        for result in checks:
+            balances.append(None if isinstance(result, BaseException) else result)
+        entries = captcha_providers.add_yescaptcha_keys(base, keys, balances)
+
+        good = sum(1 for value in balances if value and float(value) > 0)
+        note = f"✅ Added **{len(keys)}** YesCaptcha key(s) · funded: **{good}**"
+        await self.bot.update_active_panel_once()
+        await interaction.followup.send(
+            embeds=build_provider_embeds(self.bot, note=note, yes_entries=entries),
+            view=PoolManageView(self.bot),
             ephemeral=True,
         )
 
@@ -3726,7 +3927,7 @@ def register_commands(bot: VPSControllerBot) -> None:
 
     @bot.hybrid_command(
         name="apikey",
-        description="Add unlimited Captchaly API keys or view live vault balances",
+        description="Captchaly + YesCaptcha keys: add, live balances, auto switch & auto pause",
     )
     @app_commands.describe(
         keys="Paste unlimited Captchaly API keys (space/comma separated), or leave empty to view vault"
@@ -3760,9 +3961,15 @@ def register_commands(bot: VPSControllerBot) -> None:
                 await bot.handle_rotation_event(rot)
             else:
                 await bot.update_active_panel_once()
-            embed = build_pool_status_embed(bot.captchaly)
+            yes_entries = []
+            try:
+                yes_entries = await captcha_providers.refresh_yescaptcha_balances(
+                    provider_engine_dir(bot)
+                )
+            except Exception:
+                pass
             await ctx.send(
-                embed=embed,
+                embeds=build_provider_embeds(bot, yes_entries=yes_entries or None),
                 view=PoolManageView(bot),
                 ephemeral=True,
             )
@@ -3771,7 +3978,7 @@ def register_commands(bot: VPSControllerBot) -> None:
         parsed = parse_bulk_keys(keys)
         embed = await _process_bulk_keys_submission(bot, parsed)
         await ctx.send(
-            embed=embed,
+            embeds=build_provider_embeds(bot, note="✅ Captchaly keys add ho gaye."),
             view=PoolManageView(bot),
             ephemeral=True,
         )
