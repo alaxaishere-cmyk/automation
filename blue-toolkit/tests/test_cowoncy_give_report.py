@@ -106,6 +106,7 @@ class FakeClient:
         reply_after_give=True,
         cash_after_give=4900,
         cash_reply_ok=True,
+        cash_before=5000,
         insufficient_after_give=False,
         no_user_after_give=False,
     ):
@@ -119,6 +120,8 @@ class FakeClient:
         self.logs = []
         self.reply_after_give = reply_after_give
         self.cash_after_give = cash_after_give
+        self.cash_before = cash_before
+        self._cash_calls = 0
         self.cash_reply_ok = cash_reply_ok
         self.insufficient_after_give = insufficient_after_give
         self.no_user_after_give = no_user_after_give
@@ -151,8 +154,12 @@ class FakeClient:
 
     async def _cash_flow(self):
         await asyncio.sleep(0.05)
-        if self.cash_reply_ok:
-            add_text(cash_reply(self.cash_after_give))
+        if not self.cash_reply_ok:
+            return
+        # 1st call = give se pehle, 2nd = give ke baad
+        self._cash_calls += 1
+        value = self.cash_before if self._cash_calls == 1 else self.cash_after_give
+        add_text(cash_reply(value))
 
     def log(self, level, message):
         self.logs.append((level, str(message)))
@@ -235,6 +242,8 @@ class GiveReportTests(unittest.IsolatedAsyncioTestCase):
     async def test_balance_delta_when_reply_missing(self):
         client, cog = self.make(reply_after_give=False)
         result = await self.run_give(cog, 100)
+        # give se pehle bhi fresh cash liya gaya (stale balance se delta galat aata tha)
+        self.assertGreaterEqual(client._cash_calls, 2)
         row = result["results"][0]
         self.assertEqual(row["state"], "ok")
         self.assertEqual(row["moved"], 100)

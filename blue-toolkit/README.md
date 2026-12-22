@@ -153,7 +153,7 @@ client is not in the server where `owo give` runs. After the click the success r
 15 s (`GIVE_REPLY_WAIT`), and the account is asked for a fresh `owo cash` so
 `state.account_stats.current_cash` is not stale — that is why the give card shows
 the real amount (`moved 100 · confirm:clicked · via reply|balance`) instead of
-`moved 0 / balance same`. Marker: `report reply-poll-1` in the startup log. Each transfer is verified from OwO's reply (balance-delta
+`moved 0 / balance same`. Marker: `report reply-poll-2` in the startup log. Each transfer is verified from OwO's reply (balance-delta
 fallback), with 8 s between accounts. Results are written back atomically, so
 a restart mid-run never leaves a half-written file.
 

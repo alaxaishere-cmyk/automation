@@ -119,6 +119,27 @@ def token_for_uid(accounts: Sequence[Dict[str, Any]], uid: str) -> str:
     return ""
 
 
+def name_for_uid(accounts: Sequence[Dict[str, Any]], uid: str) -> str:
+    """``accounts.json`` se account ka naam (card/notes me dikhane ke liye)."""
+    uid = str(uid or "").strip()
+    for row in accounts or []:
+        token = str(row.get("token") or "")
+        row_uid = str(row.get("id") or row.get("user_id") or "") or _uid_from_token(token)
+        if row_uid == uid:
+            return str(row.get("name") or row.get("username") or "")
+    return ""
+
+
+def accounts_summary(accounts: Sequence[Dict[str, Any]], limit: int = 8) -> str:
+    """Accounts ke naam ek line me — card me "kaun kaun add hai" dikhane ke liye."""
+    names = [str(row.get("name") or row.get("username") or "") for row in accounts or []]
+    names = [name for name in names if name]
+    if not names:
+        return "koi account nahi"
+    shown = ", ".join(f"`{name}`" for name in names[:limit])
+    return shown + (f" +{len(names) - limit} more" if len(names) > limit else "")
+
+
 # ------------------------------------------------------------------- queue
 def submit_request(base_dir: Any, payload: Dict[str, Any]) -> str:
     """Write a request for the engine; returns the request id."""

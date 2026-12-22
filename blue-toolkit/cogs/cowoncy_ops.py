@@ -75,7 +75,7 @@ DEFAULT_OWO_ID = "408785106942164992"
 # Panel/log par dikhne wala marker — update apply hua ya nahi, isi se pata chalta hai.
 CONFIRM_ENGINE = "v2-raw-3"
 # Reply/report accuracy ka marker (give card me "via reply / via balance" dikhta hai).
-REPORT_ENGINE = "reply-poll-1"
+REPORT_ENGINE = "reply-poll-2"
 # Join context marker — panel ab engine ke asli give-channel ka guild use karta hai.
 JOIN_ENGINE = "info-1"
 
@@ -412,6 +412,7 @@ class CowoncyOps(commands.Cog):
                     "uid": str(step.get("uid") or ""),
                     "name": str(step.get("name") or step.get("uid") or "account"),
                     "amount": amount,
+                    "planned": amount,
                 }
             )
         if not steps:
@@ -426,7 +427,13 @@ class CowoncyOps(commands.Cog):
                 results.append(entry)
                 continue
             channel = getattr(client, "channel_id", None)
-            before = _cash_of(step["uid"])
+            # Give se PEHLE fresh balance — warna `before` stale hota hai aur
+            # delta galat nikalta hai (card par "moved 15" jaisa mismatch).
+            before = await self._refresh_cash(
+                client, step["uid"], time.time() - 0.1, channel_id=channel
+            )
+            if before is None:
+                before = _cash_of(step["uid"])
             sent_at = time.time()
             try:
                 await client.send_message(
@@ -456,7 +463,6 @@ class CowoncyOps(commands.Cog):
                     self._log(f"[REMOTE] give reply missing ({step['uid']}): {last[:160]}")
 
             # Balance bhi fresh karo — stats stale hone se before == after ho jaata hai.
-            before = _cash_of(step["uid"]) if before is None else before
             if confirm == "clicked" or reply["state"] == "unknown":
                 await self._refresh_cash(client, step["uid"], sent_at, channel_id=channel)
             after = _cash_of(step["uid"])
