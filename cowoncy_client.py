@@ -778,6 +778,7 @@ def give_report_lines(summary: Dict[str, Any]) -> str:
         "insufficient": "⛔",
         "confirm_failed": "🖐",
         "unconfirmed": "🖐",
+        "owo_error": "💥",
         "no_user": "🚷",
         "refused": "🚫",
         "unknown": "❓",
@@ -791,6 +792,7 @@ def give_report_lines(summary: Dict[str, Any]) -> str:
             "no_client",
             "confirm_failed",
             "unconfirmed",
+            "owo_error",
             "no_user",
         ):
             _failed += 1
@@ -816,5 +818,11 @@ def give_report_lines(summary: Dict[str, Any]) -> str:
         lines.append(
             "\n🖐 **OwO ka Confirm click nahi hua — cowoncy transfer NAHI hua.** "
             "Channel me OwO ka prompt khula ho to manually ✅ Confirm dabao."
+        )
+    if any(str(row.get("state")) == "owo_error" for row in results):
+        lines.append(
+            "\n💥 **OwO ne khud error diya tha (error sending cowoncy) — paisa nahi gaya.** "
+            "Bot ne ek auto-retry bhi kiya. Phir bhi fail: target se ek baar `owo daily` "
+            "chalwao + OwO ke DM allow karwao, ya doosra target try karo — 10-20 cowoncy se test."
         )
     return "\n".join(lines)

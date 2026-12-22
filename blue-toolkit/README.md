@@ -152,7 +152,7 @@ clicks through `bot.interactions.click_button_raw` (one retry after 1.2 s, then
 (reconnect, late cog load) it refetches the channel's last 8 messages over HTTP
 (`http.logs_from`) and clicks the freshest prompt. Log lines
 `[REMOTE] give confirm (<uid>): clicked/raw [custom_id]`,
-`[REMOTE] confirm prompt fetched (<uid>) msg=…` and `confirm engine v2-poll-4`
+`[REMOTE] confirm prompt fetched (<uid>) msg=…` and `confirm engine v2-poll-4, report reply-poll-3`
 show which path ran.
 
 Confirm ab **gateway + HTTP dono** se aata hai: `_confirm_give` har 1.5 s par
@@ -162,6 +162,12 @@ par koi bhi non-cancel button), aur click fail par fresh prompt lekar 3 attempts
 hote hain. Confirm na hone par step `unconfirmed` hai (kabhi `ok` nahi) aur
 balance-delta verification sirf exact amount par lagti hai — isliye hunt/reward
 ka 15-20 ka farak "moved 15" ban kar card par nahi aata.
+
+OwO ka catch-all error (*"there was an error sending cowoncy! Please try
+again later."*) ab `owo_error` state hai — engine ek safe auto-retry (20 s) karta
+hai jab balance na kata ho, aur phir bhi fail ho to report sach bolti hai
+(`moved` khaali). OwO ka asli success text (*"sent **100 cowoncy** to ..."*) bhi
+ab parse hota hai.
 
 Debugging: `data/engine.log` (har `bot.log()` line, 5 MB rotate) aur
 `data/give_debug.jsonl` (give ke ±120 s me OwO ke button payloads ka dump —

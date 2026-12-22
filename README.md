@@ -174,9 +174,10 @@ Buttons: **➕ Add Unlimited Keys** (Captchaly) · **🔄 Refresh Balances** · 
 5. **OwO Confirm auto-click (3-layer + HTTP polling)** — prompt Components V2 (`container`) me aata hai jahan `message.components` khali hota hai. Engine ab **gateway event par bharosa nahi karta**: raw JSON (`on_socket_raw_receive` + `parse_v2_message`) **aur** direct HTTP (`http.logs_from`, har 1.5s, 18s tak) — dono se button dhoondh kar `click_button_raw` se ✅ Confirm click hota hai, fail par fresh prompt lekar **3 attempts**. Button finder tolerant hai (label/custom_id me `confirm|yes`, warna give-prompt par non-cancel button) — OwO wording badle to bhi chalta rahe.
 6. **Verify + log** — give se pehle aur baad dono baar fresh `owo cash`, OwO reply 15s tak poll, phir `data/give_log.jsonl`.
 7. **Sach par kabhi block nahi, aur jhootha success bhi nahi** — states: `no_user` (target us server me nahi), `insufficient` (OwO: not enough cowoncy), `send_failed` (account us channel me nahi / permission nahi), aur **`unconfirmed`**: confirm click na hua ho aur OwO ka reply bhi na aaya ho to card par 🖐 *"Confirm click nahi hua — cowoncy transfer NAHI hua"* aata hai. Balance-delta verification ab sirf tab jab delta **exactly** amount ho (hunt/reward ka 15-20 ka farak success nahi banega).
+   - **`owo_error`**: OwO ka *"there was an error sending cowoncy! Please try again later."* (OwO ke andar exception) → paisa gaya hi nahi. Bot **ek auto-retry** karta hai (20s baad) — par sirf tab jab balance bilkul na kata ho, isliye double-spend ka risk nahi. Dono baar fail → 💥 card with fix steps (target se `owo daily` chalwao / OwO DM allow / doosra target).
    - Debug ke liye: har give ke ±120s me OwO ke saare button payloads `data/give_debug.jsonl` me dump hote hain (custom_id, labels, component types) — agli baar guess nahi.
    - Engine ka poora log ab `data/engine.log` me bhi jata hai (5 MB rotate) — journal me engine output nahi aata kyunki wo panel ke PTY ke andar chalta hai.
-8. **Marker** — engine load hone par: `[REMOTE] cowoncy ops ready (confirm engine v2-poll-4, report reply-poll-2, join info-1, give cmd-channel-1)`.
+8. **Marker** — engine load hone par: `[REMOTE] cowoncy ops ready (confirm engine v2-poll-4, report reply-poll-3, join info-1, give cmd-channel-1)`.
 
 `.env` knobs (optional):
 
