@@ -22,6 +22,9 @@ CASH_PATTERNS = (
 GAVE_PATTERNS = (
     re.compile(r"gave\s+\*\*([\d,]+)\*\*", re.IGNORECASE),
     re.compile(r"gave\s+(?:you\s+)?([\d,]+)\s*(?:<:cowoncy:\d+>|cowoncy)", re.IGNORECASE),
+    # OwO ka asli success reply: "💳 | **KILLER** sent **100 cowoncy** to **Bhavesh**!"
+    re.compile(r"sent\s+\*\*([\d,]+)\s*(?:<:cowoncy:\d+>|cowoncy)?\*\*\s*to", re.IGNORECASE),
+    re.compile(r"sent\s+([\d,]+)\s*(?:<:cowoncy:\d+>|cowoncy)\s+to", re.IGNORECASE),
 )
 
 INSUFFICIENT_PATTERNS = (
@@ -67,6 +70,14 @@ GIVE_NO_USER_PATTERNS = (
     "unknown user",
     "no user found",
     "that user doesn't exist",
+)
+
+# OwO ne transaction ke andar exception khaya — DB/kabhi-kabhi transient.
+# Live text: "❌ | KILLER, there was an error sending cowoncy! Please try again later."
+GIVE_OWO_ERROR_PATTERNS = (
+    "error sending cowoncy",
+    "there was an error sending",
+    "try again later",
 )
 
 GIVE_DISABLED_PATTERNS = (
@@ -117,6 +128,9 @@ def parse_give(text: str) -> Dict[str, Any]:
         return {"state": "insufficient", "amount": None}
     if any(needle in body for needle in GIVE_DISABLED_PATTERNS):
         return {"state": "refused", "amount": None}
+    if any(needle in body for needle in GIVE_OWO_ERROR_PATTERNS):
+        # OwO ka catch-all error — transfer NAHI hua ("try again later").
+        return {"state": "owo_error", "amount": None}
     for pattern in GAVE_PATTERNS:
         match = pattern.search(str(text or ""))
         if match:

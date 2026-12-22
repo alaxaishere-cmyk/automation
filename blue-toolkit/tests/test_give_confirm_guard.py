@@ -263,6 +263,207 @@ class GiveHonestyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("components", doc)
 
 
+OWO_ERROR = "❌ | KILLER, there was an error sending cowoncy! Please try again later."
+SENT_OK = "**💳 | KILLER** sent **100 cowoncy** to **Bhavesh**!"
+
+
+class ScriptedGiveClient(FakeClient):
+    """Har ``owo give`` par scripted reply (prompt / OwO error / success / cash)."""
+
+    def __init__(self, script, start_cash=5000, **kwargs):
+        kwargs.setdefault("cash", [])  # cash replies script se aate hain
+        super().__init__(**kwargs)
+        self.start_cash = start_cash
+        self.script = list(script)
+        self.give_calls = 0
+
+    def _push(self, text):
+        ops._INBOX.append({"uid": UID, "at": time.time(), "text": text})
+
+    def _step(self):
+        if self.give_calls <= 0:
+            return {"cash": self.start_cash}  # give se pehle wala balance
+        return self.script[min(self.give_calls - 1, len(self.script) - 1)]
+
+    async def send_message(self, content, target_channel_id=None):
+        if str(content).strip() == "owo cash":
+            # Asli flow: cash reply `owo cash` ke baad aati hai.
+            step = self._step()
+            if step.get("cash") is not None:
+                self._push(
+                    f"🌱 | **killer** currently has **{step['cash']:,}** cowoncy!"
+                )
+            return True
+        if not str(content).startswith("owo give"):
+            return await super().send_message(content, target_channel_id)
+        self.give_calls += 1
+        self.sent.append((content, target_channel_id))
+        step = self.script[min(self.give_calls - 1, len(self.script) - 1)]
+        if step.get("prompt", True):
+            payload = json.dumps(
+                {
+                    "t": "MESSAGE_CREATE",
+                    "d": self.prompt(message_id=snowflake_at(time.time() + self.give_calls)),
+                }
+            )
+            asyncio.get_event_loop().create_task(self._cog.on_socket_raw_receive(payload))
+        for text in step.get("texts", []):
+            self._push(text)
+        return True
+
+
+class OwoErrorTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self._consts = (
+            ops.CONFIRM_WAIT_SEC,
+            ops.CONFIRM_POLL_SEC,
+            ops.CONFIRM_SETTLE_SEC,
+            ops.CONFIRM_RETRY_SEC,
+            ops.CONFIRM_ATTEMPTS,
+            ops.GIVE_REPLY_WAIT,
+            ops.CASH_REFRESH_WAIT,
+            ops.GIVE_POLL_SEC,
+            ops.GIVE_OWO_RETRIES,
+            ops.GIVE_RETRY_DELAY_SEC,
+        )
+        ops.CONFIRM_WAIT_SEC = 1.0
+        ops.CONFIRM_POLL_SEC = 0.05
+        ops.CONFIRM_SETTLE_SEC = 0.05
+        ops.CONFIRM_RETRY_SEC = 0.05
+        ops.CONFIRM_ATTEMPTS = 2
+        ops.GIVE_REPLY_WAIT = 0.4
+        ops.CASH_REFRESH_WAIT = 0.5
+        ops.GIVE_POLL_SEC = 0.02
+        ops.GIVE_OWO_RETRIES = 1
+        ops.GIVE_RETRY_DELAY_SEC = 0.05
+        ops._PROMPTS.clear()
+        ops._INBOX.clear()
+        ops._SEEN_PROMPTS.clear()
+        ops._GIVE_WINDOW["until"] = 0.0
+        self._orig_stats = state.account_stats
+        state.account_stats = {UID: {"current_cash": 5000}}
+        self._save = mock.patch.object(state, "save_account_stats", lambda: None)
+        self._save.start()
+
+    async def asyncTearDown(self):
+        (
+            ops.CONFIRM_WAIT_SEC,
+            ops.CONFIRM_POLL_SEC,
+            ops.CONFIRM_SETTLE_SEC,
+            ops.CONFIRM_RETRY_SEC,
+            ops.CONFIRM_ATTEMPTS,
+            ops.GIVE_REPLY_WAIT,
+            ops.CASH_REFRESH_WAIT,
+            ops.GIVE_POLL_SEC,
+            ops.GIVE_OWO_RETRIES,
+            ops.GIVE_RETRY_DELAY_SEC,
+        ) = self._consts
+        state.account_stats = self._orig_stats
+        self._save.stop()
+        self.tmp.cleanup()
+
+    def client(self, script):
+        client = ScriptedGiveClient(script, prompt=v2_payload)
+        client.base_dir = str(self.base)
+        state.bot_instances = [client]
+        return client
+
+    async def run_give(self, cog, amount=100):
+        return await asyncio.wait_for(
+            cog._action_give(
+                {
+                    "target": TARGET,
+                    "channel_id": "888",
+                    "guild_id": "777",
+                    "steps": [{"uid": UID, "name": "killer", "amount": amount}],
+                }
+            ),
+            timeout=30,
+        )
+
+    async def test_owo_error_is_retried_once_and_then_succeeds(self):
+        client = self.client(
+            [
+                {"prompt": True, "texts": [OWO_ERROR], "cash": 5000},
+                {"prompt": True, "texts": [SENT_OK], "cash": 4900},
+            ]
+        )
+        cog = make_cog(client)
+        result = await self.run_give(cog)
+        row = result["results"][0]
+        self.assertEqual(client.give_calls, 2)
+        self.assertEqual(row["retries"], 1)
+        self.assertEqual(row["state"], "ok")
+        self.assertEqual(row["moved"], 100)
+        self.assertEqual(row["verified"], "reply")
+        self.assertEqual(result["moved_total"], 100)
+
+    async def test_owo_error_without_balance_move_never_reports_success(self):
+        client = self.client(
+            [
+                {"prompt": True, "texts": [OWO_ERROR], "cash": 5000},
+                {"prompt": True, "texts": [OWO_ERROR], "cash": 5000},
+            ]
+        )
+        cog = make_cog(client)
+        result = await self.run_give(cog)
+        row = result["results"][0]
+        self.assertEqual(client.give_calls, 2)  # 1 retry, phir ruk gaya
+        self.assertEqual(row["state"], "owo_error")
+        self.assertNotIn("moved", row)
+        self.assertEqual(result["moved_total"], 0)
+        self.assertIn("error", (row.get("detail") or "").lower())
+
+    async def test_no_retry_when_balance_already_moved_exactly(self):
+        # OwO ne error diya par paisa sach me gaya → retry nahi (double-spend nahi).
+        client = self.client(
+            [{"prompt": True, "texts": [OWO_ERROR], "cash": 4900}]
+        )
+        cog = make_cog(client)
+        result = await self.run_give(cog)
+        row = result["results"][0]
+        self.assertEqual(client.give_calls, 1)
+        self.assertEqual(row["state"], "ok")
+        self.assertEqual(row["verified"], "balance")
+        self.assertEqual(result["moved_total"], 100)
+
+    async def test_owo_error_logged_with_raw_text(self):
+        client = self.client(
+            [
+                {"prompt": True, "texts": [OWO_ERROR], "cash": 5000},
+                {"prompt": True, "texts": [OWO_ERROR], "cash": 5000},
+            ]
+        )
+        cog = make_cog(client)
+        await self.run_give(cog)
+        logs = "\n".join(text for _, text in client.logs)
+        self.assertIn("give reply owo_error", logs)
+        self.assertIn("error sending cowoncy", logs)
+        self.assertIn("retry 1/1", logs)
+
+
+class ParseGiveTests(unittest.TestCase):
+    def test_owo_error_text(self):
+        from modules.cowoncy_ops import parse_give
+
+        self.assertEqual(parse_give(OWO_ERROR)["state"], "owo_error")
+
+    def test_real_success_text(self):
+        from modules.cowoncy_ops import parse_give
+
+        parsed = parse_give(SENT_OK)
+        self.assertEqual(parsed["state"], "ok")
+        self.assertEqual(parsed["amount"], 100)
+
+    def test_cash_text_is_not_a_reply(self):
+        from modules.cowoncy_ops import parse_give
+
+        parsed = parse_give("🌱 | **killer** currently has **4,900** cowoncy!")
+        self.assertEqual(parsed["state"], "unknown")
+
+
 class ConfirmButtonFinderTests(unittest.TestCase):
     def test_confirm_label_without_keyword_custom_id(self):
         payload = v2_payload()

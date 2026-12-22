@@ -700,6 +700,30 @@ class TestUnconfirmedReport(unittest.TestCase):
         self.assertNotIn("✅ `killer1`", text)
 
 
+class TestOwoErrorReport(unittest.TestCase):
+    def test_owo_error_is_not_success(self):
+        summary = {
+            "target": TARGET,
+            "moved_total": 0,
+            "results": [
+                {
+                    "uid": "1",
+                    "name": "killer1",
+                    "amount": 100,
+                    "state": "owo_error",
+                    "confirm": "clicked",
+                    "detail": "OwO ne khud error diya",
+                }
+            ],
+        }
+        text = cc.give_report_lines(summary)
+        self.assertIn("moved **0**", text)
+        self.assertIn("error sending cowoncy", text)
+        self.assertIn("owo daily", text)
+        self.assertIn("💥", text)
+        self.assertNotIn("✅ `killer1`", text)
+
+
 class TestUidFromToken(unittest.TestCase):
     def test_uid_comes_from_first_segment(self):
         import base64

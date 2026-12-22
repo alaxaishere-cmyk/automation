@@ -76,13 +76,17 @@ GIVE_DEBUG_WINDOW = 120.0    # give ke aas-paas OwO payloads dump karo (debug)
 GIVE_REPLY_WAIT = 15.0       # give ke baad OwO ke success reply ka max wait
 GIVE_POLL_SEC = 0.6          # reply poll interval
 CASH_REFRESH_WAIT = 8.0      # give ke baad "owo cash" reply ka max wait
-GIVE_TERMINAL_STATES = ("ok", "insufficient", "refused")
+GIVE_TERMINAL_STATES = ("ok", "insufficient", "refused", "no_user", "owo_error")
+# OwO ka "there was an error sending cowoncy! Please try again later" — OwO
+# khud retry karne bolta hai, isliye ek safe retry (balance na kate hone par).
+GIVE_OWO_RETRIES = 1
+GIVE_RETRY_DELAY_SEC = 20.0
 MAX_STEPS = 30
 DEFAULT_OWO_ID = "408785106942164992"
 # Panel/log par dikhne wala marker — update apply hua ya nahi, isi se pata chalta hai.
 CONFIRM_ENGINE = "v2-poll-4"
 # Reply/report accuracy ka marker (give card me "via reply / via balance" dikhta hai).
-REPORT_ENGINE = "reply-poll-2"
+REPORT_ENGINE = "reply-poll-3"
 # Join context marker — panel ab engine ke asli give-channel ka guild use karta hai.
 JOIN_ENGINE = "info-1"
 # One-shot give: `!give` jis channel me chali, wahin se transfer hota hai.
@@ -459,60 +463,106 @@ class CowoncyOps(commands.Cog):
             )
             if before is None:
                 before = _cash_of(step["uid"])
-            sent_at = time.time()
-            # Debug window: is dauran OwO ke saare button payloads dump honge.
-            _GIVE_WINDOW.update(
-                {
-                    "until": sent_at + GIVE_DEBUG_WINDOW,
-                    "uid": str(step["uid"]),
-                    "channel_id": str(channel or ""),
-                }
-            )
-            try:
-                sent = await client.send_message(
-                    f"owo give <@{target}> {step['amount']}",
-                    target_channel_id=channel,
-                )
-            except Exception as exc:
-                entry.update({"state": "send_failed", "detail": str(exc)[:120]})
-                results.append(entry)
-                continue
-            if sent is False:
-                entry.update(
+            confirm = "no_prompt"
+            reply: Dict[str, Any] = {"state": "unknown", "amount": None}
+            after = before
+            attempt = 0
+            while True:
+                sent_at = time.time()
+                # Debug window: is dauran OwO ke saare button payloads dump honge.
+                _GIVE_WINDOW.update(
                     {
-                        "state": "send_failed",
-                        "detail": (
-                            "message nahi gaya — account us channel me nahi hai "
-                            "ya uske paas Send Messages permission nahi hai"
-                        ),
+                        "until": sent_at + GIVE_DEBUG_WINDOW,
+                        "uid": str(step["uid"]),
+                        "channel_id": str(channel or ""),
                     }
                 )
+                try:
+                    sent = await client.send_message(
+                        f"owo give <@{target}> {step['amount']}",
+                        target_channel_id=channel,
+                    )
+                except Exception as exc:
+                    entry.update({"state": "send_failed", "detail": str(exc)[:120]})
+                    break
+                if sent is False:
+                    entry.update(
+                        {
+                            "state": "send_failed",
+                            "detail": (
+                                "message nahi gaya — account us channel me nahi hai "
+                                "ya uske paas Send Messages permission nahi hai"
+                            ),
+                        }
+                    )
+                    break
+
+                # OwO naya flow: "you are about to give cowoncy" prompt aata hai —
+                # usme ✅ Confirm click karna padta hai, warna transfer nahi hota.
+                confirm = await self._confirm_give(
+                    client, step["uid"], sent_at, channel_id=channel
+                )
+                entry["confirm"] = confirm
+                if confirm == "clicked":
+                    await asyncio.sleep(CONFIRM_SETTLE_SEC)
+
+                # Reply ko poll karo (late reply bhi na chhoote).
+                reply = await self._wait_give_reply(
+                    step["uid"], sent_at, GIVE_REPLY_WAIT
+                )
+                entry["reply_state"] = reply["state"]
+                if reply["state"] in ("unknown", "owo_error"):
+                    raw_reply = reply.get("text") or self._last_owo_text(
+                        step["uid"], sent_at
+                    )
+                    if raw_reply:
+                        self._log(
+                            f"[REMOTE] give reply {reply['state']} ({step['uid']}): "
+                            f"{raw_reply[:200]}"
+                        )
+
+                # Balance bhi fresh karo — stale stats se before == after ho jaata hai.
+                if confirm == "clicked" or reply["state"] in ("unknown", "owo_error"):
+                    await self._refresh_cash(
+                        client, step["uid"], sent_at, channel_id=channel
+                    )
+                after = _cash_of(step["uid"])
+                entry["before"] = before
+                entry["after"] = after
+
+                # OwO ka catch-all error ("try again later") — OwO khud retry
+                # bolta hai. Balance na kata ho to ek hi retry (double-spend
+                # ka koi risk nahi, kyunki paisa gaya hi nahi).
+                if reply["state"] == "owo_error" and attempt < GIVE_OWO_RETRIES:
+                    moved_now = (
+                        before is not None
+                        and after is not None
+                        and (int(before) - int(after)) == int(step["amount"])
+                    )
+                    if not moved_now:
+                        attempt += 1
+                        entry["retries"] = attempt
+                        self._log(
+                            f"[REMOTE] give owo_error ({step['uid']}) — OwO ne "
+                            f"'try again later' bola; retry {attempt}/{GIVE_OWO_RETRIES}"
+                        )
+                        await asyncio.sleep(GIVE_RETRY_DELAY_SEC)
+                        before = await self._refresh_cash(
+                            client, step["uid"], time.time() - 0.1, channel_id=channel
+                        )
+                        if before is None:
+                            before = after
+                        continue
+                break
+
+            if entry.get("state") == "send_failed":
+                self._log(
+                    f"[REMOTE] give {step['name']} → {format_amount(step['amount'])} "
+                    "(send_failed)"
+                )
                 results.append(entry)
+                _GIVE_WINDOW["until"] = 0.0
                 continue
-            # OwO naya flow: "you are about to give cowoncy" prompt aata hai —
-            # usme ✅ Confirm click karna padta hai, warna transfer nahi hota.
-            confirm = await self._confirm_give(
-                client, step["uid"], sent_at, channel_id=channel
-            )
-            entry["confirm"] = confirm
-            if confirm == "clicked":
-                await asyncio.sleep(CONFIRM_SETTLE_SEC)
-
-            # Reply ko poll karo — pehle sirf 3s sleep thi, isliye late reply
-            # miss ho jaati thi aur card par "moved 0" aata tha.
-            reply = await self._wait_give_reply(step["uid"], sent_at, GIVE_REPLY_WAIT)
-            entry["reply_state"] = reply["state"]
-            if reply["state"] == "unknown":
-                last = self._last_owo_text(step["uid"], sent_at)
-                if last:
-                    self._log(f"[REMOTE] give reply missing ({step['uid']}): {last[:160]}")
-
-            # Balance bhi fresh karo — stats stale hone se before == after ho jaata hai.
-            if confirm == "clicked" or reply["state"] == "unknown":
-                await self._refresh_cash(client, step["uid"], sent_at, channel_id=channel)
-            after = _cash_of(step["uid"])
-            entry["before"] = before
-            entry["after"] = after
 
             if reply["state"] == "ok":
                 entry.update(
@@ -556,6 +606,20 @@ class CowoncyOps(commands.Cog):
                 # Confirm hua + balance theek amount se gira → transfer confirm.
                 entry.update(
                     {"state": "ok", "moved": int(step["amount"]), "verified": "balance"}
+                )
+            elif reply["state"] == "owo_error":
+                # OwO ne transaction ke andar error khaya → paisa gaya hi nahi.
+                entry.update(
+                    {
+                        "state": "owo_error",
+                        "detail": (
+                            "OwO ne khud error diya — cowoncy transfer nahi hua "
+                            "(OwO: 'try again later'). Aksar target ke OwO profile/"
+                            "DM ki wajah se aata hai: target se ek baar `owo daily` "
+                            "chalwao (ya doosra target try karo) aur OwO ke DM allow "
+                            "karwao, phir 10-20 cowoncy se test karo."
+                        ),
+                    }
                 )
             elif confirm == "failed" and before is not None and after == before:
                 entry.update(
@@ -853,8 +917,10 @@ class CowoncyOps(commands.Cog):
                 continue  # "you are about to give..." — reply nahi hai
             parsed = parse_give(text)
             if parsed["state"] != "unknown":
+                parsed = dict(parsed)
+                parsed["text"] = text
                 return parsed
-        return {"state": "unknown", "amount": None}
+        return {"state": "unknown", "amount": None, "text": ""}
 
     def _last_owo_text(self, uid: str, since: float) -> str:
         texts = _owo_texts(uid, since)
