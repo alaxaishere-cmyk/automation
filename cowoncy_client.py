@@ -777,6 +777,7 @@ def give_report_lines(summary: Dict[str, Any]) -> str:
         "send_failed": "❌",
         "insufficient": "⛔",
         "confirm_failed": "🖐",
+        "unconfirmed": "🖐",
         "no_user": "🚷",
         "refused": "🚫",
         "unknown": "❓",
@@ -789,6 +790,7 @@ def give_report_lines(summary: Dict[str, Any]) -> str:
             "send_failed",
             "no_client",
             "confirm_failed",
+            "unconfirmed",
             "no_user",
         ):
             _failed += 1
@@ -810,4 +812,9 @@ def give_report_lines(summary: Dict[str, Any]) -> str:
         )
     if _failed:
         lines.append(f"\n⚠️ {_failed} step(s) fail — details upar dekh lo.")
+    if any(str(row.get("state")) == "unconfirmed" for row in results):
+        lines.append(
+            "\n🖐 **OwO ka Confirm click nahi hua — cowoncy transfer NAHI hua.** "
+            "Channel me OwO ka prompt khula ho to manually ✅ Confirm dabao."
+        )
     return "\n".join(lines)

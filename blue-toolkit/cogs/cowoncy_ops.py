@@ -24,6 +24,7 @@ from discord.ext import commands
 
 try:
     from modules.cowoncy_ops import (
+        component_dump,
         describe_components,
         find_confirm_button,
         find_confirm_button_v2,
@@ -58,14 +59,20 @@ except Exception:  # pragma: no cover - path safety
     def find_confirm_button(components):  # type: ignore
         return {}
 
+    def component_dump(components, limit=20):  # type: ignore
+        return []
+
 REMOTE_DIRNAME = os.path.join("data", "remote")
 POLL_SEC = 1.5
 CASH_WAIT_SEC = 4.0          # pehle reply ka minimum wait
 CASH_MAX_WAIT = 25.0         # sab accounts fresh hone tak max wait
 GIVE_WAIT_SEC = 8.0          # owo give ke beech gap (rate-limit friendly)
-CONFIRM_WAIT_SEC = 12.0      # "confirm this transaction" prompt ka wait
+CONFIRM_WAIT_SEC = 18.0      # "confirm this transaction" prompt ka wait
 CONFIRM_SETTLE_SEC = 3.0     # Confirm click ke baad reply ka wait
-CONFIRM_RETRY_SEC = 1.2      # fail click ke baad ek retry
+CONFIRM_RETRY_SEC = 1.5      # fail click ke baad ek retry
+CONFIRM_POLL_SEC = 1.5       # HTTP se prompt dhoondhne ka interval (gateway miss ho to bhi)
+CONFIRM_ATTEMPTS = 3         # click ke total attempts (har baar fresh prompt)
+GIVE_DEBUG_WINDOW = 120.0    # give ke aas-paas OwO payloads dump karo (debug)
 GIVE_REPLY_WAIT = 15.0       # give ke baad OwO ke success reply ka max wait
 GIVE_POLL_SEC = 0.6          # reply poll interval
 CASH_REFRESH_WAIT = 8.0      # give ke baad "owo cash" reply ka max wait
@@ -73,7 +80,7 @@ GIVE_TERMINAL_STATES = ("ok", "insufficient", "refused")
 MAX_STEPS = 30
 DEFAULT_OWO_ID = "408785106942164992"
 # Panel/log par dikhne wala marker — update apply hua ya nahi, isi se pata chalta hai.
-CONFIRM_ENGINE = "v2-raw-3"
+CONFIRM_ENGINE = "v2-poll-4"
 # Reply/report accuracy ka marker (give card me "via reply / via balance" dikhta hai).
 REPORT_ENGINE = "reply-poll-2"
 # Join context marker — panel ab engine ke asli give-channel ka guild use karta hai.
@@ -100,6 +107,14 @@ _PROMPTS: "collections.deque" = collections.deque(maxlen=120)
 # Ek hi prompt do jagah se aa sakta hai (on_message + raw gateway) — dedupe.
 _SEEN_PROMPTS: Dict[str, float] = {}
 PROMPT_TTL_SEC = 300.0
+
+# Give chal raha hai? Us window me OwO ke saare button payloads debug file me
+# jayenge — agli baar guess nahi, exact custom_id pata chalega.
+_GIVE_WINDOW: Dict[str, Any] = {"until": 0.0, "uid": "", "channel_id": ""}
+
+
+def give_window_active(now: Optional[float] = None) -> bool:
+    return (now or time.time()) < float(_GIVE_WINDOW.get("until") or 0.0)
 
 
 def _prompt_for(uid: str, since: float):
@@ -445,6 +460,14 @@ class CowoncyOps(commands.Cog):
             if before is None:
                 before = _cash_of(step["uid"])
             sent_at = time.time()
+            # Debug window: is dauran OwO ke saare button payloads dump honge.
+            _GIVE_WINDOW.update(
+                {
+                    "until": sent_at + GIVE_DEBUG_WINDOW,
+                    "uid": str(step["uid"]),
+                    "channel_id": str(channel or ""),
+                }
+            )
             try:
                 sent = await client.send_message(
                     f"owo give <@{target}> {step['amount']}",
@@ -513,10 +536,27 @@ class CowoncyOps(commands.Cog):
                 )
             elif reply["state"] == "refused":
                 entry.update({"state": "refused", "detail": "OwO ne give refuse kiya"})
-            elif before is not None and after is not None and before != after:
-                # Reply parse nahi hua par fresh balance gir gaya — transfer ho gaya
-                moved = before - after
-                entry.update({"state": "ok", "moved": abs(moved), "verified": "balance"})
+            elif confirm != "clicked":
+                # Confirm hi nahi hua → transfer nahi hua. Balance ka chhota
+                # farak (hunt/reward) ise "success" nahi bana sakta.
+                entry.update(
+                    {
+                        "state": "unconfirmed",
+                        "detail": (
+                            "OwO ka ✅ Confirm click nahi hua — transfer NAHI hua "
+                            f"(confirm: {confirm}). Prompt pending ho to manually Confirm karo."
+                        ),
+                    }
+                )
+            elif (
+                before is not None
+                and after is not None
+                and (int(before) - int(after)) == int(step["amount"])
+            ):
+                # Confirm hua + balance theek amount se gira → transfer confirm.
+                entry.update(
+                    {"state": "ok", "moved": int(step["amount"]), "verified": "balance"}
+                )
             elif confirm == "failed" and before is not None and after == before:
                 entry.update(
                     {
@@ -532,7 +572,12 @@ class CowoncyOps(commands.Cog):
                     }
                 )
             else:
-                entry.update({"state": "unknown", "detail": "balance not tracked"})
+                entry.update(
+                    {
+                        "state": "unknown",
+                        "detail": "Confirm hua par reply/balance se verify nahi hua",
+                    }
+                )
             extra = ""
             if entry.get("moved"):
                 extra = f", moved {format_amount(entry['moved'])}"
@@ -543,6 +588,7 @@ class CowoncyOps(commands.Cog):
                 f"({entry['state']}{extra})"
             )
             results.append(entry)
+            _GIVE_WINDOW["until"] = 0.0
 
         moved_total = sum(int(row.get("moved") or 0) for row in results if row.get("state") == "ok")
         return {
@@ -561,16 +607,26 @@ class CowoncyOps(commands.Cog):
             return 0.0
 
     async def _fetch_prompt(
-        self, client: Any, uid: str, since: float, channel_id: Any = None
+        self,
+        client: Any,
+        uid: str,
+        since: float,
+        channel_id: Any = None,
+        limit: int = 12,
     ):
-        """Socket event miss ho gaya ho to channel ke recent messages se prompt lo."""
+        """HTTP se channel ke recent messages me confirm prompt dhoondo.
+
+        Gateway event miss ho jaye (reconnect, cog late load, V2 quirk) to bhi
+        prompt milta rahe — ``limit`` thoda bada rakha jata hai kyunki give ke
+        baad channel me kai messages aa sakti hain.
+        """
         channel = channel_id or getattr(client, "channel_id", None)
         http = getattr(client, "http", None)
         logs_from = getattr(http, "logs_from", None)
         if not channel or not callable(logs_from):
             return None
         try:
-            data = await logs_from(int(channel), limit=8)
+            data = await logs_from(int(channel), limit=int(limit))
         except Exception as exc:
             self._log(f"[REMOTE] confirm fetch failed ({uid}): {exc}")
             return None
@@ -584,14 +640,24 @@ class CowoncyOps(commands.Cog):
             if self._snowflake_epoch(msg.get("id")) + 5 < since:
                 continue
             components = parse_v2_message(msg) or []
+            raw_components = msg.get("components") or []
             text = str(msg.get("content") or "")
-            extra = v2_prompt_text(components)
+            extra = v2_prompt_text(components) or v2_prompt_text(raw_components)
             if extra:
                 text = f"{text}\n{extra}".strip()
-            found = find_confirm_button_v2(components)
+            found = find_confirm_button_v2(components, text) or find_confirm_button_v2(
+                raw_components, text
+            )
             if not found:
+                self._dump_prompt_candidate(
+                    uid,
+                    "fetch-no-button",
+                    text,
+                    components or raw_components,
+                    {"phase": "fetch", "message_id": str(msg.get("id") or "")},
+                )
                 continue
-            if not (is_give_prompt(text) or "cowoncy" in text.lower()):
+            if not (is_give_prompt(text) or "cowoncy" in text.lower() or "give" in text.lower()):
                 continue
             item = _record_prompt(
                 uid,
@@ -608,11 +674,46 @@ class CowoncyOps(commands.Cog):
             item = item or _prompt_for(uid, since)
             if item:
                 self._log(
-                    f"[REMOTE] confirm prompt fetched ({uid}) msg={msg.get('id')}"
+                    f"[REMOTE] confirm prompt fetched ({uid}) msg={msg.get('id')} "
+                    f"[{found.get('custom_id') or 'no id'}]"
                 )
             return item
         return None
 
+    # ------------------------------------------------------------ debug dump
+    def _debug_path(self) -> Path:
+        base = Path(getattr(self.bot, "base_dir", ".") or ".")
+        return base / "data" / "give_debug.jsonl"
+
+    def _debug_dump(self, doc: Dict[str, Any]) -> None:
+        """Give window me OwO ka payload dump karo (bounded file)."""
+        try:
+            path = self._debug_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.is_file() and path.stat().st_size > 1_500_000:
+                path.replace(path.with_suffix(".jsonl.1"))
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(doc, ensure_ascii=False)[:4000] + "\n")
+        except Exception:
+            pass
+
+    def _dump_prompt_candidate(self, uid: str, source: str, text: str, components, extra=None) -> None:
+        """Sirf tab likho jab give chal raha ho (warna file bekaar bharti hai)."""
+        if not give_window_active():
+            return
+        doc = {
+            "at": time.time(),
+            "uid": str(uid),
+            "source": source,
+            "text": str(text or "")[:400],
+            "components": describe_components(components),
+            "buttons": component_dump(components),
+        }
+        if extra:
+            doc.update(extra)
+        self._debug_dump(doc)
+
+    # ------------------------------------------------------------- confirm
     async def _confirm_give(
         self,
         client: Any,
@@ -622,101 +723,124 @@ class CowoncyOps(commands.Cog):
     ) -> str:
         """Give-confirm prompt par ✅ Confirm click karo.
 
-        Order: raw interactions POST (``click_button_raw``) → message wala
-        ``click_button`` → ``button.click()``. Raw path isliye pehla hai kyunki
-        Components V2 prompt me ``message.components`` khali hota hai aur
-        message cache me bhi nahi hota.
+        Prompt **do raste** se aata hai: gateway event (``on_message`` / raw
+        ``on_socket_raw_receive``) aur direct HTTP (``logs_from``). Pehle sirf
+        gateway par bharosa tha — ek miss hua to ``no_prompt`` ho jata tha aur
+        paisa transfer nahi hota tha. Ab dono sources **saath-saath** poll hote
+        hain, aur click fail par fresh prompt lekar retry hota hai.
 
         Returns ``clicked`` / ``no_prompt`` / ``failed`` / ``no_button``.
         """
+        channel = channel_id or getattr(client, "channel_id", None)
         deadline = time.time() + CONFIRM_WAIT_SEC
         prompt = None
         while time.time() < deadline:
             prompt = _prompt_for(uid, since)
-            if prompt:
+            if prompt and prompt.get("custom_id"):
                 break
-            await asyncio.sleep(0.6)
-        if not prompt:
-            # Socket event miss hua (reconnect / cog late load) → HTTP se dekho.
-            prompt = await self._fetch_prompt(client, uid, since, channel_id)
+            fetched = await self._fetch_prompt(client, uid, since, channel, limit=12)
+            if fetched and fetched.get("custom_id"):
+                prompt = fetched
+                break
+            # Button-less prompt mila (V2 wording badli) — dump karke aage dekho.
+            if prompt and not prompt.get("custom_id"):
+                self._dump_prompt_candidate(
+                    uid, "no-button", str(prompt.get("text") or ""), [], {"phase": "confirm"}
+                )
+            prompt = None
+            await asyncio.sleep(CONFIRM_POLL_SEC)
         if not prompt:
             return "no_prompt"
 
-        message = prompt.get("message")
-        custom_id = str(prompt.get("custom_id") or "")
-        message_id = str(prompt.get("message_id") or "")
-        channel_id = str(prompt.get("channel_id") or "")
         manager = getattr(client, "interactions", None)
         clicked = False
         via = "none"
+        status = "failed"
 
-        async def _via_message() -> bool:
-            if manager is None or not custom_id or message is None:
-                return False
-            try:
-                return bool(await manager.click_button(custom_id, message))
-            except Exception as exc:
-                self._log(f"[REMOTE] confirm click error ({uid}): {exc}")
-                return False
+        for attempt in range(CONFIRM_ATTEMPTS):
+            custom_id = str(prompt.get("custom_id") or "")
+            message = prompt.get("message")
+            message_id = str(prompt.get("message_id") or "")
+            channel_id_now = str(prompt.get("channel_id") or channel or "")
+            source = str(prompt.get("source") or "")
 
-        async def _via_raw() -> bool:
-            raw_click = getattr(manager, "click_button_raw", None) if manager else None
-            if not callable(raw_click) or not custom_id or not message_id or not channel_id:
-                return False
-            try:
-                return bool(
-                    await raw_click(
-                        custom_id=custom_id,
-                        message_id=message_id,
-                        channel_id=channel_id,
-                        author_id=prompt.get("author_id") or self._owo_id(),
-                        guild_id=prompt.get("guild_id") or None,
-                        flags=int(prompt.get("flags") or 0),
-                    )
-                )
-            except Exception as exc:
-                self._log(f"[REMOTE] confirm raw click error ({uid}): {exc}")
-                return False
-
-        # Raw gateway se aaya prompt (V2) → pehle seedha interactions POST.
-        order = (
-            (_via_raw, "raw", _via_message, "message")
-            if prompt.get("source") == "raw"
-            else (_via_message, "message", _via_raw, "raw")
-        )
-        async def _attempt():
-            if await order[0]():
-                return True, order[1]
-            if await order[2]():
-                return True, order[3]
-            button = prompt.get("button")
-            click = getattr(button, "click", None)
-            if callable(click):
+            async def _via_message() -> bool:
+                if manager is None or not custom_id or message is None:
+                    return False
                 try:
-                    await click()
-                    return True, "button"
+                    return bool(await manager.click_button(custom_id, message))
                 except Exception as exc:
-                    self._log(f"[REMOTE] confirm button.click error ({uid}): {exc}")
-            return False, "none"
+                    self._log(f"[REMOTE] confirm click error ({uid}): {exc}")
+                    return False
 
-        # Ek retry — interaction register hone me kabhi 1-2 second lag jaate hain.
-        for attempt in range(2):
-            clicked, via = await _attempt()
+            async def _via_raw() -> bool:
+                raw_click = getattr(manager, "click_button_raw", None) if manager else None
+                if not callable(raw_click) or not custom_id or not message_id or not channel_id_now:
+                    return False
+                try:
+                    return bool(
+                        await raw_click(
+                            custom_id=custom_id,
+                            message_id=message_id,
+                            channel_id=channel_id_now,
+                            author_id=prompt.get("author_id") or self._owo_id(),
+                            guild_id=prompt.get("guild_id") or None,
+                            flags=int(prompt.get("flags") or 0),
+                        )
+                    )
+                except Exception as exc:
+                    self._log(f"[REMOTE] confirm raw click error ({uid}): {exc}")
+                    return False
+
+            order = (
+                (_via_raw, "raw", _via_message, "message")
+                if source in ("raw", "fetch")
+                else (_via_message, "message", _via_raw, "raw")
+            )
+            if await order[0]():
+                clicked, via = True, order[1]
+            elif await order[2]():
+                clicked, via = True, order[3]
+            else:
+                button = prompt.get("button")
+                click = getattr(button, "click", None)
+                if callable(click):
+                    try:
+                        await click()
+                        clicked, via = True, "button"
+                    except Exception as exc:
+                        self._log(f"[REMOTE] confirm button.click error ({uid}): {exc}")
+
             if clicked:
                 break
-            if attempt == 0:
-                self._log(f"[REMOTE] give confirm retry ({uid}) after failed click")
-                await asyncio.sleep(CONFIRM_RETRY_SEC)
+            status = "failed" if custom_id else "no_button"
+            if attempt + 1 >= CONFIRM_ATTEMPTS:
+                break
+            self._log(
+                f"[REMOTE] give confirm retry ({uid}) {attempt + 1}/{CONFIRM_ATTEMPTS - 1} "
+                f"after failed click [{custom_id or 'no id'}]"
+            )
+            await asyncio.sleep(CONFIRM_RETRY_SEC)
+            fresh = await self._fetch_prompt(client, uid, since, channel, limit=15)
+            if fresh and fresh.get("custom_id"):
+                prompt = fresh
 
         self._log(
             f"[REMOTE] give confirm ({uid}): "
-            + (f"clicked/{via}" if clicked else "fail")
-            + (f" [{custom_id}]" if custom_id else " [no custom_id]")
-            + (f" src={prompt.get('source') or '-'}")
+            + (f"clicked/{via}" if clicked else status)
+            + (f" [{(prompt or {}).get('custom_id') or 'no custom_id'}]")
+            + (f" src={(prompt or {}).get('source') or '-'}")
         )
-        if not clicked and prompt.get("text"):
+        if not clicked and (prompt or {}).get("text"):
             self._log(f"[REMOTE] confirm prompt text ({uid}): {prompt['text'][:160]}")
-        return "clicked" if clicked else ("failed" if custom_id else "no_button")
+            self._dump_prompt_candidate(
+                uid,
+                "click-failed",
+                str(prompt.get("text") or ""),
+                [prompt.get("button")] if prompt.get("button") else [],
+                {"phase": "click-failed", "custom_id": (prompt or {}).get("custom_id")},
+            )
+        return "clicked" if clicked else status
 
     def _give_reply(self, uid: str, since: float) -> Dict[str, Any]:
         """Us account ka latest ``owo give`` reply (prompt text ko chhod kar).
@@ -834,7 +958,8 @@ class CowoncyOps(commands.Cog):
                 return
             uid = self._uid()
             _INBOX.append({"uid": uid, "at": time.time(), "text": text})
-            found = find_confirm_button(components) or find_confirm_button_v2(flat)
+            self._dump_prompt_candidate(uid, "message", text, flat)
+            found = find_confirm_button(components) or find_confirm_button_v2(flat, text)
             if not found or not (is_give_prompt(text) or "cowoncy" in low):
                 return
             flags = getattr(getattr(message, "flags", None), "value", 0)
@@ -892,7 +1017,8 @@ class CowoncyOps(commands.Cog):
             low = text.lower()
             if any(word in low for word in ("cowoncy", "gave", "give")) and uid:
                 _INBOX.append({"uid": uid, "at": time.time(), "text": text})
-            found = find_confirm_button_v2(components)
+            self._dump_prompt_candidate(uid, "raw", text, components)
+            found = find_confirm_button_v2(components, text)
             if not found:
                 if is_give_prompt(text):
                     self._log(

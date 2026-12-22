@@ -352,7 +352,8 @@ class V2PromptTests(unittest.IsolatedAsyncioTestCase):
         cog = make_cog(client)
         state = await cog._confirm_give(client, "4242", now - 5, channel_id=55)
         self.assertEqual(state, "clicked")
-        self.assertEqual(http.calls, [(55, 8)])
+        # limit 12: give ke baad channel me kai messages aa sakti hain
+        self.assertEqual(http.calls, [(55, 12)])
         self.assertEqual(interactions.raw_calls[0]["custom_id"], "give_confirm")
         self.assertEqual(interactions.raw_calls[0]["message_id"], msg["id"])
         self.assertTrue(any("confirm prompt fetched" in t for _, t in client.logs))

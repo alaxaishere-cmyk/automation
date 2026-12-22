@@ -118,7 +118,7 @@ COOKIE_PROMPT_MAX_PER_CYCLE = 3      # ek baar mei itne se zyada DM nahi
 GIVE_RESERVE = int(os.getenv("GIVE_RESERVE", "1000") or 1000)          # per account
 GIVE_MAX_TOTAL = int(os.getenv("GIVE_MAX_TOTAL", "5000000") or 5_000_000)
 GIVE_MIN = int(os.getenv("GIVE_MIN", "10") or 10)
-GIVE_TIMEOUT_SEC = int(os.getenv("GIVE_TIMEOUT_SEC", "600") or 600)
+GIVE_TIMEOUT_SEC = int(os.getenv("GIVE_TIMEOUT_SEC", "900") or 900)
 STOCK_TIMEOUT_SEC = int(os.getenv("STOCK_TIMEOUT_SEC", "75") or 75)
 
 # Lines NeuraSelf / blue-toolkit print the instant a captcha is solved.

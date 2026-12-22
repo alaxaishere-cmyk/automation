@@ -131,3 +131,9 @@ blue-toolkit.out
 nohup.out
 logs/
 session/
+
+# runtime debug artifacts (give debug dump + engine log)
+data/give_debug.jsonl
+data/give_debug.jsonl.1
+data/engine.log
+data/engine.log.1
