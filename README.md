@@ -49,6 +49,14 @@
 - New config keys: `ban_dedupe`, `ban_dedupe_sec`, `pause_on_warning_max`, `warning_pause_sec`.
 - **Cookie expiry DM (Accept / Reject)**: owner gets one DM per account when its cookie has **30 min** left (or has just expired / was never saved). Buttons: **✅ Accept** → that account keeps grinding via the old OAuth route (429 possible), **⏸ Reject** → that account's grind pauses 24 h in `data/verifyguard_pause.json` while the others keep running, **🔁 Naya cookie** → paste modal (clears the decision + pause). The choice lands in `data/owo_cookie_policy.json`, which the guard reads (`auto|oauth|stop`, expires after 12 h so a forgotten decision can't silence an account forever). Max 3 DMs per 5-min cycle, one DM per cookie generation + a 3 h reminder. Env: `COOKIE_WATCH_SEC` (`300`), `COOKIE_PROMPT_TTL_SEC` (`1800`).
 
+###### 🛡 Verify Guard v4 — provider-aware solving, V2 detection, instant DM
+- **Captchaly pool khaali ≠ solving band**: guard ab `_providers_available()` se **saare configured providers** dekhta hai. Captchaly pool dry ho par YesCaptcha (ya koi bhi paid key) lagi ho → `keys_exhausted` emit **nahi** hota, seedha us provider se solve hota hai. `keys_exhausted` ab sirf tab aata hai jab **har** provider dry ho, aur event me provider list bhi jaati hai. Marker: `[GUARD] verify guard ready (providers-1)`.
+- **YesCaptcha page URL fix**: `YesCaptchaService.solve_hcaptcha(retries, page_url=…)` — task me `websiteURL` ab asli challenge page (`https://owobot.com/captcha/<id>`) jata hai, hardcoded root nahi. hCaptcha token page se bandha hota hai, isliye root bhejne par solve hoke bhi `Verification rejected` aata tha. Balance/key errors ab `insufficient` / `invalid_key` me map hote hain taaki provider gate switch kar sake.
+- **Components V2 detection**: naya `on_socket_raw_receive` listener `parse_v2_message` se `container`/`text_display` ka text aur button URLs nikaal kar wahi detection pipeline chalata hai — OwO ka V2 prompt (jahan `message.content` + `message.components` dono khaali hote hain) ab miss nahi hota. `on_message` aur raw dono ek hi `_handle_prompt()` use karte hain.
+- **Arrival = instant DM**: `detected` event me `providers` + `guard` marker jaata hai, DM me provider line dikhti hai. Panel feed ko restart ke baad bhi **pichhle 10 minute** se replay karta hai (pehle startup par feed skip ho jata tha), isliye bot restart hone par bhi challenge ka alert miss nahi hota.
+- **▶ Start preflight**: Start dabane se pehle `TARGET_COMMAND` ka `cd <dir>`, `neura.py`, engine venv aur bot token check hote hain. Kuch missing ho to **"Engine Setup Adhura"** card exact wajah batata hai (pehle Start chupchaap kuch nahi karta tha); process turant mar jaye to uska last output bhi dikhta hai.
+
+
 ## ⏱ `/uptime` card + engine rebrand
 - `/uptime` (or `!uptime`) → pink×blue card: **current session** (days/hours/minutes/seconds), since-when, **total online**, **sessions**, **PID**, and a **7-day** dot bar with uptime %.
 - `data/uptime_stats.json` is ticked every 30 s by the watchdog, so totals survive restarts; gaps > 30 min (host suspend) are clamped instead of fake-counted.
@@ -121,7 +129,7 @@ Apne Discord server ke kisi bhi channel me type karein:
 | `/stop` or `!stop` | Running cloud instance turant stop karta hai |
 | `/status` or `!status` | Current live telemetry aur dashboard dikhata hai |
 | `/stock` or `!stock` | **Cowoncy Stock** — saare accounts ka total ek card me. `live:True` ya card ka **🔄 Refresh** = har account se fresh `owo cash` |
-| `/give` or `!give` | **Cowoncy Give** (admin only) — `!give 500000 @user` → pehle plan card, phir **✅ Execute** par multi-account transfer. Target server me nahi hai to pehle usse join karaya jata hai (target ka token Accounts me hona chahiye) |
+| `/give` or `!give` | **Cowoncy Give** (admin only) — `!give 500000 @user` = turant transfer. Jis channel me command chali, **wahi channel** use hota hai; koi Execute button, invite link ya target token nahi chahiye |
 
 
 ### 🔑 `/apikey` — Captchaly + YesCaptcha (auto switch + auto pause)
@@ -143,25 +151,30 @@ Buttons: **➕ Add Unlimited Keys** (Captchaly) · **🔄 Refresh Balances** · 
 ```
 !stock                 → last-known balances + TOTAL (turant, 0 network)
 !stock live:True       → har account se `owo cash` bhejke fresh figure (~15s)
-!give 500000 @user     → plan card → ✅ Execute / ❌ Cancel
+!give 100 @user        → done (koi button nahi) → result card + DM
 ```
 
-**Safe give kaise chalta hai**
+**Give kaise chalta hai (one-shot)**
 
-1. **Plan pehle** — kaunsa account kitna dega, total, aur shortfall. Kuch bhi tab tak nahi jata jab tak ✅ Execute nahi dabate.
-2. **Reserve** — har account me `GIVE_RESERVE` (default `1000`) cowoncy bacha rehta hai, poora account khali nahi hota.
-3. **Cap** — ek command me max `GIVE_MAX_TOTAL` (default `5000000`).
-4. **Target auto-join** — target us server me hai kya? Nahi hai aur uska token Accounts me hai → bot usi channel me invite banata hai aur target ko **join karata hai**, 2s baad membership verify, phir transfer.
-   - Membership check pehle **bot token** se, aur `403` (GUILD_MEMBERS intent off) par **engine account ke user token** se — isliye intent ki zaroorat nahi. Verify na ho paye to give block nahi hota (OwO khud batata hai).
-   - **Grind ID ka token Accounts me hai** → wo ID **khud join karti hai** (invite + join + membership verify, sab automatic) — card par `🤖 Auto-join: <name> ke token se`, na link na DM.
-   - Token nahi hai (ya join fail) → bot **invite link banata hai aur DM karta hai**, saath me card me link (1 hour valid) — aur card par साफ likha hota hai ki kaun-kaun se accounts Accounts me hain. **📨 Invite Client** button token ho to auto-join karta hai, warna link deta hai.
-   - Membership check aur invite **usi server** me hote hain jahan engine `owo give` bhejta hai (engine se `action: "info"`), na ki us server me jahan `!give` type kiya — warna client galat server me join hota tha aur OwO `Cannot find that user` deta tha.
-   - Bot token ke saare REST calls me **`Authorization: Bot <token>`** prefix lagta hai (bina prefix Discord `401` deta hai). Bot us server me na ho / permission na ho to invite us **account ke user token** se banti hai.
-   - **Create Invite** permission nahi hai → card me asli reason (permission/channel) + fix steps, koi transfer nahi hota.
-5. **OwO Confirm auto-click** — OwO ab `owo give` par "you are about to give cowoncy" prompt bhejta hai (✅ Confirm / ❌ Cancel). Prompt **Components V2** (`container`) me aata hai, jahan `message.components` khali hota hai — isliye engine **raw gateway JSON** (`on_socket_raw_receive` + `parse_v2_message`) se button nikal kar `click_button_raw` (interactions POST) se **khud ✅ Confirm click** karta hai, fail par ek retry (1.2s), phir success reply se verify. Card par har step ke saath `confirm:clicked/no_prompt/failed` dikhta hai; click fail ho to 🖐 `confirm_failed`. Transfer ka verify: OwO ka success reply **15s tak poll** hota hai, aur give ke baad us account se fresh `owo cash` bhi liya jata hai — isliye card par asli amount (`moved 100 · confirm:clicked · via reply|balance`) dikhta hai, `moved 0` nahi. Engine load hone par log me `confirm engine v2-raw-3, report reply-poll-2, join info-1` aata hai — update apply hua ya nahi, isi se pata chalta hai.
-6. **Gap** — har give ke beech 7–8s, taaki OwO rate-limit / farming flag na lage.
-7. **Verify + log** — har step **give se pehle aur baad dono baar fresh `owo cash`** leta hai (stale balance se `moved` galat nahi aata), OwO reply 15s tak poll hoti hai, aur `data/give_log.jsonl` me record jata hai.
-8. **Target** — koi bhi user allowed hai (client ho ya dost); command khud **admin-only** hai. OwO ko target na mile to card par 🚷 `no_user` aata hai: *"client us server me nahi hai — pehle 📨 Invite Client"*.
+```
+!give 100 @user   (tumne #general me type kiya)
+      ↓  guild + channel = #general hi lock
+      ↓  jo account us channel me grind kar raha hai, wo apne token se
+         wahan pahunchta hai (pehle se hai to kuch nahi hota)
+      ↓  wahi account bolta hai:  owo give 100 @user
+      ↓  OwO ka "you are about to give cowoncy" prompt → ✅ Confirm auto-click
+      ↓  result card (moved 100 · via reply) + tumhe DM
+```
+
+1. **Koi plan-confirm step nahi** — command hi execution hai. Pehle ek plan card aata hai jisme dikhta hai kaunsa account kitna dega; wahi card result se update ho jata hai, aur wahi card tumhare DM me bhi aata hai.
+2. **Server + channel = jahan command chali.** Engine ke apne grind channel ka koi role nahi (`give cmd-channel-1`). Request me `guild_id` + `channel_id` jaate hain aur engine wahin `owo give` bhejta hai.
+3. **Sirf hamare accounts join karte hain** — jis account ka step hai, wo **apne hi token** se us server me join karta hai (ek hi invite sabke liye reuse hota hai). Target/client ko kuch nahi karna, uska token bhi nahi chahiye; koi invite link DM bhi nahi jata.
+   - Membership check pehle **bot token** se, `403` (GUILD_MEMBERS intent off) par **account ke user token** se — verify na ho paye to give block nahi hota, OwO khud jawab deta hai.
+4. **Reserve / cap** — har account me `GIVE_RESERVE` (default `1000`) bachta hai, ek command me max `GIVE_MAX_TOTAL` (default `5000000`).
+5. **OwO Confirm auto-click** — prompt Components V2 (`container`) me aata hai jahan `message.components` khali hota hai, isliye engine **raw gateway JSON** (`on_socket_raw_receive` + `parse_v2_message`) se button nikaal kar `click_button_raw` se **khud ✅ Confirm** click karta hai.
+6. **Verify + log** — give se pehle aur baad dono baar fresh `owo cash`, OwO reply 15s tak poll, phir `data/give_log.jsonl`.
+7. **Sach par kabhi block nahi** — `no_user` (target us server me nahi), `insufficient` (OwO: not enough cowoncy), `send_failed` (account us channel me nahi / permission nahi) — teeno ka asli reason card par aata hai, koi fake "success" nahi.
+8. **Marker** — engine load hone par: `[REMOTE] cowoncy ops ready (confirm engine v2-raw-3, report reply-poll-2, join info-1, give cmd-channel-1)`.
 
 `.env` knobs (optional):
 

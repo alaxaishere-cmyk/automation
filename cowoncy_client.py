@@ -18,7 +18,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 STATS_FILENAME = "stats.json"
 REMOTE_DIRNAME = ("data", "remote")
@@ -107,6 +107,11 @@ def _uid_from_token(token: str) -> str:
         return value if value.isdigit() else ""
     except Exception:
         return ""
+
+
+def uid_from_token(token: str) -> str:
+    """Public alias — account token ka pehla segment Discord user id hota hai."""
+    return _uid_from_token(token)
 
 
 def token_for_uid(accounts: Sequence[Dict[str, Any]], uid: str) -> str:
@@ -513,6 +518,120 @@ async def ensure_member(
         "guild_id": guild,
         "invite": code,
     }
+
+
+async def prepare_give_accounts(
+    bot_token: str,
+    guild_id: str,
+    channel_id: str,
+    uids: Sequence[str],
+    tokens_by_uid: Mapping[str, str],
+    *,
+    user_tokens: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Give se pehle **hamare** accounts ko usi guild me pahunchao (self-join).
+
+    Client/target ka koi role nahi: jis server+channel me ``!give`` chali wahi
+    channel use hota hai, aur har account **apne hi token** se join karta hai
+    (ek hi invite bana kar sabke liye reuse hota hai, taaki API calls kam hon).
+
+    Returns ``{"already": [...], "joined": [...], "failed": [{uid, reason}],
+    "invite": code}`` — koi exception raise nahi karta, sirf report deta hai.
+    """
+    bot_token = str(bot_token or "").strip()
+    guild = str(guild_id or "").strip()
+    chan = str(channel_id or "").strip()
+    tokens_by_uid = {str(k): str(v or "").strip() for k, v in (tokens_by_uid or {}).items()}
+    already: List[str] = []
+    joined: List[str] = []
+    failed: List[Dict[str, str]] = []
+    pending: List[str] = []
+
+    if not guild:
+        return {
+            "already": [],
+            "joined": [],
+            "failed": [{"uid": str(u), "reason": "guild_unknown"} for u in (uids or [])],
+            "invite": "",
+        }
+
+    for raw_uid in uids or []:
+        uid = str(raw_uid or "").strip()
+        if not uid:
+            continue
+        try:
+            state = await member_state(bot_token, guild, uid, user_tokens)
+        except Exception:
+            state = UNKNOWN
+        if state == MEMBER:
+            already.append(uid)
+            continue
+        if not tokens_by_uid.get(uid):
+            # Verify nahi hua aur token bhi nahi — block mat karo, OwO khud batayega.
+            failed.append({"uid": uid, "reason": "no_token" if state == NOT_MEMBER else "unverified"})
+            continue
+        pending.append(uid)
+
+    if not pending:
+        return {"already": already, "joined": joined, "failed": failed, "invite": ""}
+
+    if not chan:
+        for uid in pending:
+            failed.append({"uid": uid, "reason": "channel_unknown"})
+        return {"already": already, "joined": joined, "failed": failed, "invite": ""}
+
+    code = ""
+    candidates = [(bot_token, True)]
+    candidates += [(str(tok or "").strip(), False) for tok in list(user_tokens or [])[:2]]
+    candidates += [(tokens_by_uid.get(uid, ""), False) for uid in pending[:1]]
+    for token, is_bot in candidates:
+        if not token:
+            continue
+        try:
+            code = await create_invite(token, chan, bot_auth=is_bot)
+        except Exception:
+            code = ""
+        if code:
+            break
+    if not code:
+        for uid in pending:
+            failed.append({"uid": uid, "reason": "invite_failed"})
+        return {"already": already, "joined": joined, "failed": failed, "invite": ""}
+
+    for uid in pending:
+        token = tokens_by_uid.get(uid, "")
+        try:
+            state = await join_invite(token, code)
+        except Exception:
+            state = "error"
+        if state == "ok":
+            joined.append(uid)
+        else:
+            failed.append({"uid": uid, "reason": state or "join_failed"})
+
+    return {"already": already, "joined": joined, "failed": failed, "invite": code}
+
+
+def prepare_summary(prep: Mapping[str, Any]) -> str:
+    """``prepare_give_accounts`` ka ek-line, operator-friendly summary."""
+    already = len(list(prep.get("already") or []))
+    joined = len(list(prep.get("joined") or []))
+    failed = list(prep.get("failed") or [])
+    parts = []
+    if already:
+        parts.append(f"{already} pehle se server me")
+    if joined:
+        parts.append(f"{joined} ko join karaya")
+    if failed:
+        reasons = []
+        for row in failed[:3]:
+            reason = str(row.get("reason") or "failed")
+            if reason not in reasons:
+                reasons.append(reason)
+        parts.append(f"{len(failed)} join nahi hue ({', '.join(reasons)})")
+    if not parts:
+        return ""
+    return "🔗 " + " · ".join(parts)
 
 
 async def invite_link(bot_token: str, channel_id: str, *, max_age: int = 3600) -> str:

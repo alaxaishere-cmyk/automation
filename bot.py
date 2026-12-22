@@ -1192,7 +1192,7 @@ def build_give_plan_embed(
     else:
         lines.append("❌ Kisi account ke paas give karne layak cowoncy nahi hai.")
         color = COLOR_STOPPED
-    return build_toast_embed("💸 Give Plan — confirm karo", "\n".join(lines), color)
+    return build_toast_embed("💸 Give Chal Raha Hai", "\n".join(lines), color)
 
 
 def _append_give_log(base: Path, doc: Dict[str, Any]) -> None:
@@ -1204,6 +1204,76 @@ def _append_give_log(base: Path, doc: Dict[str, Any]) -> None:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
     except Exception as exc:
         logger.debug("Give log write skipped: %s", exc)
+
+
+def engine_preflight() -> Tuple[bool, str]:
+    """`▶ Start` dabane se pehle engine setup check karo.
+
+    Galat path / missing venv par `manager.start()` chupchaap mar jata tha aur
+    operator ko sirf "kuch nahi hua" dikhta tha. Ab exact wajah dikhti hai.
+    """
+    cmd = os.getenv("TARGET_COMMAND", "").strip() or DEFAULT_TARGET_COMMAND
+    problems: List[str] = []
+    match = re.search(r"\bcd\s+([^\s&;|]+)", cmd)
+    target_dir = match.group(1).strip("\"'") if match else ""
+    if not target_dir:
+        problems.append("`TARGET_COMMAND` me `cd <engine dir>` nahi mila")
+    elif not os.path.isdir(target_dir):
+        problems.append(f"engine folder `{target_dir}` nahi mila")
+    else:
+        if not (
+            os.path.isfile(os.path.join(target_dir, "neura.py"))
+            or os.path.isfile(os.path.join(target_dir, "neura_setup.py"))
+        ):
+            problems.append(f"`{target_dir}` me `neura.py` nahi hai")
+        if not os.path.isfile(os.path.join(target_dir, "venv", "bin", "python")):
+            problems.append("engine venv missing (install block se banao)")
+    if not os.getenv("DISCORD_BOT_TOKEN", "").strip():
+        problems.append("`.env` me `DISCORD_BOT_TOKEN` nahi")
+    if problems:
+        return False, "; ".join(problems)
+    return True, ""
+
+
+async def _prepare_give_accounts(
+    bot_ref: "VPSControllerBot",
+    guild_id: str,
+    channel_id: str,
+    steps: List[Dict[str, Any]],
+) -> str:
+    """Hamare give karne wale accounts ko command wale server me pahunchao.
+
+    Client/target ka koi role nahi — har account apne token se join karta hai.
+    Returns ek chhoti note (report card me lagegi); fail hone par bhi give
+    rukta nahi, OwO khud jawab dega.
+    """
+    bot_token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
+    if not bot_token:
+        return "⚠️ `DISCORD_BOT_TOKEN` missing — accounts khud join nahi kar payenge."
+    accounts = bot_ref.accounts_mgr.load_accounts()
+    tokens_by_uid = {}
+    for acc in accounts:
+        token = str(acc.get("token") or "").strip()
+        if not token:
+            continue
+        uid = str(acc.get("id") or acc.get("user_id") or "")
+        uid = uid or cowoncy_client.uid_from_token(token)
+        if uid:
+            tokens_by_uid[str(uid)] = token
+    uids = [str(step.get("uid") or "") for step in steps]
+    try:
+        prep = await cowoncy_client.prepare_give_accounts(
+            bot_token,
+            guild_id,
+            channel_id,
+            uids,
+            tokens_by_uid,
+            user_tokens=list(tokens_by_uid.values()),
+        )
+    except Exception as exc:
+        logger.debug("Give account prep failed: %s", exc)
+        return ""
+    return cowoncy_client.prepare_summary(prep)
 
 
 def build_cookie_status_embed(bot: "VPSControllerBot") -> discord.Embed:
@@ -1588,395 +1658,6 @@ class StockRefreshView(discord.ui.View):
         )
 
 
-class GiveConfirmView(discord.ui.View):
-    """`!give` ka safety step: pehle plan, fir Execute."""
-
-    def __init__(
-        self,
-        bot: "VPSControllerBot",
-        plan: Dict[str, Any],
-        target_uid: str,
-        author_id: int,
-        *,
-        guild_id: str = "",
-        channel_id: str = "",
-    ) -> None:
-        super().__init__(timeout=180)
-        self.bot = bot
-        self.plan = plan
-        self.target_uid = target_uid
-        self.author_id = author_id
-        # Jis server/channel me command chali — auto-join isi me hota hai.
-        self.guild_id = str(guild_id or "")
-        self.channel_id = str(channel_id or "")
-        if not (plan.get("steps") or []):
-            self.execute.disabled = True
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author_id:
-            await interaction.response.send_message(
-                "Ye card sirf command chalane wale ke liye hai.", ephemeral=True
-            )
-            return False
-        return True
-
-    def _context_ids(self, interaction: discord.Interaction) -> Tuple[str, str]:
-        """Command/button wale server + channel ki IDs."""
-        guild_id = self.guild_id or str(getattr(interaction, "guild_id", "") or "")
-        channel_id = self.channel_id or str(getattr(interaction, "channel_id", "") or "")
-        guild = getattr(interaction, "guild", None)
-        if not guild_id and guild is not None:
-            guild_id = str(guild.id)
-        if not channel_id and guild is not None:
-            for chan in guild.text_channels:
-                try:
-                    if chan.permissions_for(guild.me).create_instant_invite:
-                        channel_id = str(chan.id)
-                        break
-                except Exception:
-                    continue
-        return guild_id, channel_id
-
-    async def _engine_give_context(self, base: Path) -> Tuple[str, str]:
-        """Engine ke asli give channel + guild (jahan ``owo give`` jayegi).
-
-        Panel bot kisi doosre server me ho sakta hai — membership check aur
-        invite hamesha usi server me hone chahiye jahan transfer hota hai.
-        """
-        steps = self.plan.get("steps") or []
-        uid = str((steps[0] or {}).get("uid") or "") if steps else ""
-        if not uid:
-            return "", ""
-        try:
-            rid = await asyncio.to_thread(
-                cowoncy_client.submit_request, base, {"action": "info", "uids": [uid]}
-            )
-            info = await self.bot.await_remote_result(base, rid, 15.0)
-        except Exception as exc:
-            logger.debug("Engine give-context lookup failed: %s", exc)
-            info = None
-        for row in (info or {}).get("accounts") or []:
-            if str(row.get("uid") or "") == uid:
-                return (
-                    str(row.get("guild_id") or ""),
-                    str(row.get("channel_id") or ""),
-                )
-        return "", ""
-
-    async def _link_context(
-        self, interaction: discord.Interaction, base: Path
-    ) -> Tuple[str, str, str]:
-        """``(guild_id, channel_id, note)`` — engine server ko priority."""
-        guild_id, channel_id = self._context_ids(interaction)
-        engine_guild, engine_channel = await self._engine_give_context(base)
-        note = ""
-        if engine_guild:
-            if engine_channel:
-                channel_id = engine_channel
-            if engine_guild != guild_id:
-                guild_id = engine_guild
-                note = (
-                    "ℹ️ Join/invite us server me hoga jahan `owo give` chalti hai "
-                    f"(guild `{engine_guild}`)."
-                )
-        return guild_id, channel_id, note
-
-    @discord.ui.button(label="📨  Invite Client", style=discord.ButtonStyle.secondary)
-    async def invite_client_btn(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        """Target ko join karao.
-
-        Target ka token 👤 Accounts me hai → wo **khud join** karega (bina
-        client ke kuch kiye). Token nahi hai → invite link + DM.
-        """
-        if not await self.bot.ensure_authorized(interaction):
-            return
-        await interaction.response.defer()
-        bot_token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
-        base = cowoncy_dir(self.bot)
-        guild_id, channel_id, ctx_note = await self._link_context(interaction, base)
-        accounts = self.bot.accounts_mgr.load_accounts()
-        user_tokens = [
-            str(acc.get("token") or "")
-            for acc in accounts
-            if str(acc.get("token") or "").strip()
-        ]
-        target_token = cowoncy_client.token_for_uid(accounts, self.target_uid)
-        target_name = cowoncy_client.name_for_uid(accounts, self.target_uid)
-
-        # 1) Token hai → grind ID khud join karegi (invite + join + verify).
-        if target_token and channel_id:
-            join = await cowoncy_client.ensure_member(
-                bot_token,
-                channel_id,
-                self.target_uid,
-                target_token,
-                guild_id=guild_id,
-                user_tokens=user_tokens,
-            )
-            reason = str(join.get("reason") or "")
-            if join.get("ok") and reason in ("already_member", "unverified", "ok"):
-                await interaction.followup.send(
-                    embed=build_toast_embed(
-                        "Auto-Join ✅",
-                        f"`{target_name or self.target_uid}` ke token se join handle ho gaya "
-                        f"(`{reason}`).\nAb **✅ Execute** dabao — cowoncy chali jayegi."
-                        + (f"\n{ctx_note}" if ctx_note else ""),
-                        COLOR_ONLINE,
-                    ),
-                    ephemeral=True,
-                )
-                return
-            if join.get("ok") and join.get("invite"):
-                await interaction.followup.send(
-                    embed=build_toast_embed(
-                        "Auto-Join ✅",
-                        f"`{target_name or self.target_uid}` ko server me join karaya "
-                        f"(`{join.get('invite')}`).\nAb **✅ Execute** dabao."
-                        + (f"\n{ctx_note}" if ctx_note else ""),
-                        COLOR_ONLINE,
-                    ),
-                    ephemeral=True,
-                )
-                return
-            # join fail — asli reason dikhao, neeche link/DM fallback bhi try hoga
-            token_error = (
-                f"⚠️ Auto-join fail: **{cowoncy_client.join_error_text(reason)}**\n\n"
-            )
-        else:
-            token_error = (
-                "❌ Target ka token 👤 Accounts me nahi mila — auto-join nahi ho sakta.\n"
-                f"Accounts me: {cowoncy_client.accounts_summary(accounts)}\n\n"
-            )
-
-        if not channel_id:
-            await interaction.followup.send(
-                "Channel missing — command server ke text channel me chalao.",
-                ephemeral=True,
-            )
-            return
-        share = await cowoncy_client.invite_for_share(
-            bot_token, channel_id, user_tokens=user_tokens
-        )
-        link = str(share.get("link") or "")
-        if not link:
-            await interaction.followup.send(
-                embed=build_toast_embed(
-                    "Invite Nahi Ban Payi",
-                    token_error
-                    + f"{cowoncy_client.invite_error_text(share.get('reason'))}"
-                    + (
-                        ""
-                        if str(share.get("reason") or "").startswith("http_")
-                        else "\nChannel → Permissions → **NEXCORD** → **Create Invite** ON karo."
-                    ),
-                    COLOR_STOPPED,
-                ),
-                ephemeral=True,
-            )
-            return
-        dm = await cowoncy_client.dm_invite(bot_token, self.target_uid, link)
-        dm_line = {
-            "sent": "📨 Client ko DM bhej diya.",
-            "blocked": "📨 Client ke DM band hain — link khud bhej do.",
-            "failed": "📨 DM nahi gaya — link khud bhej do.",
-        }.get(dm, "")
-        await interaction.followup.send(
-            embed=build_toast_embed(
-                "Invite Ready",
-                token_error
-                + f"{link}\n{dm_line}\n\nClient join kare, phir **✅ Execute** dabao."
-                + (f"\n{ctx_note}" if ctx_note else ""),
-                COLOR_ONLINE,
-            ),
-            ephemeral=True,
-        )
-
-    @discord.ui.button(label="✅  Execute", style=discord.ButtonStyle.success)
-    async def execute(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        if not await self.bot.ensure_authorized(interaction):
-            return
-        await interaction.response.defer()
-        base = cowoncy_dir(self.bot)
-        accounts = self.bot.accounts_mgr.load_accounts()
-        bot_token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
-
-        # Server wahi lo jahan engine `owo give` bhejta hai (command wala nahi).
-        guild_id, channel_id, ctx_note = await self._link_context(interaction, base)
-
-        # 1) Target server me hai? Nahi to pehle join karao (token ho to).
-        join_note = ""
-        target_token = cowoncy_client.token_for_uid(accounts, self.target_uid)
-        target_name = cowoncy_client.name_for_uid(accounts, self.target_uid)
-        if target_token:
-            token_note = (
-                f"🤖 Auto-join: `{target_name or self.target_uid}` ke token se "
-                "(client ko kuch nahi karna)."
-            )
-        else:
-            token_note = (
-                "❌ Target ka token 👤 Accounts me nahi mila — isliye auto-join "
-                "nahi ho sakta. Grind ID ka token add karo (ya client ko link bhejo)."
-            )
-        if not bot_token:
-            await interaction.edit_original_response(
-                embed=build_toast_embed(
-                    "Bot Token Missing",
-                    "`.env` me `DISCORD_BOT_TOKEN` set karo — auto-join usi se hota hai.",
-                    COLOR_STOPPED,
-                ),
-                view=None,
-            )
-            return
-
-        user_tokens = [
-            str(acc.get("token") or "")
-            for acc in accounts
-            if str(acc.get("token") or "").strip()
-        ]
-        try:
-            join = await cowoncy_client.ensure_member(
-                bot_token,
-                channel_id,
-                self.target_uid,
-                target_token,
-                guild_id=guild_id,
-                user_tokens=user_tokens,
-            )
-        except Exception as exc:
-            join = {"ok": False, "reason": f"error: {exc}"}
-
-        if join.get("ok"):
-            join_note = token_note
-            if join.get("reason") == "already_member":
-                join_note = "🔗 Target pehle se server me tha."
-            elif join.get("reason") == "unverified":
-                join_note = (
-                    "⚠️ Membership verify nahi ho payi (bot me **GUILD_MEMBERS** intent off hai) — "
-                    "give try kar rahe hain, OwO khud batayega."
-                )
-            else:
-                join_note = (
-                    f"🔗 Target ko server me join karaya (`{join.get('invite')}`) — ab give."
-                )
-                await asyncio.sleep(2.0)  # Discord membership settle hone do
-                after = await cowoncy_client.member_state(
-                    bot_token,
-                    str(join.get("guild_id") or guild_id),
-                    self.target_uid,
-                    user_tokens,
-                )
-                if after == cowoncy_client.NOT_MEMBER:
-                    join_note = (
-                        "⚠️ Join call hua par membership confirm nahi hui — target ko "
-                        "manually join karao, phir dobara `!give`."
-                    )
-            join_note = f"{join_note}\n{ctx_note}" if ctx_note else join_note
-        else:
-            reason = str(join.get("reason") or "")
-            extra = f"\n\n{token_note}"
-            if reason in ("no_token", "invite_failed", "forbidden", "not_found"):
-                share = await cowoncy_client.invite_for_share(
-                    bot_token, channel_id, user_tokens=user_tokens
-                )
-                link = str(share.get("link") or "")
-                if link:
-                    dm = await cowoncy_client.dm_invite(bot_token, self.target_uid, link)
-                    dm_line = {
-                        "sent": "📨 Invite **client ko DM** kar diya — join karte hi **✅ Execute** dabao.",
-                        "blocked": "📨 Client ke DM band hain — neeche wala link khud bhej do.",
-                        "failed": "📨 DM nahi gaya — neeche wala link khud bhej do.",
-                    }.get(dm, "")
-                    extra = f"\n\n**Invite link (1 hour valid):**\n{link}\n{dm_line}"
-                else:
-                    reason_text = cowoncy_client.invite_error_text(share.get("reason"))
-                    perm_hint = (
-                        ""
-                        if str(share.get("reason") or "").startswith("http_")
-                        else "\nChannel → Permissions → **NEXCORD** → **Create Invite** ON karo."
-                    )
-                    extra = f"\n\n{reason_text}{perm_hint}"
-                if reason == "no_token":
-                    extra += (
-                        "\n\nPermanent fix: us grind ID ka token 👤 **Accounts** me add karo — "
-                        "phir auto-join khud ho jayega.\n"
-                        f"Abhi Accounts me: {cowoncy_client.accounts_summary(accounts)}"
-                    )
-            elif reason == "guild_unknown":
-                extra = "\n\nCommand usi server ke channel me chalao jahan give karna hai."
-            await interaction.edit_original_response(
-                embed=build_toast_embed(
-                    "Target Server Me Nahi Hai ⛔",
-                    f"{cowoncy_client.join_error_text(reason)}{extra}\n\n"
-                    "Koi cowoncy transfer nahi hua — fix karke **✅ Execute** dobara dabao.",
-                    COLOR_STOPPED,
-                ),
-                view=self,
-            )
-            return
-
-        # 2) Engine ko transfer bhejo
-        rid = await asyncio.to_thread(
-            cowoncy_client.submit_request,
-            base,
-            {
-                "action": "give",
-                "target": self.target_uid,
-                "steps": [
-                    {"uid": s["uid"], "name": s["name"], "amount": s["amount"]}
-                    for s in self.plan.get("steps") or []
-                ],
-            },
-        )
-        result = await self.bot.await_remote_result(base, rid, GIVE_TIMEOUT_SEC)
-        if not result:
-            await interaction.edit_original_response(
-                embed=build_toast_embed(
-                    "Engine Jawab Nahi Diya",
-                    "Give queue mei hai par engine ne 4 min mei reply nahi kiya.\n"
-                    "📋 Check: panel se ▶ Start (engine chal raha ho) aur "
-                    "`data/remote/` folder.",
-                    COLOR_STOPPED,
-                ),
-                view=None,
-            )
-            return
-
-        total_moved = int(result.get("moved_total") or 0)
-        body = cowoncy_client.give_report_lines(result)
-        if join_note:
-            body = f"{join_note}\n\n{body}"
-        _append_give_log(
-            base,
-            {
-                "target": self.target_uid,
-                "planned": self.plan.get("total"),
-                "moved": total_moved,
-                "by": self.author_id,
-                "results": result.get("results"),
-            },
-        )
-        await interaction.edit_original_response(
-            embed=build_toast_embed(
-                "💸 Give Complete",
-                body,
-                COLOR_ONLINE if total_moved else COLOR_RESTARTING,
-            ),
-            view=None,
-        )
-
-    @discord.ui.button(label="❌  Cancel", style=discord.ButtonStyle.danger)
-    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        if not await self.bot.ensure_authorized(interaction):
-            return
-        await interaction.response.edit_message(
-            embed=build_toast_embed(
-                "Cancelled", "Koi cowoncy transfer nahi hua.", COLOR_STANDBY
-            ),
-            view=None,
-        )
-
 
 class ControlPanelView(discord.ui.View):
     """
@@ -2018,6 +1699,21 @@ class ControlPanelView(discord.ui.View):
         if self.bot.captchaly.pool:
             await self.bot.captchaly.check_and_rotate(force=True)
 
+        # Setup pehle check karo — warna Start "kuch nahi hua" jaisa lagta hai.
+        ready, why = engine_preflight()
+        if not ready:
+            await interaction.followup.send(
+                embed=build_toast_embed(
+                    "Engine Setup Adhura",
+                    f"`{why}`\n\n"
+                    "Fix: VPS par install/update block dobara chalao "
+                    "(NEURASELF_DIR + TARGET_COMMAND + engine venv wahi set karta hai).\n"
+                    "Phir **▶ Start** dabao.",
+                    COLOR_STOPPED,
+                ),
+                ephemeral=True,
+            )
+
         try:
             await self.bot.manager.start()
         except Exception as exc:
@@ -2033,6 +1729,18 @@ class ControlPanelView(discord.ui.View):
             return
 
         await self.bot.sync_presence()
+        await asyncio.sleep(1.5)
+        if not self.bot.manager.is_running:
+            tail = "\n".join(list(self.bot.manager.buffer.lines)[-4:])[:400]
+            await interaction.followup.send(
+                embed=build_toast_embed(
+                    "Engine Turant Band Ho Gaya",
+                    (f"```\n{tail}\n```" if tail else "Koi output nahi aaya.")
+                    + "\nCommand fail hui — `journalctl -u neuraself-bot -n 40` dekho.",
+                    COLOR_STOPPED,
+                ),
+                ephemeral=True,
+            )
         await asyncio.sleep(0.2)
         msg = await self.bot.refresh_interaction_panel(interaction)
         if msg:
@@ -2319,10 +2027,15 @@ class VPSControllerBot(commands.Bot):
                     "warna ban lagega."
                 )
             else:
+                providers = [str(p) for p in (event.get("providers") or []) if str(p or "").strip()]
+                provider_line = (
+                    f"\nProvider(s): `{'`, `'.join(providers)}`" if providers else ""
+                )
                 desc = (
                     f"**{account}** par OwO ka verify challenge aaya.\n"
-                    "Guard **khud solve kar raha hai** (hCaptcha via Captchaly, "
-                    "25 sec retry) — tumhe kuch karne ki zarurat nahi.\n"
+                    "Guard **khud solve kar raha hai** (funded provider — Captchaly "
+                    "ya YesCaptcha, 25 sec retry) — tumhe kuch karne ki zarurat nahi.\n"
+                    f"{provider_line}\n"
                     "_Sirf tab kuch karna jab neeche `❌ Failed` ya "
                     "`❗ Still unsolved` aaye._"
                 )
@@ -2503,8 +2216,10 @@ class VPSControllerBot(commands.Bot):
         """Tail data/verify_events.jsonl written by the NeuraSelf Verify Guard."""
         try:
             await asyncio.sleep(4.0)
-            path = self.vguard.feed_path
-            offset = path.stat().st_size if path.is_file() else 0
+            # Restart ke baad bhi "instant" rahe: feed shuru se padho par sirf
+            # pichhle 10 minute ke events DM karo (dedupe already laga hua hai).
+            offset = 0
+            replay_after = time.time() - 600.0
             while not self.is_closed():
                 await asyncio.sleep(3.0)
                 events, offset = read_dm_events(self.vguard.feed_path, offset)
@@ -2513,6 +2228,8 @@ class VPSControllerBot(commands.Bot):
                 for doc in events:
                     event = normalise_event(doc)
                     if not event:
+                        continue
+                    if float(event.get("ts") or 0) < replay_after:
                         continue
                     key = event_key(event)
                     if key in self._vguard_seen:
@@ -4075,13 +3792,18 @@ def register_commands(bot: VPSControllerBot) -> None:
 
     @bot.hybrid_command(
         name="give",
-        description="Cowoncy transfer — multi-account, plan ke saath (admin only)",
+        description="Cowoncy transfer — jis channel me command, usi channel se (admin only)",
     )
     @app_commands.describe(
         amount="Kitna cowoncy bhejna hai (e.g. 500000)",
         target="Discord user — @mention ya user ID",
     )
     async def give_cmd(ctx: commands.Context, amount: int, target: str) -> None:
+        """`!give 100 @user` = done. Koi invite, koi Execute button, koi token nahi.
+
+        Server + channel wahi jahan command chali; hamara grinding account khud
+        (apne token se) wahan pahunchta hai aur ``owo give`` bhejta hai.
+        """
         if ctx.interaction and not ctx.interaction.response.is_done():
             await ctx.defer()
         if not await bot.is_user_authorized(ctx.author):
@@ -4104,6 +3826,29 @@ def register_commands(bot: VPSControllerBot) -> None:
             )
             return
 
+        guild_id = str(ctx.guild.id) if ctx.guild else ""
+        channel_id = str(ctx.channel.id) if ctx.channel else ""
+        if not guild_id or not channel_id:
+            await ctx.send(
+                embed=build_toast_embed(
+                    "Server Channel Chahiye",
+                    "`!give` kisi server ke channel me chalao (DM me nahi) — "
+                    "wahi channel give ke liye use hota hai.",
+                    COLOR_STOPPED,
+                )
+            )
+            return
+
+        if not bot.manager.is_running:
+            await ctx.send(
+                embed=build_toast_embed(
+                    "Engine Band Hai",
+                    "Give ke liye engine chalna chahiye. Panel se **▶ Start** dabao, phir `!give` dobara.",
+                    COLOR_STOPPED,
+                )
+            )
+            return
+
         base, rows = await _stock_rows(bot)
         plan = cowoncy_client.plan_give(
             rows,
@@ -4113,19 +3858,79 @@ def register_commands(bot: VPSControllerBot) -> None:
             min_give=GIVE_MIN,
             exclude=[target_uid],
         )
-        guild_id = str(ctx.guild.id) if ctx.guild else ""
-        channel_id = str(ctx.channel.id) if ctx.channel else ""
-        await ctx.send(
-            embed=build_give_plan_embed(plan, target_uid, cowoncy_client.total(rows)),
-            view=GiveConfirmView(
-                bot,
-                plan,
-                target_uid,
-                ctx.author.id,
-                guild_id=guild_id,
-                channel_id=channel_id,
-            ),
+        steps = plan.get("steps") or []
+        if not steps:
+            await ctx.send(
+                embed=build_toast_embed(
+                    "Give Nahi Ho Sakta",
+                    "Kisi bhi account me reserve ke baad bhejne layak cowoncy nahi hai.\n"
+                    "Fresh balance ke liye `!stock live:true` chalao.",
+                    COLOR_STOPPED,
+                )
+            )
+            return
+
+        plan_msg = await ctx.send(
+            embed=build_give_plan_embed(plan, target_uid, cowoncy_client.total(rows))
         )
+
+        # 1) Hamare accounts ko usi server me pahunchao (apne token se, koi DM nahi).
+        prep_note = await _prepare_give_accounts(bot, guild_id, channel_id, steps)
+
+        # 2) Engine ko bhejo — channel exactly wahi jahan command chali.
+        rid = await asyncio.to_thread(
+            cowoncy_client.submit_request,
+            base,
+            {
+                "action": "give",
+                "target": target_uid,
+                "guild_id": guild_id,
+                "channel_id": channel_id,
+                "steps": [
+                    {"uid": s["uid"], "name": s["name"], "amount": s["amount"]}
+                    for s in steps
+                ],
+            },
+        )
+        result = await bot.await_remote_result(base, rid, GIVE_TIMEOUT_SEC)
+        if not result:
+            embed = build_toast_embed(
+                "Engine Jawab Nahi Diya",
+                "Give queue me hai par engine ne reply nahi diya.\n"
+                "📋 Panel se ▶ Start karo (engine chal raha ho) aur `data/remote/` check karo.",
+                COLOR_STOPPED,
+            )
+        else:
+            total_moved = int(result.get("moved_total") or 0)
+            body = cowoncy_client.give_report_lines(result)
+            if prep_note:
+                body = f"{prep_note}\n\n{body}"
+            _append_give_log(
+                base,
+                {
+                    "target": target_uid,
+                    "planned": plan.get("total"),
+                    "moved": total_moved,
+                    "by": ctx.author.id,
+                    "guild_id": guild_id,
+                    "channel_id": channel_id,
+                    "results": result.get("results"),
+                },
+            )
+            embed = build_toast_embed(
+                "💸 Give Complete" if total_moved else "Give Nahi Hua",
+                body,
+                COLOR_ONLINE if total_moved else COLOR_RESTARTING,
+            )
+
+        try:
+            await plan_msg.edit(embed=embed)
+        except Exception:
+            await ctx.send(embed=embed)
+        try:
+            await ctx.author.send(embed=embed)
+        except Exception:
+            pass
 
     @bot.hybrid_command(
         name="accounts",
@@ -4395,11 +4200,37 @@ def register_commands(bot: VPSControllerBot) -> None:
             )
             return
         if not bot.manager.is_running:
-            if bot.captchaly.pool:
-                await bot.captchaly.check_and_rotate(force=True)
-            await bot.manager.start()
+            ready, why = engine_preflight()
+            try:
+                if bot.captchaly.pool:
+                    await bot.captchaly.check_and_rotate(force=True)
+                await bot.manager.start()
+            except Exception as exc:
+                await ctx.send(
+                    embed=build_toast_embed(
+                        "Deployment Failed", f"Could not launch cloud instance: `{exc}`", COLOR_STOPPED
+                    )
+                )
+                return
+            if not ready:
+                await ctx.send(
+                    embed=build_toast_embed(
+                        "Engine Setup Adhura",
+                        f"`{why}`\n\nInstall/update block dobara chalao, phir `!start`.",
+                        COLOR_STOPPED,
+                    )
+                )
             await bot.sync_presence()
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(1.0)
+            if not bot.manager.is_running:
+                tail = "\n".join(list(bot.manager.buffer.lines)[-4:])[:400]
+                await ctx.send(
+                    embed=build_toast_embed(
+                        "Engine Turant Band Ho Gaya",
+                        f"```\n{tail}\n```" if tail else "Koi output nahi aaya.",
+                        COLOR_STOPPED,
+                    )
+                )
         await bot.send_dashboard_panel(ctx)
 
     @bot.hybrid_command(

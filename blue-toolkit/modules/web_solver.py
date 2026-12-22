@@ -805,7 +805,16 @@ class WebSolver:
 
                 # 5) ask the solver service for an hCaptcha token
                 self.service.site_key = self.site_key
-                token = await self.service.solve_hcaptcha(1)
+                # hCaptcha token usi page ka hota hai — root URL bhejne par token
+                # bankar bhi OwO use reject kar deta hai ("Verification rejected").
+                try:
+                    self.service.page_url = target_page
+                except Exception:
+                    pass
+                try:
+                    token = await self.service.solve_hcaptcha(1, page_url=target_page)
+                except TypeError:
+                    token = await self.service.solve_hcaptcha(1)
                 if not token:
                     self.last_solve_error = getattr(self.service, "last_error", None)
                     self._log("ERROR", f"{service_name.capitalize()} returned no token.")

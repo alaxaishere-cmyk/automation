@@ -616,3 +616,73 @@ class TestGiveFlowText(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPrepareGiveAccounts(unittest.IsolatedAsyncioTestCase):
+    """Give se pehle sirf *hamare* accounts ka self-join (client ka nahi)."""
+
+    async def test_already_members_need_no_invite(self):
+        async def no_request(*a, **k):  # pragma: no cover - must not run
+            raise AssertionError("invite API call nahi honi chahiye")
+
+        async def member_state(bot_token, guild, uid, user_tokens=()):
+            return cc.MEMBER
+
+        with unittest.mock.patch.object(cc, "member_state", member_state), \
+             unittest.mock.patch.object(cc, "_request", no_request):
+            prep = await cc.prepare_give_accounts(
+                "bottoken", "111", "222", ["1", "2"], {"1": "tok1", "2": "tok2"}
+            )
+        self.assertEqual(prep["already"], ["1", "2"])
+        self.assertEqual(prep["joined"], [])
+        self.assertEqual(prep["failed"], [])
+        self.assertIn("pehle se server me", cc.prepare_summary(prep))
+
+    async def test_missing_account_joins_with_its_own_token(self):
+        joined_with = []
+
+        async def member_state(bot_token, guild, uid, user_tokens=()):
+            return cc.NOT_MEMBER
+
+        async def create_invite(token, channel_id, **kwargs):
+            self.assertEqual(token, "bottoken")
+            return "code123"
+
+        async def join_invite(token, code):
+            joined_with.append((token, code))
+            return "ok"
+
+        with unittest.mock.patch.object(cc, "member_state", member_state), \
+             unittest.mock.patch.object(cc, "create_invite", create_invite), \
+             unittest.mock.patch.object(cc, "join_invite", join_invite):
+            prep = await cc.prepare_give_accounts(
+                "bottoken", "111", "222", ["1"], {"1": "tok1"}
+            )
+        self.assertEqual(joined_with, [("tok1", "code123")])
+        self.assertEqual(prep["joined"], ["1"])
+        self.assertIn("join karaya", cc.prepare_summary(prep))
+
+    async def test_account_without_token_is_reported_not_blocked(self):
+        async def member_state(bot_token, guild, uid, user_tokens=()):
+            return cc.NOT_MEMBER
+
+        with unittest.mock.patch.object(cc, "member_state", member_state):
+            prep = await cc.prepare_give_accounts(
+                "bottoken", "111", "222", ["9"], {}
+            )
+        self.assertEqual(prep["failed"], [{"uid": "9", "reason": "no_token"}])
+        self.assertIn("join nahi hue", cc.prepare_summary(prep))
+
+    async def test_unknown_guild_is_reported(self):
+        prep = await cc.prepare_give_accounts("bottoken", "", "", ["1"], {"1": "tok"})
+        self.assertEqual(prep["failed"][0]["reason"], "guild_unknown")
+
+
+class TestUidFromToken(unittest.TestCase):
+    def test_uid_comes_from_first_segment(self):
+        import base64
+
+        uid = "123456789012345678"
+        encoded = base64.b64encode(uid.encode()).decode().rstrip("=")
+        self.assertEqual(cc.uid_from_token(f"{encoded}.abc.def"), uid)
+        self.assertEqual(cc.uid_from_token("garbage"), "")

@@ -226,6 +226,54 @@ class GiveReportTests(unittest.IsolatedAsyncioTestCase):
             timeout=25,
         )
 
+    async def test_give_uses_channel_where_command_was_run(self):
+        client, cog = self.make(reply_after_give=True)
+        result = await asyncio.wait_for(
+            cog._action_give(
+                {
+                    "target": TARGET,
+                    "guild_id": "777",
+                    "channel_id": "888",
+                    "steps": [{"uid": UID, "name": "killer", "amount": 100}],
+                }
+            ),
+            timeout=25,
+        )
+        give_sends = [c for c in client.sent if str(c[0]).startswith("owo give")]
+        self.assertTrue(give_sends)
+        # Sab commands (!) usi channel me gaye jo panel ne bheja tha.
+        self.assertTrue(all(str(chan) == "888" for _, chan in client.sent))
+        self.assertEqual(result["results"][0]["channel_id"], "888")
+        self.assertEqual(result["results"][0]["guild_id"], "777")
+
+    async def test_give_falls_back_to_account_channel(self):
+        client, cog = self.make(reply_after_give=True)
+        await self.run_give(cog)
+        give_sends = [c for c in client.sent if str(c[0]).startswith("owo give")]
+        self.assertEqual(str(give_sends[0][1]), str(client.channel_id))
+
+    async def test_send_failure_is_reported(self):
+        client, cog = self.make(reply_after_give=True)
+
+        async def failing_send(content, target_channel_id=None):
+            client.sent.append((content, target_channel_id))
+            return False
+
+        client.send_message = failing_send
+        result = await asyncio.wait_for(
+            cog._action_give(
+                {
+                    "target": TARGET,
+                    "channel_id": "888",
+                    "steps": [{"uid": UID, "name": "killer", "amount": 100}],
+                }
+            ),
+            timeout=25,
+        )
+        row = result["results"][0]
+        self.assertEqual(row["state"], "send_failed")
+        self.assertIn("send", row["detail"].lower() + " send")
+
     async def test_success_reply_reports_real_amount(self):
         client, cog = self.make(reply_after_give=True)
         result = await self.run_give(cog, 100)
@@ -285,14 +333,16 @@ class GiveReportTests(unittest.IsolatedAsyncioTestCase):
         add_text(PROMPT_TEXT)
         self.assertEqual(cog._give_reply(UID, time.time() - 5)["state"], "unknown")
 
-    async def test_no_user_reply_tells_to_invite_first(self):
+    async def test_no_user_reply_is_reported_without_invite_step(self):
         client, cog = self.make(
             reply_after_give=False, no_user_after_give=True, cash_after_give=5000
         )
         result = await self.run_give(cog)
         row = result["results"][0]
         self.assertEqual(row["state"], "no_user")
-        self.assertIn("Invite Client", row["detail"])
+        # Naya flow: koi invite/Execute step nahi — sirf sach.
+        self.assertIn("target nahi mila", row["detail"])
+        self.assertNotIn("Invite Client", row["detail"])
         self.assertEqual(result["moved_total"], 0)
 
     async def test_insufficient_reply_is_reported(self):
