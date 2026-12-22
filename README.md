@@ -171,10 +171,12 @@ Buttons: **➕ Add Unlimited Keys** (Captchaly) · **🔄 Refresh Balances** · 
 3. **Sirf hamare accounts join karte hain** — jis account ka step hai, wo **apne hi token** se us server me join karta hai (ek hi invite sabke liye reuse hota hai). Target/client ko kuch nahi karna, uska token bhi nahi chahiye; koi invite link DM bhi nahi jata.
    - Membership check pehle **bot token** se, `403` (GUILD_MEMBERS intent off) par **account ke user token** se — verify na ho paye to give block nahi hota, OwO khud jawab deta hai.
 4. **Reserve / cap** — har account me `GIVE_RESERVE` (default `1000`) bachta hai, ek command me max `GIVE_MAX_TOTAL` (default `5000000`).
-5. **OwO Confirm auto-click** — prompt Components V2 (`container`) me aata hai jahan `message.components` khali hota hai, isliye engine **raw gateway JSON** (`on_socket_raw_receive` + `parse_v2_message`) se button nikaal kar `click_button_raw` se **khud ✅ Confirm** click karta hai.
+5. **OwO Confirm auto-click (3-layer + HTTP polling)** — prompt Components V2 (`container`) me aata hai jahan `message.components` khali hota hai. Engine ab **gateway event par bharosa nahi karta**: raw JSON (`on_socket_raw_receive` + `parse_v2_message`) **aur** direct HTTP (`http.logs_from`, har 1.5s, 18s tak) — dono se button dhoondh kar `click_button_raw` se ✅ Confirm click hota hai, fail par fresh prompt lekar **3 attempts**. Button finder tolerant hai (label/custom_id me `confirm|yes`, warna give-prompt par non-cancel button) — OwO wording badle to bhi chalta rahe.
 6. **Verify + log** — give se pehle aur baad dono baar fresh `owo cash`, OwO reply 15s tak poll, phir `data/give_log.jsonl`.
-7. **Sach par kabhi block nahi** — `no_user` (target us server me nahi), `insufficient` (OwO: not enough cowoncy), `send_failed` (account us channel me nahi / permission nahi) — teeno ka asli reason card par aata hai, koi fake "success" nahi.
-8. **Marker** — engine load hone par: `[REMOTE] cowoncy ops ready (confirm engine v2-raw-3, report reply-poll-2, join info-1, give cmd-channel-1)`.
+7. **Sach par kabhi block nahi, aur jhootha success bhi nahi** — states: `no_user` (target us server me nahi), `insufficient` (OwO: not enough cowoncy), `send_failed` (account us channel me nahi / permission nahi), aur **`unconfirmed`**: confirm click na hua ho aur OwO ka reply bhi na aaya ho to card par 🖐 *"Confirm click nahi hua — cowoncy transfer NAHI hua"* aata hai. Balance-delta verification ab sirf tab jab delta **exactly** amount ho (hunt/reward ka 15-20 ka farak success nahi banega).
+   - Debug ke liye: har give ke ±120s me OwO ke saare button payloads `data/give_debug.jsonl` me dump hote hain (custom_id, labels, component types) — agli baar guess nahi.
+   - Engine ka poora log ab `data/engine.log` me bhi jata hai (5 MB rotate) — journal me engine output nahi aata kyunki wo panel ke PTY ke andar chalta hai.
+8. **Marker** — engine load hone par: `[REMOTE] cowoncy ops ready (confirm engine v2-poll-4, report reply-poll-2, join info-1, give cmd-channel-1)`.
 
 `.env` knobs (optional):
 
@@ -182,6 +184,7 @@ Buttons: **➕ Add Unlimited Keys** (Captchaly) · **🔄 Refresh Balances** · 
 GIVE_RESERVE=1000
 GIVE_MAX_TOTAL=5000000
 GIVE_MIN=10
+GIVE_TIMEOUT_SEC=900        # panel engine ka jawab kitni der tak wait kare
 ```
 
 > ⚠️ Ek hi target ko bahut saare accounts se cowoncy bhejna OwO ki nazar me farming lagta hai. Chhote amounts, lambe gaps rakhein — ban ka risk aapke accounts par hai.

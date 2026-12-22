@@ -678,6 +678,28 @@ class TestPrepareGiveAccounts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prep["failed"][0]["reason"], "guild_unknown")
 
 
+class TestUnconfirmedReport(unittest.TestCase):
+    def test_unconfirmed_is_not_success(self):
+        summary = {
+            "target": TARGET,
+            "moved_total": 0,
+            "results": [
+                {
+                    "uid": "1",
+                    "name": "killer1",
+                    "amount": 100,
+                    "state": "unconfirmed",
+                    "confirm": "no_prompt",
+                    "detail": "OwO ka Confirm click nahi hua",
+                }
+            ],
+        }
+        text = cc.give_report_lines(summary)
+        self.assertIn("Confirm click nahi hua", text)
+        self.assertIn("moved **0**", text)
+        self.assertNotIn("✅ `killer1`", text)
+
+
 class TestUidFromToken(unittest.TestCase):
     def test_uid_comes_from_first_segment(self):
         import base64

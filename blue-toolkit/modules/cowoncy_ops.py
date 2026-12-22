@@ -199,18 +199,39 @@ def comp_name(component: Any) -> str:
     return COMP_TYPE_NAMES.get(comp_type(component) or 0, "unknown")
 
 
-def find_confirm_button_v2(components: Any) -> Dict[str, Any]:
-    """Flat V2 component list (``parse_v2_message`` output) me se ✅ Confirm.
+def _is_button(component: Any) -> bool:
+    """Component button hai? (V2 me type 2, legacy me Button class)."""
+    kind = comp_type(component)
+    if kind is not None:
+        return kind == 2
+    return hasattr(component, "custom_id") or hasattr(component, "style")
 
-    ``find_confirm_button`` sirf ActionRow (``row.children``) samajhta hai — OwO
-    ka naya prompt Components V2 ``container`` ke andar aata hai, jahan
-    ``message.components`` khali hota hai. Isliye raw gateway JSON se parse kiye
-    gaye flat components ke liye ye alag helper hai.
+
+def _button_label(component: Any) -> str:
+    """Label + emoji naam + custom_id — sab ek string me (match ke liye)."""
+    parts = [_label_of(component)]
+    emoji = _comp_field(component, "emoji")
+    if isinstance(emoji, dict):
+        parts.append(str(emoji.get("name") or ""))
+    elif emoji is not None:
+        parts.append(str(getattr(emoji, "name", "") or ""))
+    return " ".join(part for part in parts if part).strip()
+
+
+def find_confirm_button_v2(components: Any, text: str = "") -> Dict[str, Any]:
+    """Flat component list me se give ka ✅ Confirm button.
+
+    Do level par kaam karta hai:
+    1. label/custom_id me ``confirm`` / ``✅`` / ``yes`` (``Cancel`` ko chhod kar)
+    2. kuch match na ho par message give-prompt ho → **jo bhi non-cancel button**
+       hai wahi confirm maan lo. OwO apni wording/custom_id badalta rehta hai;
+       is fallback ke bina prompt "milta hai par button nahi" ban jata tha.
     """
+    fallback: Dict[str, Any] = {}
     for comp in list(components or []):
-        if comp_type(comp) not in (None, 2):
-            continue  # sirf buttons
-        label = _label_of(comp)
+        if not _is_button(comp):
+            continue
+        label = _button_label(comp)
         custom_id = str(_comp_field(comp, "custom_id") or "")
         low = f"{label} {custom_id}".lower()
         if not low.strip():
@@ -223,7 +244,35 @@ def find_confirm_button_v2(components: Any) -> Dict[str, Any]:
                 "label": label or custom_id,
                 "button": comp,
             }
+        if not fallback and custom_id:
+            fallback = {
+                "custom_id": custom_id,
+                "label": label or custom_id,
+                "button": comp,
+            }
+    if fallback and "give" in str(text or "").lower():
+        return fallback
     return {}
+
+
+def component_dump(components: Any, limit: int = 20) -> List[Dict[str, Any]]:
+    """Debug ke liye components ka JSON-friendly snapshot."""
+    out: List[Dict[str, Any]] = []
+    for comp in list(components or [])[:limit]:
+        row = {
+            "type": comp_type(comp),
+            "name": comp_name(comp),
+            "label": _label_of(comp),
+            "custom_id": str(_comp_field(comp, "custom_id") or ""),
+        }
+        url = _comp_field(comp, "url")
+        if url:
+            row["url"] = str(url)
+        content = _comp_field(comp, "content")
+        if isinstance(content, str) and content:
+            row["content"] = content[:200]
+        out.append(row)
+    return out
 
 
 def v2_prompt_text(components: Any) -> str:

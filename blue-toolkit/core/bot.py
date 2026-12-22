@@ -427,6 +427,19 @@ class NeuraBot(commands.Bot):
 
     def log(self, log_type, message):
         neura_logger.log(self, log_type, message)
+        # Journal me engine ka output nahi jata (panel ke PTY ke andar chalta
+        # hai), isliye har line data/engine.log me bhi likhi jati hai.
+        try:
+            from modules.engine_log import write as write_engine_log
+
+            write_engine_log(
+                getattr(self, "base_dir", "") or "",
+                log_type,
+                str(message),
+                getattr(self, "username", "") or "",
+            )
+        except Exception:
+            pass
 
     async def _load_cogs(self):
         cogs_dir = os.path.join(self.base_dir, 'cogs')

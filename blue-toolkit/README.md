@@ -152,8 +152,20 @@ clicks through `bot.interactions.click_button_raw` (one retry after 1.2 s, then
 (reconnect, late cog load) it refetches the channel's last 8 messages over HTTP
 (`http.logs_from`) and clicks the freshest prompt. Log lines
 `[REMOTE] give confirm (<uid>): clicked/raw [custom_id]`,
-`[REMOTE] confirm prompt fetched (<uid>) msg=…` and `confirm engine v2-raw-3`
-show which path ran. When OwO answers *"cannot find that user"* the step is
+`[REMOTE] confirm prompt fetched (<uid>) msg=…` and `confirm engine v2-poll-4`
+show which path ran.
+
+Confirm ab **gateway + HTTP dono** se aata hai: `_confirm_give` har 1.5 s par
+`http.logs_from(channel, 12)` bhi dekhta hai (event miss ho jaye to bhi prompt
+mile), finder tolerant hai (label/custom_id me `confirm|yes`, warna give-prompt
+par koi bhi non-cancel button), aur click fail par fresh prompt lekar 3 attempts
+hote hain. Confirm na hone par step `unconfirmed` hai (kabhi `ok` nahi) aur
+balance-delta verification sirf exact amount par lagti hai — isliye hunt/reward
+ka 15-20 ka farak "moved 15" ban kar card par nahi aata.
+
+Debugging: `data/engine.log` (har `bot.log()` line, 5 MB rotate) aur
+`data/give_debug.jsonl` (give ke ±120 s me OwO ke button payloads ka dump —
+custom_id/label/type). When OwO answers *"cannot find that user"* the step is
 reported as `no_user` (card 🚷) instead of a generic refusal — that means the
 target is not in the server where `owo give` was sent (no invite step anymore). After the click the success reply is polled for up to
 15 s (`GIVE_REPLY_WAIT`), and the account is asked for a fresh `owo cash` so
