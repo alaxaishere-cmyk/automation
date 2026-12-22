@@ -78,6 +78,8 @@ CONFIRM_ENGINE = "v2-raw-3"
 REPORT_ENGINE = "reply-poll-2"
 # Join context marker — panel ab engine ke asli give-channel ka guild use karta hai.
 JOIN_ENGINE = "info-1"
+# One-shot give: `!give` jis channel me chali, wahin se transfer hota hai.
+GIVE_ENGINE = "cmd-channel-1"
 
 try:
     from component_v2_neura import parse_v2_message
@@ -246,7 +248,7 @@ class CowoncyOps(commands.Cog):
             self.task = asyncio.create_task(self._poll_loop())
         self._log(
             f"[REMOTE] cowoncy ops ready (confirm engine {CONFIRM_ENGINE}, "
-            f"report {REPORT_ENGINE}, join {JOIN_ENGINE})"
+            f"report {REPORT_ENGINE}, join {JOIN_ENGINE}, give {GIVE_ENGINE})"
         )
 
     # ------------------------------------------------------------- poll loop
@@ -418,6 +420,11 @@ class CowoncyOps(commands.Cog):
         if not steps:
             return {"ok": False, "error": "no valid steps"}
 
+        # Panel ne jis server+channel me `!give` chali thi, WAHI use hoti hai —
+        # account ka apna grind channel nahi.
+        guild_id = str(request.get("guild_id") or "").strip()
+        override_channel = str(request.get("channel_id") or "").strip()
+
         results = []
         for step in steps:
             client = _client_for(step["uid"])
@@ -426,7 +433,10 @@ class CowoncyOps(commands.Cog):
                 entry.update({"state": "no_client", "detail": "account offline"})
                 results.append(entry)
                 continue
-            channel = getattr(client, "channel_id", None)
+            channel = override_channel or getattr(client, "channel_id", None)
+            entry["channel_id"] = str(channel or "")
+            if guild_id:
+                entry["guild_id"] = guild_id
             # Give se PEHLE fresh balance — warna `before` stale hota hai aur
             # delta galat nikalta hai (card par "moved 15" jaisa mismatch).
             before = await self._refresh_cash(
@@ -436,12 +446,24 @@ class CowoncyOps(commands.Cog):
                 before = _cash_of(step["uid"])
             sent_at = time.time()
             try:
-                await client.send_message(
+                sent = await client.send_message(
                     f"owo give <@{target}> {step['amount']}",
                     target_channel_id=channel,
                 )
             except Exception as exc:
                 entry.update({"state": "send_failed", "detail": str(exc)[:120]})
+                results.append(entry)
+                continue
+            if sent is False:
+                entry.update(
+                    {
+                        "state": "send_failed",
+                        "detail": (
+                            "message nahi gaya — account us channel me nahi hai "
+                            "ya uske paas Send Messages permission nahi hai"
+                        ),
+                    }
+                )
                 results.append(entry)
                 continue
             # OwO naya flow: "you are about to give cowoncy" prompt aata hai —
@@ -484,9 +506,8 @@ class CowoncyOps(commands.Cog):
                     {
                         "state": "no_user",
                         "detail": (
-                            "OwO ko client nahi mila — wo us server me nahi hai "
-                            "jahan give chalti hai. Pehle 📨 Invite Client / token se "
-                            "join karwao, phir dobara."
+                            "OwO ko target nahi mila — wo us server me nahi hai "
+                            "jahan give chali. Usse bulao ya doosre server me try karo."
                         ),
                     }
                 )

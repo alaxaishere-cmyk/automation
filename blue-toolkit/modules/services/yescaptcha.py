@@ -29,10 +29,22 @@ import aiohttp
 import asyncio
 
 class YesCaptchaService:
+    """YesCaptcha hCaptcha solver (task-based API).
+
+    hCaptcha token **page se bandha** hota hai: agar task me galat
+    ``websiteURL`` (jaise ``https://owobot.com`` root) bheja jaye to token
+    milta hai par OwO use reject kar deta hai ("Verification rejected").
+    Isliye page URL hamesha asli challenge page ka bhejna chahiye.
+    """
+
+    DEFAULT_PAGE = "https://owobot.com/captcha"
+
     def __init__(self, bot, api_key, site_key):
         self.bot = bot
         self.api_key = api_key
         self.site_key = site_key
+        self.page_url = self.DEFAULT_PAGE
+        self.last_error = None
 
     async def get_balance(self):
         if not self.api_key: return 0
@@ -46,17 +58,30 @@ class YesCaptchaService:
             self.bot.log("ERROR", f"Failed to get YesCaptcha balance: {e}")
             return 0
 
-    async def solve_hcaptcha(self, retries=2):
-        """solves hcaptcha using yescaptcha api and returns the token"""
+    def _mark_error(self, description):
+        """API error ko gate ke samajhne wale reason me badlo."""
+        text = str(description or "").lower()
+        if "insufficient" in text or "balance" in text or "not enough" in text:
+            self.last_error = "insufficient"
+        elif "key" in text:
+            self.last_error = "invalid_key"
+        else:
+            self.last_error = text[:60] or "error"
+
+    async def solve_hcaptcha(self, retries=2, page_url=None):
+        """solves hcaptcha for ``page_url`` (asli page, root nahi) and returns token"""
         create_url = "https://api.yescaptcha.com/createTask"
         result_url = "https://api.yescaptcha.com/getTaskResult"
-        
+        target_page = str(page_url or self.page_url or self.DEFAULT_PAGE).strip()
+        self.page_url = target_page
+        self.last_error = None
+
         payload = {
             "clientKey": self.api_key,
             "task": {
                 "type": "HCaptchaTaskProxyless",
                 "websiteKey": self.site_key,
-                "websiteURL": "https://owobot.com",
+                "websiteURL": target_page,
             },
             "softID": 100629,
         }
@@ -69,6 +94,7 @@ class YesCaptchaService:
                         data = await resp.json()
                     
                     if data.get("errorId") != 0:
+                        self._mark_error(data.get("errorDescription"))
                         self.bot.log("ERROR", f"YesCaptcha Error: {data.get('errorDescription')}")
                         continue
 
@@ -84,7 +110,8 @@ class YesCaptchaService:
                                 if solution:
                                     self.bot.log("SUCCESS", "YesCaptcha solved hCaptcha successfully.")
                                     return solution
-                            if res.get("errorId") != 0: 
+                            if res.get("errorId") != 0:
+                                self._mark_error(res.get("errorDescription"))
                                 self.bot.log("ERROR", f"YesCaptcha Error: {res.get('errorDescription')}")
                                 break
                         except asyncio.TimeoutError:
