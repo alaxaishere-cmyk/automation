@@ -1685,18 +1685,71 @@ class GiveConfirmView(discord.ui.View):
     async def invite_client_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        """Client ko invite banao + DM karo (give se pehle join karane ke liye)."""
+        """Target ko join karao.
+
+        Target ka token 👤 Accounts me hai → wo **khud join** karega (bina
+        client ke kuch kiye). Token nahi hai → invite link + DM.
+        """
         if not await self.bot.ensure_authorized(interaction):
             return
         await interaction.response.defer()
         bot_token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
         base = cowoncy_dir(self.bot)
-        _, channel_id, ctx_note = await self._link_context(interaction, base)
+        guild_id, channel_id, ctx_note = await self._link_context(interaction, base)
+        accounts = self.bot.accounts_mgr.load_accounts()
         user_tokens = [
             str(acc.get("token") or "")
-            for acc in self.bot.accounts_mgr.load_accounts()
+            for acc in accounts
             if str(acc.get("token") or "").strip()
         ]
+        target_token = cowoncy_client.token_for_uid(accounts, self.target_uid)
+        target_name = cowoncy_client.name_for_uid(accounts, self.target_uid)
+
+        # 1) Token hai → grind ID khud join karegi (invite + join + verify).
+        if target_token and channel_id:
+            join = await cowoncy_client.ensure_member(
+                bot_token,
+                channel_id,
+                self.target_uid,
+                target_token,
+                guild_id=guild_id,
+                user_tokens=user_tokens,
+            )
+            reason = str(join.get("reason") or "")
+            if join.get("ok") and reason in ("already_member", "unverified", "ok"):
+                await interaction.followup.send(
+                    embed=build_toast_embed(
+                        "Auto-Join ✅",
+                        f"`{target_name or self.target_uid}` ke token se join handle ho gaya "
+                        f"(`{reason}`).\nAb **✅ Execute** dabao — cowoncy chali jayegi."
+                        + (f"\n{ctx_note}" if ctx_note else ""),
+                        COLOR_ONLINE,
+                    ),
+                    ephemeral=True,
+                )
+                return
+            if join.get("ok") and join.get("invite"):
+                await interaction.followup.send(
+                    embed=build_toast_embed(
+                        "Auto-Join ✅",
+                        f"`{target_name or self.target_uid}` ko server me join karaya "
+                        f"(`{join.get('invite')}`).\nAb **✅ Execute** dabao."
+                        + (f"\n{ctx_note}" if ctx_note else ""),
+                        COLOR_ONLINE,
+                    ),
+                    ephemeral=True,
+                )
+                return
+            # join fail — asli reason dikhao, neeche link/DM fallback bhi try hoga
+            token_error = (
+                f"⚠️ Auto-join fail: **{cowoncy_client.join_error_text(reason)}**\n\n"
+            )
+        else:
+            token_error = (
+                "❌ Target ka token 👤 Accounts me nahi mila — auto-join nahi ho sakta.\n"
+                f"Accounts me: {cowoncy_client.accounts_summary(accounts)}\n\n"
+            )
+
         if not channel_id:
             await interaction.followup.send(
                 "Channel missing — command server ke text channel me chalao.",
@@ -1711,7 +1764,8 @@ class GiveConfirmView(discord.ui.View):
             await interaction.followup.send(
                 embed=build_toast_embed(
                     "Invite Nahi Ban Payi",
-                    f"{cowoncy_client.invite_error_text(share.get('reason'))}"
+                    token_error
+                    + f"{cowoncy_client.invite_error_text(share.get('reason'))}"
                     + (
                         ""
                         if str(share.get("reason") or "").startswith("http_")
@@ -1731,7 +1785,8 @@ class GiveConfirmView(discord.ui.View):
         await interaction.followup.send(
             embed=build_toast_embed(
                 "Invite Ready",
-                f"{link}\n{dm_line}\n\nClient join kare, phir **✅ Execute** dabao."
+                token_error
+                + f"{link}\n{dm_line}\n\nClient join kare, phir **✅ Execute** dabao."
                 + (f"\n{ctx_note}" if ctx_note else ""),
                 COLOR_ONLINE,
             ),
@@ -1753,6 +1808,17 @@ class GiveConfirmView(discord.ui.View):
         # 1) Target server me hai? Nahi to pehle join karao (token ho to).
         join_note = ""
         target_token = cowoncy_client.token_for_uid(accounts, self.target_uid)
+        target_name = cowoncy_client.name_for_uid(accounts, self.target_uid)
+        if target_token:
+            token_note = (
+                f"🤖 Auto-join: `{target_name or self.target_uid}` ke token se "
+                "(client ko kuch nahi karna)."
+            )
+        else:
+            token_note = (
+                "❌ Target ka token 👤 Accounts me nahi mila — isliye auto-join "
+                "nahi ho sakta. Grind ID ka token add karo (ya client ko link bhejo)."
+            )
         if not bot_token:
             await interaction.edit_original_response(
                 embed=build_toast_embed(
@@ -1782,6 +1848,7 @@ class GiveConfirmView(discord.ui.View):
             join = {"ok": False, "reason": f"error: {exc}"}
 
         if join.get("ok"):
+            join_note = token_note
             if join.get("reason") == "already_member":
                 join_note = "🔗 Target pehle se server me tha."
             elif join.get("reason") == "unverified":
@@ -1805,11 +1872,10 @@ class GiveConfirmView(discord.ui.View):
                         "⚠️ Join call hua par membership confirm nahi hui — target ko "
                         "manually join karao, phir dobara `!give`."
                     )
-            if ctx_note:
-                join_note = f"{join_note}\n{ctx_note}" if join_note else ctx_note
+            join_note = f"{join_note}\n{ctx_note}" if ctx_note else join_note
         else:
             reason = str(join.get("reason") or "")
-            extra = ""
+            extra = f"\n\n{token_note}"
             if reason in ("no_token", "invite_failed", "forbidden", "not_found"):
                 share = await cowoncy_client.invite_for_share(
                     bot_token, channel_id, user_tokens=user_tokens
@@ -1833,8 +1899,9 @@ class GiveConfirmView(discord.ui.View):
                     extra = f"\n\n{reason_text}{perm_hint}"
                 if reason == "no_token":
                     extra += (
-                        "\n\nPermanent fix: us client ka token 👤 **Accounts** me add karo — "
-                        "phir auto-join khud ho jayega."
+                        "\n\nPermanent fix: us grind ID ka token 👤 **Accounts** me add karo — "
+                        "phir auto-join khud ho jayega.\n"
+                        f"Abhi Accounts me: {cowoncy_client.accounts_summary(accounts)}"
                     )
             elif reason == "guild_unknown":
                 extra = "\n\nCommand usi server ke channel me chalao jahan give karna hai."

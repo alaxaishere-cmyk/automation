@@ -216,6 +216,27 @@ class TestMisc(unittest.TestCase):
         self.assertIn("moved 100", text)
 
 
+class TestAccountLookups(unittest.TestCase):
+    def accounts(self):
+        return [
+            {"name": "killer1", "token": "a.b.c", "user_id": "111"},
+            {"name": "rocky", "token": "d.e.f", "id": "222"},
+        ]
+
+    def test_name_for_uid(self):
+        self.assertEqual(cc.name_for_uid(self.accounts(), "111"), "killer1")
+        self.assertEqual(cc.name_for_uid(self.accounts(), "222"), "rocky")
+        self.assertEqual(cc.name_for_uid(self.accounts(), "999"), "")
+
+    def test_accounts_summary(self):
+        text = cc.accounts_summary(self.accounts())
+        self.assertIn("`killer1`", text)
+        self.assertIn("`rocky`", text)
+
+    def test_accounts_summary_empty(self):
+        self.assertEqual(cc.accounts_summary([]), "koi account nahi")
+
+
 class TestBotAuthHeader(unittest.TestCase):
     """Bot token ke saath `Bot ` prefix — warna Discord 401 deta hai."""
 
