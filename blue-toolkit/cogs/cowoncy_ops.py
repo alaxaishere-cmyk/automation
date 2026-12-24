@@ -150,11 +150,13 @@ def inbox_keep(uid: str, low: str) -> bool:
     return any(word in low for word in INBOX_KEYWORDS)
 # Panel/log par dikhne wala marker — bulk (`!sell all` / `!lb all` / `!wc all`).
 BULK_ENGINE = "bulk-1"
-GIVE_TERMINAL_STATES = ("ok", "insufficient", "refused", "no_user", "owo_error")
+GIVE_TERMINAL_STATES = ("ok", "insufficient", "refused", "no_user", "owo_error", "limit")
 # OwO ka "there was an error sending cowoncy! Please try again later" — OwO
 # khud retry karne bolta hai, isliye ek safe retry (balance na kate hone par).
 GIVE_OWO_RETRIES = 1
 GIVE_RETRY_DELAY_SEC = 20.0
+# Daily give-limit milne par kitni baar chhota amount try karna hai
+GIVE_LIMIT_RETRIES = 1
 MAX_STEPS = 30
 DEFAULT_OWO_ID = "408785106942164992"
 # Panel/log par dikhne wala marker — update apply hua ya nahi, isi se pata chalta hai.
@@ -848,6 +850,34 @@ class CowoncyOps(commands.Cog):
                 # OwO ka catch-all error ("try again later") — OwO khud retry
                 # bolta hai. Balance na kata ho to ek hi retry (double-spend
                 # ka koi risk nahi, kyunki paisa gaya hi nahi).
+                # OwO daily limit: "you can only send N more cowoncy today!"
+                # Transfer nahi hua — par N bhej sakte hain. Ek baar chhota
+                # amount try karo, taaki poora give fail na ho.
+                if reply["state"] == "limit" and attempt < GIVE_LIMIT_RETRIES:
+                    allowed = reply.get("amount")
+                    kind = str(reply.get("kind") or "send")
+                    if kind == "send" and allowed and 0 < int(allowed) < int(step["amount"]):
+                        attempt += 1
+                        entry["retries"] = attempt
+                        entry["limit"] = int(allowed)
+                        self._log(
+                            f"[REMOTE] give limit ({step['uid']}): aaj sirf "
+                            f"{int(allowed)} bhej sakte hain — {int(step['amount'])} ki "
+                            f"jagah {int(allowed)} bhej raha hoon"
+                        )
+                        step["amount"] = int(allowed)
+                        await asyncio.sleep(GIVE_RETRY_DELAY_SEC)
+                        before = await self._refresh_cash(
+                            client, step["uid"], time.time() - 0.1, channel_id=channel
+                        )
+                        if before is None:
+                            before = _cash_of(step["uid"])
+                        continue
+                    self._log(
+                        f"[REMOTE] give limit ({step['uid']}): kind={kind} "
+                        f"allowed={allowed} — retry nahi"
+                    )
+
                 if reply["state"] == "owo_error" and attempt < GIVE_OWO_RETRIES:
                     moved_now = (
                         before is not None
@@ -901,6 +931,26 @@ class CowoncyOps(commands.Cog):
                 )
             elif reply["state"] == "refused":
                 entry.update({"state": "refused", "detail": "OwO ne give refuse kiya"})
+            elif reply["state"] == "limit":
+                allowed = reply.get("amount")
+                kind = str(reply.get("kind") or "send")
+                if kind == "receive":
+                    detail = (
+                        "Target ka aaj ka receive limit khatam — OwO: "
+                        f"\"can only receive {format_amount(allowed)} more cowoncy today\". "
+                        "Kal try karo ya doosra target do."
+                    )
+                elif allowed:
+                    detail = (
+                        f"Daily give limit — aaj sirf {format_amount(allowed)} bhej sakte "
+                        f"the, {format_amount(step['planned'])} nahi. Kal baaki bhejo."
+                    )
+                else:
+                    detail = (
+                        "Aaj ka give limit khatam — OwO: \"already hit your daily "
+                        "cowoncy give limit\". Kal reset hoga."
+                    )
+                entry.update({"state": "limit", "detail": detail, "limit": allowed})
             elif confirm != "clicked":
                 # Confirm hi nahi hua → transfer nahi hua. Balance ka chhota
                 # farak (hunt/reward) ise "success" nahi bana sakta.

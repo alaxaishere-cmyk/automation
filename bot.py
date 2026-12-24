@@ -4291,14 +4291,21 @@ def register_commands(bot: VPSControllerBot) -> None:
 
         async def _live(interaction: discord.Interaction) -> None:
             await interaction.response.defer(ephemeral=True)
-            _, result = await _fetch_live_stock(bot_ref)
+            base_live, result = await _fetch_live_stock(bot_ref)
             if not result:
-                await interaction.followup.send(
-                    embed=build_toast_embed(
-                        "Engine Jawab Nahi Diya",
-                        "Engine band hai ya busy — panel se **▶ Start** karo.",
-                        COLOR_STOPPED,
-                    ),
+                await asyncio.sleep(2)
+                base_live, result = await _fetch_live_stock(bot_ref)
+            if not result:
+                cached = await asyncio.to_thread(
+                    _stock_rows_cached, base_live, _stock_names(bot_ref)
+                )
+                await _send_stock_card(
+                    bot_ref,
+                    interaction.followup,
+                    cached,
+                    note="⚠️ live nahi mila (engine busy/queue) — cached balance",
+                    hidden_old=hidden_old,
+                    data_note=_data_note(cached),
                     ephemeral=True,
                 )
                 return
@@ -4417,15 +4424,22 @@ def register_commands(bot: VPSControllerBot) -> None:
             )
             return
 
+        # Live fail ho to dead-end nahi — cache card + ⚠️ note (user ko data
+        # hamesha mile). Ek retry alag request id se, kyunki purani request
+        # engine ne utha kar chhod di ho sakti hai.
         base, result = await _fetch_live_stock(bot)
         if not result:
-            await ctx.send(
-                embed=build_toast_embed(
-                    "Engine Jawab Nahi Diya",
-                    "Engine (blue-toolkit) band hai ya abhi busy hai. Panel se ▶ Start karo, "
-                    "fir dobara try karo.",
-                    COLOR_STOPPED,
-                )
+            await asyncio.sleep(2)
+            base, result = await _fetch_live_stock(bot)
+        if not result:
+            rows = await asyncio.to_thread(_stock_rows_cached, base, names)
+            await _send_stock_card(
+                bot,
+                ctx,
+                rows,
+                note="⚠️ live nahi mila (engine busy/queue) — ye cached balance hai",
+                hidden_old=hidden,
+                data_note=_data_note(rows),
             )
             return
 
@@ -4438,6 +4452,97 @@ def register_commands(bot: VPSControllerBot) -> None:
             hidden_old=hidden,
             data_note="live",
         )
+
+    def _captcha_rows(base, names: Dict[str, str]):
+        """Engine stats.json → configured accounts ke captcha counters.
+
+        ``names`` = ``{uid: label}``. Sirf wahi accounts jinke stats hain —
+        purane (configured nahi) ginne me nahi aate.
+        """
+        path = cowoncy_client.stats_path(base)
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return [], {}
+        if not isinstance(raw, dict):
+            return [], {}
+        rows = []
+        for uid, label in names.items():
+            row = raw.get(str(uid)) or {}
+            if not isinstance(row, dict):
+                continue
+            rows.append(
+                {
+                    "uid": str(uid),
+                    "name": label,
+                    "solved": int(row.get("captchas_solved") or 0),
+                    "today": int(row.get("captchas_solved_today") or 0),
+                    "warn": int(row.get("warnings_detected") or 0),
+                    "ban": int(row.get("bans_detected") or 0),
+                    "username": str(row.get("username") or ""),
+                }
+            )
+        rows.sort(key=lambda item: (-item["solved"], item["name"].lower()))
+        return rows, raw
+
+    @bot.hybrid_command(
+        name="captcha",
+        description="Captcha counters — kitne solve hue, kitni warnings, kitne ban",
+    )
+    async def captcha_cmd(ctx: commands.Context) -> None:
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await ctx.defer()
+        if not await bot.is_user_authorized(ctx.author):
+            await _deny_access(ctx, "Sirf admin/owner hi `!captcha` chala sakta hai.")
+            return
+
+        base = cowoncy_dir(bot)
+        names = _stock_names(bot)
+        rows, raw = await asyncio.to_thread(_captcha_rows, base, names)
+        total_solved = sum(r["solved"] for r in rows)
+        total_today = sum(r["today"] for r in rows)
+        total_warn = sum(r["warn"] for r in rows)
+        total_ban = sum(r["ban"] for r in rows)
+        old = max(0, len(raw) - len(rows))
+
+        lines = ["## 🛡️ CAPTCHA STATS"]
+        if not rows:
+            lines += [
+                "`config/accounts.json` ke accounts ka koi data nahi mila.",
+                "-# engine se `owo cash` chalwao (`!stock live:true`) — counters tab bante hain.",
+            ]
+        else:
+            lines += [
+                f"• **Total solved** — {total_solved:,}",
+                f"• **Aaj** — {total_today:,}",
+                f"• **Warnings** — {total_warn:,} · **Bans** — {total_ban:,}",
+                "",
+            ]
+            for row in rows[:20]:
+                rate = f"{round(row['warn'] * 100 / row['solved'])}%" if row["solved"] else "-"
+                flag = " 🚫" if row["ban"] else ""
+                lines.append(
+                    f"» **{row['name']}** — {row['solved']:,} solved · "
+                    f"aaj {row['today']:,} · ⚠️{row['warn']} ({rate}) · ban {row['ban']}{flag}"
+                )
+            if len(rows) > 20:
+                lines.append(f"-# +{len(rows) - 20} aur accounts chhode")
+            if old:
+                lines.append(f"-# purane accounts ke {old} records chhode (configured nahi)")
+            if total_ban:
+                lines.append("")
+                lines.append("🚫 Ban wale accounts se grinding band rakho (kitne bhi solves ho jayein).")
+            lines.append("")
+            lines.append(
+                f"-# solved = lifetime (auto + manual) · aaj = restart-proof · "
+                f"source: `data/stats.json`"
+            )
+
+        view = panel_ui.build_box_view(lines)
+        if view is not None:
+            await ctx.send(view=view)
+            return
+        await ctx.send(embed=discord.Embed(description="\n".join(lines)))
 
     @bot.hybrid_command(
         name="give",

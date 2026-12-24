@@ -28,13 +28,24 @@ operator's "1–2 credits bachne par pause" rule).
 
 from __future__ import annotations
 
+import os
+
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 PROVIDERS: tuple = ("captchaly", "yescaptcha")
 
 #: Approximate price of one hCaptcha solve, in that provider's unit.
-SOLVE_COST: Dict[str, float] = {"captchaly": 0.10, "yescaptcha": 30.0}
+# Captchaly ka asli rate ~$0.003 per hCaptcha solve hai (~$0.10 = 35 solves).
+# Pehle $0.10 likha tha (33x zyada), isliye balance $0.30 par hi provider "low"
+# ho kar pause ho jata tha — jabki 100+ solves bache hote the.
+_CAPTCHALY_COST = os.environ.get("CAPTCHALY_SOLVE_COST", "").strip()
+try:
+    _CAPTCHALY_COST = float(_CAPTCHALY_COST) if _CAPTCHALY_COST else 0.003
+except ValueError:
+    _CAPTCHALY_COST = 0.003
+
+SOLVE_COST: Dict[str, float] = {"captchaly": _CAPTCHALY_COST, "yescaptcha": 30.0}
 
 DEFAULT_MIN_CREDITS = 2
 

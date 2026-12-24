@@ -17,6 +17,7 @@ if BASE_DIR not in sys.path:
 from modules.captcha_gate import (  # noqa: E402
     CaptchaGate,
     credit_floor,
+    SOLVE_COST,
     needs_paid_solve,
     next_provider,
     normalize_order,
@@ -26,6 +27,11 @@ from modules.captcha_gate import (  # noqa: E402
     solves_left,
     summarize,
 )
+
+
+# Captchaly ka asli per-solve rate (modules.captcha_gate se) — tests isi
+# ke hisaab se low/floor check karte hain (pehle $0.10 hardcoded tha).
+CH_COST = SOLVE_COST["captchaly"]
 
 
 class TestOrder(unittest.TestCase):
@@ -43,20 +49,20 @@ class TestOrder(unittest.TestCase):
 
 class TestCredits(unittest.TestCase):
     def test_floor_is_two_solves(self):
-        self.assertAlmostEqual(credit_floor("captchaly", 2), 0.2)
+        self.assertAlmostEqual(credit_floor("captchaly", 2), round(CH_COST * 2, 6))
         self.assertAlmostEqual(credit_floor("yescaptcha", 2), 60.0)
         self.assertEqual(credit_floor("captchaly", 0), 0.0)
 
     def test_states(self):
         self.assertEqual(provider_state(None, "captchaly"), "unknown")
         self.assertEqual(provider_state(0, "captchaly"), "empty")
-        self.assertEqual(provider_state(0.15, "captchaly"), "low")
-        self.assertEqual(provider_state(1.5, "captchaly"), "ok")
+        self.assertEqual(provider_state(CH_COST, "captchaly"), "low")   # ~1 solve left
+        self.assertEqual(provider_state(CH_COST * 100, "captchaly"), "ok")
         self.assertEqual(provider_state(45, "yescaptcha"), "low")
         self.assertEqual(provider_state(300, "yescaptcha"), "ok")
 
     def test_solves_left(self):
-        self.assertEqual(solves_left(1.0, "captchaly"), 10)
+        self.assertEqual(solves_left(1.0, "captchaly"), int(1.0 / CH_COST))
         self.assertEqual(solves_left(300, "yescaptcha"), 10)
         self.assertIsNone(solves_left(None, "captchaly"))
 
@@ -112,7 +118,7 @@ class TestGateRuntime(unittest.TestCase):
 
     def test_auto_switch_when_low(self):
         gate = self.gate()
-        gate.note("captchaly", 0.1)   # 1 solve left → low
+        gate.note("captchaly", CH_COST)   # 1 solve left → low
         gate.note("yescaptcha", 900)
         self.assertEqual(gate.state_of("captchaly"), "low")
         self.assertEqual(gate.pick("captchaly"), "yescaptcha")
@@ -120,7 +126,7 @@ class TestGateRuntime(unittest.TestCase):
 
     def test_resume_after_topup(self):
         gate = self.gate()
-        gate.note("captchaly", 0.1)
+        gate.note("captchaly", CH_COST)
         gate.note("yescaptcha", 0)
         self.assertTrue(gate.exhausted())
         gate.note("captchaly", 8.0)   # topped up
