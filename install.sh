@@ -158,10 +158,22 @@ detected_dir = sys.argv[3]
 smart_cmd = sys.argv[4]
 txt = p.read_text(encoding="utf-8")
 
-if re.search(r"^DISCORD_BOT_TOKEN=", txt, flags=re.M):
-    txt = re.sub(r"^DISCORD_BOT_TOKEN=.*$", f"DISCORD_BOT_TOKEN={tok}", txt, flags=re.M)
-else:
-    txt = f"DISCORD_BOT_TOKEN={tok}\n" + txt
+# Token ko hamesha SINGLE line me rakho: duplicate lines systemd me aakhri
+# wali jeetati hai (purana token) -> "401 Improper token" ka classic reason.
+tok = tok.replace("\r", "").replace("\n", "").strip().strip('"').strip("'").strip()
+lines = [l.rstrip("\r") for l in txt.splitlines()]
+out, seen = [], False
+for line in lines:
+    s_line = line.strip()
+    if s_line.startswith("DISCORD_BOT_TOKEN=") or s_line.startswith("export DISCORD_BOT_TOKEN="):
+        if not seen:
+            out.append(f"DISCORD_BOT_TOKEN={tok}")
+            seen = True
+        continue  # duplicates / export form drop
+    out.append(line)
+if not seen:
+    out.insert(0, f"DISCORD_BOT_TOKEN={tok}")
+txt = "\n".join(out).rstrip("\n") + "\n"
 
 txt = re.sub(r"^AUTO_YES_VALUE=.*\n?", "", txt, flags=re.M)
 if re.search(r"^AUTO_YN_VALUE=", txt, flags=re.M):

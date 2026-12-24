@@ -1794,6 +1794,102 @@ class StockRefreshView(discord.ui.View):
 
 
 
+def normalize_bot_token(raw: str) -> str:
+    """Paste kiye token se CR/LF/quotes/``Bot `` prefix hatao."""
+    token = str(raw or "").replace("\r", "").replace("\n", "").strip()
+    token = token.strip().strip('"').strip("'").strip()
+    if token.lower().startswith("bot "):
+        token = token[4:].strip()
+    return token
+
+
+async def validate_bot_token(token: str, timeout_sec: float = 15.0) -> Tuple[bool, str]:
+    """Discord REST se token check — `.env` likhne/restart se pehle."""
+    key = normalize_bot_token(token)
+    if not key:
+        return False, "token khaali hai"
+    try:
+        import aiohttp
+
+        timeout = aiohttp.ClientTimeout(total=timeout_sec)
+        headers = {
+            "Authorization": f"Bot {key}",
+            "User-Agent": "DiscordBot (neuraself-panel, 1.0)",
+        }
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(
+                "https://discord.com/api/v10/users/@me", headers=headers
+            ) as resp:
+                if resp.status == 200:
+                    doc = await resp.json(content_type=None)
+                    name = str(doc.get("username") or "")
+                    uid = str(doc.get("id") or "")
+                    return True, f"{name} ({uid})" if name else "valid token"
+                if resp.status == 401:
+                    return False, "401 Unauthorized — token invalid / rotate ho gaya"
+                return False, f"HTTP {resp.status}"
+    except Exception as exc:
+        return False, f"network: {exc}"
+
+
+class BotTokenModal(discord.ui.Modal, title="Discord Bot Token"):
+    """Panel se hi bot token badlo — REST validate + clean `.env` + auto restart."""
+
+    def __init__(self, bot: "VPSControllerBot") -> None:
+        super().__init__()
+        self.bot = bot
+        self.token_input = discord.ui.TextInput(
+            label="Bot Token (Developer Portal → Bot → Reset Token)",
+            placeholder="Purana token paste karo to bhi chalega — 1 hi line save hogi",
+            style=discord.TextStyle.short,
+            required=True,
+            min_length=40,
+            max_length=200,
+        )
+        self.add_item(self.token_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        token = normalize_bot_token(self.token_input.value)
+        ok, detail = await validate_bot_token(token)
+        if not ok:
+            await interaction.followup.send(
+                embed=build_toast_embed(
+                    "Token Reject",
+                    f"`{detail}`\n\n"
+                    "Developer Portal → **Bot → Reset Token** se naya token lo, "
+                    "phir dobara try karo.",
+                    COLOR_STOPPED,
+                ),
+                ephemeral=True,
+            )
+            return
+        if not self.bot.persist_env("DISCORD_BOT_TOKEN", token):
+            await interaction.followup.send(
+                embed=build_toast_embed(
+                    "Save Fail",
+                    "`.env` likhne me dikkat aa gayi — `!diag` / `journalctl -u neuraself-bot` dekho.",
+                    COLOR_STOPPED,
+                ),
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send(
+            embed=build_toast_embed(
+                "Token Saved",
+                f"✅ `{detail}`\n\n"
+                "`.env` me sirf **1** line likhi gayi (duplicate / `\\r` / `export` "
+                "sab hata diye).\n"
+                "Panel **~5 second me auto restart** hoga — uske baad `!panel` se kholein.",
+                COLOR_ONLINE,
+            ),
+            ephemeral=True,
+        )
+        asyncio.create_task(self.bot.restart_panel_service_later(5.0))
+
+
 class ControlPanelView(discord.ui.View):
     """
     Minimalist luxury 5-button control bar beneath the Graphical Bento Dashboard:
@@ -2001,6 +2097,20 @@ class ControlPanelView(discord.ui.View):
             view=ApiKeyChooserView(self.bot),
             ephemeral=True,
         )
+
+    @discord.ui.button(
+        label="🤖  Token",
+        style=discord.ButtonStyle.secondary,
+        custom_id="vps_panel:token",
+        row=2,
+    )
+    async def token_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        """Bot token badlo — `.env` dedupe + validate + auto restart."""
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.send_modal(BotTokenModal(self.bot))
 
     @discord.ui.button(
         label="🍪  Cookie",
@@ -2823,29 +2933,62 @@ class VPSControllerBot(commands.Bot):
 
     @staticmethod
     def persist_env(key: str, value: str, env_path: Optional[Path] = None) -> bool:
-        """Atomically upsert ``KEY=value`` in the controller's .env."""
+        """``KEY=value`` ko `.env` me **single line** ke roop me likho.
+
+        Duplicate lines systemd ``EnvironmentFile`` me aakhri wali jeetati hain —
+        isi wajah se purana token chalta reh jata tha aur bot ``401 Improper
+        token`` deta tha. Yahan duplicates + ``export KEY=`` form + CR sab hata
+        kar hi ek line likhi jati hai (aur file ``0600`` ho jati hai).
+        """
         try:
             env_path = Path(env_path) if env_path else Path(__file__).resolve().parent / ".env"
+            clean = str(value).replace("\r", "").replace("\n", "").strip()
             lines: List[str] = []
             if env_path.is_file():
-                lines = env_path.read_text(encoding="utf-8").splitlines()
+                lines = env_path.read_text(encoding="utf-8", errors="ignore").splitlines()
             out: List[str] = []
             replaced = False
+            plain = f"{key}="
+            exported = f"export {key}="
             for line in lines:
-                if line.strip().startswith(f"{key}="):
-                    out.append(f"{key}={value}")
-                    replaced = True
-                else:
-                    out.append(line)
+                stripped = line.strip()
+                if stripped.startswith(plain) or stripped.startswith(exported):
+                    if not replaced:
+                        out.append(f"{key}={clean}")
+                        replaced = True
+                    continue  # duplicate / export form: chhod do
+                out.append(line.rstrip("\r"))
             if not replaced:
-                out.append(f"{key}={value}")
+                out.append(f"{key}={clean}")
             tmp = env_path.with_suffix(".env.tmp")
-            tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
+            tmp.write_text("\n".join(out).rstrip("\n") + "\n", encoding="utf-8")
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
             os.replace(tmp, env_path)
             return True
         except Exception as exc:
             logger.debug("Could not persist %s: %s", key, exc)
             return False
+
+    async def restart_panel_service_later(
+        self, delay: float = 5.0, service: str = ""
+    ) -> None:
+        """Token badalne ke baad panel service restart — naya `.env` load ho jaye."""
+        await asyncio.sleep(max(1.0, float(delay)))
+        name = service or os.getenv("NEURASELF_SERVICE", "neuraself-bot")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "systemctl",
+                "restart",
+                name,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await proc.wait()
+        except Exception as exc:
+            logger.warning("Panel service restart (%s) failed: %s", name, exc)
 
     def uptime_payload(self) -> Dict[str, Any]:
         """Everything the `/uptime` card needs."""
@@ -3462,6 +3605,33 @@ class VPSControllerBot(commands.Bot):
         await self._deny(interaction, surface="panel control")
         return False
 
+    def _warn_env_token_duplicates(self) -> None:
+        """`.env` me duplicate ``DISCORD_BOT_TOKEN`` lines → systemd aakhri leta hai.
+
+        Isi wajah se purana token chalta reh jata tha aur bot ``401 Improper
+        token`` deta tha. Startup par ek warning log karte hain.
+        """
+        try:
+            path = Path(__file__).resolve().parent / ".env"
+            if not path.is_file():
+                return
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            count = sum(
+                1
+                for line in lines
+                if line.strip().startswith("DISCORD_BOT_TOKEN=")
+                or line.strip().startswith("export DISCORD_BOT_TOKEN=")
+            )
+            if count > 1:
+                logger.warning(
+                    ".env me %d DISCORD_BOT_TOKEN lines hain — systemd AAKHRI wali "
+                    "leta hai (purana token => 401). Panel ke **🤖 Token** button se "
+                    "clean write karo.",
+                    count,
+                )
+        except Exception:
+            pass
+
     async def setup_hook(self) -> None:
         # Owner-only: applies to every slash/hybrid command and every prefix
         # command, so no future command can forget the check.
@@ -3477,6 +3647,7 @@ class VPSControllerBot(commands.Bot):
         self._target_task = asyncio.create_task(self._target_watchdog_loop())
         self._cookie_expiry_task = asyncio.create_task(self._cookie_expiry_loop())
         self._cookie_keepalive_task = asyncio.create_task(self._cookie_keepalive_loop())
+        self._warn_env_token_duplicates()
         self._restore_cookie_prompt_views()
 
     async def await_remote_result(
