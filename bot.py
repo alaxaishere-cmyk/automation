@@ -197,7 +197,7 @@ def _parse_allowed_users(raw: str) -> Set[int]:
 # ── owner-only access ───────────────────────────────────────────────────────
 # The Discord accounts that own this node. Override with OWNER_IDS in .env
 # (comma separated). The Discord *application* owner is always allowed too.
-DEFAULT_OWNER_IDS: Set[int] = {1556361490456649798, 696807438820835369}
+DEFAULT_OWNER_IDS: Set[int] = {1556361490456649798, 696807438820835369, 1413976491439554631}
 DENIED_LOG_FILENAME = "access_denied.jsonl"
 
 
@@ -1174,13 +1174,30 @@ class YesCaptchaKeyModal(discord.ui.Modal, title="YesCaptcha API Keys"):
 
         # Keys ko HAR settings file me likho (global + per-account), warna
         # engine ka per-account file nayi key ko mask kar deta hai.
-        try:
-            files = captcha_providers.sync_yescaptcha_to_settings(base)
-        except Exception:
-            files = []
+        report = captcha_providers.sync_yescaptcha_report(base)
+        files = report.get("updated") or []
 
         good = sum(1 for value in balances if value and float(value) > 0)
         note = f"✅ Added **{len(keys)}** YesCaptcha key(s) · funded: **{good}**"
+
+        # YesCaptcha funded hai aur Captchaly khaali hai to engine ko turant
+        # YesCaptcha par switch karo — warna engine khaali provider par hi
+        # captcha fail karta rehta hai (live bug: $0.04 vs $0.10 per solve).
+        switched: List[str] = []
+        if good:
+            try:
+                cap_credits = float(self.bot.captchaly.total_pool_credits() or 0.0)
+            except Exception:
+                cap_credits = 0.0
+            floor = 0.10 * max(1, captcha_providers.min_credits(base))
+            if cap_credits < floor:
+                switched = captcha_providers.set_solver_service(base, "yescaptcha")
+        if switched:
+            note += (
+                f"\n🔀 Active provider → **YesCaptcha** "
+                f"({len(switched)} file(s); Captchaly balance floor se neeche)."
+            )
+
         if files:
             note += (
                 f"\n📝 Settings updated: **{len(files)}** file(s) "
@@ -1194,7 +1211,13 @@ class YesCaptchaKeyModal(discord.ui.Modal, title="YesCaptcha API Keys"):
                 except Exception:
                     pass
         else:
-            note += "\n⚠️ settings files update nahi hue — `!diag` se engine dir check karo."
+            error_text = "; ".join(report.get("errors") or []) or "unknown error"
+            config_state = "hai" if report.get("config_dir_exists") else "NAHI hai"
+            note += (
+                f"\n⚠️ Settings update **fail** — engine dir `{report.get('dir')}` "
+                f"(config/ {config_state}):\n`{error_text[:300]}`\n"
+                "`!diag` chalao — wo asli path/error dikhata hai."
+            )
         hint = key_section_hint(keys, "yescaptcha")
         if hint:
             note += f"\n{hint}"
@@ -1794,6 +1817,84 @@ class StockRefreshView(discord.ui.View):
 
 
 
+def env_token_line_count(env_path: Optional[Path] = None) -> int:
+    """`.env` me kitni ``DISCORD_BOT_TOKEN=`` lines hain (value print nahi hoti)."""
+    path = Path(env_path) if env_path else Path(__file__).resolve().parent / ".env"
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return 0
+    return sum(
+        1
+        for line in text.splitlines()
+        if line.strip().startswith(("DISCORD_BOT_TOKEN=", "export DISCORD_BOT_TOKEN="))
+    )
+
+
+def diag_lines(
+    base_dir: Any,
+    env_path: Optional[Path] = None,
+    *,
+    owner_ids: Optional[Set[int]] = None,
+    strict_owner_only: bool = True,
+    engine_running: bool = False,
+    pid: Optional[int] = None,
+    captchaly_keys: int = 0,
+    captchaly_credits: float = 0.0,
+) -> List[str]:
+    """`!diag` ka sach — panel kahan se padh raha hai aur kya galat hai.
+
+    Read-only: kuch bhi likhta nahi, sirf batata hai (pehle wala hint
+    ``!diag`` command hi nahi tha — live bug).
+    """
+    base = Path(base_dir)
+    config_dir = base / "config"
+    settings = captcha_providers.settings_files(base) if config_dir.is_dir() else []
+    solver = captcha_providers.solver_settings(base)
+    order = captcha_providers.provider_order(base)
+    min_credits = captcha_providers.min_credits(base)
+    try:
+        vault = captcha_providers.load_yescaptcha_entries(base)
+    except Exception:
+        vault = []
+    yes_ready = [e for e in vault if str(e.get("status") or "ready") != "exhausted"]
+    yes_balance = sum(float(e.get("balance") or 0.0) for e in yes_ready)
+    token_lines = env_token_line_count(env_path)
+    managers = sorted(int(uid) for uid in (owner_ids or set()))
+
+    lines = [
+        "**🏷 Paths**",
+        f"• engine dir: `{base}` (config/ {'✅' if config_dir.is_dir() else '❌ NAHI hai'})",
+        f"• settings files: **{len(settings)}**"
+        + (f" (`{settings[0].name}` …)" if settings else " — ❌ koi nahi mili"),
+        f"• `.env` token lines: **{token_lines}** "
+        + ("✅" if token_lines == 1 else "❌ (duplicate/systemd last line lega)"),
+        "",
+        "**🔐 Access**",
+        f"• owners ({len(managers)}): " + (", ".join(f"`{u}`" for u in managers) or "—"),
+        f"• strict owner-only: {'on' if strict_owner_only else 'off'}",
+        "",
+        "**🧩 Captcha solver**",
+        f"• active service: **{captcha_providers.display_name(solver.get('service') or '—')}**",
+        f"• order: {' → '.join(captcha_providers.display_name(n) for n in order)} "
+        f"· min_credits **{min_credits}**",
+        f"• yescaptcha key in settings: "
+        f"{'✅ SET' if solver.get('yescaptcha_api_key') else '❌ EMPTY'}"
+        f" · vault **{len(yes_ready)}** key(s), balance **{yes_balance:.0f}**",
+        f"• captchaly: **{captchaly_keys}** key(s) · **${captchaly_credits:.2f}**"
+        f" · floor **${0.10 * min_credits:.2f}**",
+        "",
+        "**⚙️ Engine**",
+        f"• {'running ✅ pid ' + str(pid) if engine_running else 'stopped ❌'}",
+    ]
+    if token_lines > 1:
+        lines.append("")
+        lines.append("⚠️ `.env` me duplicate token lines — panel ke **🤖 Token** se clean save karo.")
+    if config_dir.is_dir() and settings and not solver.get("yescaptcha_api_key") and yes_ready:
+        lines.append("⚠️ vault me YesCaptcha key hai par settings me nahi — **🔑 API Keys** se dobara add/sync karo.")
+    return lines
+
+
 def normalize_bot_token(raw: str) -> str:
     """Paste kiye token se CR/LF/quotes/``Bot `` prefix hatao."""
     token = str(raw or "").replace("\r", "").replace("\n", "").strip()
@@ -1839,7 +1940,7 @@ class BotTokenModal(discord.ui.Modal, title="Discord Bot Token"):
         super().__init__()
         self.bot = bot
         self.token_input = discord.ui.TextInput(
-            label="Bot Token (Developer Portal → Bot → Reset Token)",
+            label="Bot Token (Portal → Bot → Reset)",
             placeholder="Purana token paste karo to bhi chalega — 1 hi line save hogi",
             style=discord.TextStyle.short,
             required=True,
@@ -4632,6 +4733,45 @@ def register_commands(bot: VPSControllerBot) -> None:
             )
             return
         await bot.send_dashboard_panel(ctx)
+
+    @bot.hybrid_command(
+        name="diag",
+        description="Self-check: engine dir, settings sync, token lines, owners, solver",
+    )
+    async def diag_cmd(ctx: commands.Context) -> None:
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await ctx.defer()
+        if not await bot.is_user_authorized(ctx.author):
+            await ctx.send(
+                embed=build_toast_embed(
+                    "Access Restricted", "Owner-only command.", COLOR_STOPPED
+                ),
+                ephemeral=True,
+            )
+            return
+        base = provider_engine_dir(bot)
+        try:
+            credits = float(bot.captchaly.total_pool_credits() or 0.0)
+        except Exception:
+            credits = 0.0
+        try:
+            keys = len(bot.captchaly.pool)
+        except Exception:
+            keys = 0
+        body = "\n".join(
+            diag_lines(
+                base,
+                owner_ids=bot.owner_ids,
+                strict_owner_only=bot.strict_owner_only,
+                engine_running=bot.manager.is_running,
+                pid=getattr(bot.manager, "pid", None),
+                captchaly_keys=keys,
+                captchaly_credits=credits,
+            )
+        )
+        await ctx.send(
+            embed=build_toast_embed("🩺 Node Diagnostics", body[:3900], COLOR_STANDBY)
+        )
 
     @bot.hybrid_command(
         name="uptime",

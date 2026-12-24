@@ -278,7 +278,85 @@ def update_solver_settings_for(path: Path, patch: Dict[str, Any]) -> bool:
 
 def sync_yescaptcha_to_settings(base_dir: Any) -> List[str]:
     """Vault → settings files sync (panel card ke liye file names return)."""
-    return _sync_yescaptcha_settings(base_dir, load_yescaptcha_entries(base_dir))
+    return sync_yescaptcha_report(base_dir).get("updated") or []
+
+
+def sync_yescaptcha_report(base_dir: Any) -> Dict[str, Any]:
+    """Vault → settings sync, **asli wajah ke saath**.
+
+    Pehle ``_sync_yescaptcha_settings`` exceptions chupchap nigal jata tha aur
+    panel bas "⚠️ settings file update nahi hui" dikha deta tha — engine dir
+    galat hone par bhi koi clue nahi milta tha. Ye report dir, files, updated
+    aur har file ka error return karti hai, taaki panel sach bata sake.
+    """
+    base = Path(base_dir)
+    config_dir = base / "config"
+    report: Dict[str, Any] = {
+        "dir": str(base),
+        "config_dir": str(config_dir),
+        "config_dir_exists": config_dir.is_dir(),
+        "keys": 0,
+        "settings_files": [],
+        "updated": [],
+        "errors": [],
+        "service": "",
+        "order": [],
+    }
+    try:
+        entries = load_yescaptcha_entries(base)
+    except Exception as exc:  # vault padha hi nahi ja saka
+        report["errors"].append(f"vault read: {exc}")
+        return report
+    report["keys"] = len(entries)
+    if not entries:
+        report["errors"].append("vault me koi YesCaptcha key nahi mili")
+        return report
+
+    try:
+        patch = solver_patch_for_entries(entries)
+        targets = settings_files(base) or [settings_path(base)]
+        report["settings_files"] = [p.name for p in targets]
+        for path in targets:
+            try:
+                if update_solver_settings_for(path, dict(patch)):
+                    report["updated"].append(path.name)
+            except Exception as exc:
+                report["errors"].append(f"{path.name}: {exc}")
+        if patch.get("yescaptcha_api_key"):
+            order = provider_order(base)
+            if "yescaptcha" not in order:
+                order = set_provider_order(base, ["yescaptcha"] + order)
+            report["order"] = order
+        report["service"] = str(solver_settings(base).get("service") or "")
+    except Exception as exc:
+        report["errors"].append(f"sync: {exc}")
+    return report
+
+
+def set_solver_service(
+    base_dir: Any, name: str, *, include_accounts: bool = True
+) -> List[str]:
+    """Engine ka active solver ``service`` set karo (har settings file me).
+
+    Panel jab naya provider key add karta hai aur purana provider khaali hai to
+    engine ko usi waqt switch karna padta hai — warna engine purane khaali
+    provider par hi captcha fail karta rehta hai.
+    """
+    clean = str(name or "").strip().lower()
+    if clean not in PROVIDERS:
+        return []
+    base = Path(base_dir)
+    targets = settings_files(base) or [settings_path(base)]
+    if not include_accounts:
+        targets = [settings_path(base)]
+    touched: List[str] = []
+    for path in targets:
+        try:
+            if update_solver_settings_for(path, {"service": clean, "enabled": True}):
+                touched.append(path.name)
+        except Exception:
+            continue
+    return touched
 
 
 def add_yescaptcha_keys(
