@@ -454,19 +454,43 @@ BULK_COUNT_PATTERNS = {
         re.compile(r"sold\s+(?:a\s+total\s+of\s+)?([\d,]+)\s+(?:animals?|pets?)", re.IGNORECASE),
         re.compile(r"([\d,]+)\s+animals?\s+(?:sold|beche)", re.IGNORECASE),
     ),
+    # OwO likhta hai "opens 12 weapon crates" (opens, opened nahi) — isliye dono.
     "lootbox": (
-        re.compile(r"opened\s+\*{0,2}([\d,]+)\*{0,2}\s+lootbox", re.IGNORECASE),
-        re.compile(r"([\d,]+)\s+lootbox(?:es)?\s+(?:opened|khule)", re.IGNORECASE),
+        re.compile(r"open(?:s|ed|ing)?\s+\*{0,2}([\d,]+)\*{0,2}\s+lootbox(?:es)?", re.IGNORECASE),
+        re.compile(r"([\d,]+)\s+lootbox(?:es)?\s+(?:opened|opening|open)", re.IGNORECASE),
     ),
     "crate": (
-        re.compile(r"opened\s+\*{0,2}([\d,]+)\*{0,2}\s+(?:weapon\s+)?crates?", re.IGNORECASE),
-        re.compile(r"([\d,]+)\s+(?:weapon\s+)?crates?\s+(?:opened|khule)", re.IGNORECASE),
+        re.compile(
+            r"open(?:s|ed|ing)?\s+\*{0,2}([\d,]+)\*{0,2}\s+(?:weapon\s+)?crates?",
+            re.IGNORECASE,
+        ),
+        re.compile(r"([\d,]+)\s+(?:weapon\s+)?crates?\s+(?:opened|opening|open)", re.IGNORECASE),
+    ),
+}
+
+# Count na mile par action ho gaya — ye tab bhi "matched" hai (panel "chala ✅"
+# dikhata hai, warna user ko lagega kuch nahi hua).
+BULK_ACTION_PATTERNS = {
+    "sell": (
+        re.compile(r"for\s+\*{0,2}[\d,]+\*{0,2}\s*(?:<:cowoncy:\d+>|cowoncy)", re.IGNORECASE),
+        re.compile(r"you\s+sold", re.IGNORECASE),
+    ),
+    "lootbox": (
+        re.compile(r"and\s+finds?", re.IGNORECASE),
+        re.compile(r"open(?:s|ed|ing)?\b.*lootbox", re.IGNORECASE),
+    ),
+    "crate": (
+        re.compile(r"and\s+finds?", re.IGNORECASE),
+        re.compile(r"open(?:s|ed|ing)?\b.*crates?", re.IGNORECASE),
     ),
 }
 
 BULK_GAIN_PATTERNS = (
     re.compile(r"for\s+\*{0,2}([\d,]+)\*{0,2}\s*(?:<:cowoncy:\d+>|cowoncy)", re.IGNORECASE),
-    re.compile(r"(?:earned|got|received)\s+\*{0,2}([\d,]+)\*{0,2}\s*(?:<:cowoncy:\d+>|cowoncy)", re.IGNORECASE),
+    re.compile(
+        r"(?:earned|got|received)\s+\*{0,2}([\d,]+)\*{0,2}\s*(?:<:cowoncy:\d+>|cowoncy)",
+        re.IGNORECASE,
+    ),
 )
 
 BULK_EMPTY_PATTERNS = {
@@ -475,12 +499,14 @@ BULK_EMPTY_PATTERNS = {
         "do not have any animals",
         "no animals to sell",
         "you have no animals",
+        "nothing to sell",
     ),
     "lootbox": (
         "don't have any lootbox",
         "do not have any lootbox",
         "no lootboxes",
         "you have no lootbox",
+        "nothing to open",
     ),
     "crate": (
         "don't have any crate",
@@ -488,6 +514,7 @@ BULK_EMPTY_PATTERNS = {
         "no crates",
         "you have no crate",
         "don't have any weapon crate",
+        "nothing to open",
     ),
 }
 
@@ -533,6 +560,13 @@ def parse_bulk_reply(text: str, kind: str) -> Dict[str, Any]:
             out["matched"] = out["count"] is not None
             break
 
+    if not out["matched"]:
+        # "and finds: …" / "you sold" — action ho gaya, count bas nahi mila.
+        for pattern in BULK_ACTION_PATTERNS.get(canonical, ()):
+            if pattern.search(body):
+                out["matched"] = True
+                break
+
     if canonical == "sell":
         for pattern in BULK_GAIN_PATTERNS:
             match = pattern.search(body)
@@ -541,3 +575,44 @@ def parse_bulk_reply(text: str, kind: str) -> Dict[str, Any]:
                 break
 
     return out
+
+
+# ------------------------------------------------------------------- zoo parse
+# `owo zoo` ka reply har account ke animals + count deta hai. Format version ke
+# saath thoda badalta hai, isliye char formats support hain; jo na mile wahi
+# "unknown" rahega (panel use alag dikhata hai, guess nahi karta).
+ZOO_COUNT_RE = re.compile(
+    r"([A-Za-z][A-Za-z'\- ]{1,28}?)\s*[×x✕*]{1,2}\s*\*{0,2}([\d,]{1,7})", re.IGNORECASE
+)
+ZOO_PAREN_RE = re.compile(r"([A-Za-z][A-Za-z'\- ]{1,28}?)\s*\((?:x\s*)?([\d,]{1,7})\)", re.IGNORECASE)
+ZOO_BOLD_RE = re.compile(r"\*\*([A-Za-z][A-Za-z'\- ]{1,28})\*\*\s*[:×x✕]?\s*([\d,]{1,7})")
+ZOO_SKIP_WORDS = (
+    "zoo", "page", "total", "animals", "animal", "cowoncy", "rank", "level",
+    "points", "team", "guild", "http",
+)
+
+
+def parse_zoo(text: str) -> Dict[str, int]:
+    """Zoo reply se ``{animal_name_lower: count}`` (same animal add ho jate hain)."""
+    body = str(text or "")
+    found: Dict[str, int] = {}
+    for pattern in (ZOO_COUNT_RE, ZOO_PAREN_RE, ZOO_BOLD_RE):
+        for match in pattern.finditer(body):
+            name = re.sub(r"[^A-Za-z'\- ]", "", match.group(1)).strip().lower()
+            count = parse_number(match.group(2))
+            if not name or count is None or not count:
+                continue
+            if any(word in name for word in ZOO_SKIP_WORDS):
+                continue
+            if len(name) < 2:
+                continue
+            found[name] = max(found.get(name, 0), int(count))
+    return found
+
+
+def zoo_totals(animals: Dict[str, int]) -> int:
+    """Zoo ke animals ki total ginti."""
+    try:
+        return sum(int(value) for value in (animals or {}).values())
+    except (TypeError, ValueError):
+        return 0

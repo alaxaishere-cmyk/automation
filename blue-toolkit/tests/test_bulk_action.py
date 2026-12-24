@@ -137,5 +137,81 @@ class BulkActionTests(unittest.TestCase):
         self.assertEqual(a.sent, [])
 
 
+class CaptureWindowTests(unittest.TestCase):
+    """Live bug: "opens 12 weapon crates" keyword filter me drop ho raha tha."""
+
+    def tearDown(self):
+        cogmod._CAPTURE.clear()
+
+    def test_capture_window_accepts_any_reply(self):
+        cogmod._CAPTURE.clear()
+        odd = "random owobot chatter about nothing"
+        self.assertFalse(cogmod.inbox_keep("42", odd))
+        cogmod.capture_open("42", 30)
+        self.assertTrue(cogmod.inbox_keep("42", odd))
+        self.assertFalse(cogmod.inbox_keep("7", odd))
+
+    def test_capture_expires(self):
+        cogmod._CAPTURE.clear()
+        cogmod.capture_open("42", 30)
+        self.assertTrue(cogmod.capture_active("42", now=time.time() + 10))
+        self.assertFalse(cogmod.capture_active("42", now=time.time() + 100))
+
+    def test_keywords_still_work_outside_capture(self):
+        cogmod._CAPTURE.clear()
+        self.assertTrue(cogmod.inbox_keep("42", "you sold 12 animals for 540 cowoncy"))
+        self.assertTrue(cogmod.inbox_keep("42", "you opened 3 lootboxes"))
+        self.assertFalse(cogmod.inbox_keep("42", "hello world"))
+
+    def test_bulk_opens_and_closes_window(self):
+        cogmod._CAPTURE.clear()
+        client = FakeClient("1", "acc", "111", "you sold **2** animals for **20** cowoncy")
+        state.bot_instances[:] = [client]
+        try:
+            asyncio.run(cogmod.CowoncyOps.__dict__["_action_bulk"](
+                _cog(), {"action": "bulk", "what": "sell", "gap_sec": 3}
+            ))
+        finally:
+            state.bot_instances[:] = []
+        self.assertEqual(cogmod._CAPTURE, {})
+
+
+class ZooActionTests(unittest.TestCase):
+    def setUp(self):
+        self._saved = list(state.bot_instances)
+        cogmod._INBOX.clear()
+        cogmod._CAPTURE.clear()
+        self.cog = _cog()
+
+    def tearDown(self):
+        state.bot_instances[:] = self._saved
+        cogmod._INBOX.clear()
+        cogmod._CAPTURE.clear()
+
+    def test_zoo_parses_animals(self):
+        client = FakeClient(
+            "1", "acc", "111", "**acc's zoo!**\n**Bee** ×3 **Wolf** ×1"
+        )
+        state.bot_instances[:] = [client]
+        result = asyncio.run(
+            self.cog._action_zoo({"action": "zoo", "gap_sec": 2, "wait_sec": 8})
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["engine"], cogmod.ZOO_ENGINE)
+        row = result["accounts"][0]
+        self.assertEqual(row["total"], 4)
+        self.assertEqual({a["name"] for a in row["animals"]}, {"bee", "wolf"})
+        self.assertEqual(client.sent[0][0], "owo zoo")
+
+    def test_zoo_unparsed_returns_raw(self):
+        client = FakeClient("1", "acc", "111", "some weird zoo layout")
+        state.bot_instances[:] = [client]
+        row = asyncio.run(
+            self.cog._action_zoo({"action": "zoo", "gap_sec": 2, "wait_sec": 8})
+        )["accounts"][0]
+        self.assertIn("error", row)
+        self.assertIn("weird zoo", row["raw"])
+
+
 if __name__ == "__main__":
     unittest.main()

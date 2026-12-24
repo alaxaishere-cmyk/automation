@@ -132,6 +132,104 @@ class ResultCardTests(unittest.TestCase):
         self.assertIn("-# 42s", body)
 
 
+class ReplyStatusTests(unittest.TestCase):
+    """OwO ne kaam kiya par count nahi mila — jhoothe "reply nahi aaya" na dikhe."""
+
+    def test_count_none_shows_chala(self):
+        rows = [{"uid": "1", "name": "acc", "count": None, "matched": True}]
+        body = "\n".join(bulk_ops.result_lines("crate", rows))
+        self.assertIn("✅ chala (count nahi mila)", body)
+        self.assertIn("(1 ok · 0 empty · 0 fail)", body)
+
+    def test_unmatched_row_shows_reply_snippet(self):
+        rows = [
+            {
+                "uid": "1",
+                "name": "acc",
+                "error": "reply samajh nahi aaya",
+                "matched": False,
+                "reply": "Reyansh Thakur opens 12 weapon crates | and finds:",
+            }
+        ]
+        body = "\n".join(bulk_ops.result_lines("crate", rows))
+        self.assertIn("opens 12 weapon crates", body)
+        self.assertIn("(0 ok · 0 empty · 1 fail)", body)
+
+
+class ZooPreviewTests(unittest.TestCase):
+    ZOO_ROWS = [
+        {
+            "uid": "1",
+            "name": "killer_01",
+            "animals": [{"name": "bee", "count": 10}, {"name": "wolf", "count": 1}],
+            "total": 11,
+        },
+        {"uid": "2", "name": "killer_02", "error": "zoo reply nahi mila"},
+    ]
+
+    def test_preview_totals_and_failures(self):
+        body = "\n".join(bulk_ops.preview_lines(self.ZOO_ROWS, took=95))
+        self.assertIn("SELL ALL · preview", body)
+        self.assertIn("(1 zoo ok · 1 fail)", body)
+        self.assertIn("**11** animals · ≈ **250,010** cowoncy", body)
+        self.assertIn("owo zoo` (kuch nahi becha", body)
+        self.assertIn("Sell All dabao", body)
+        self.assertIn("1m 35s", body)
+
+    def test_preview_unknown_animal_flagged(self):
+        rows = [
+            {
+                "uid": "1",
+                "name": "a",
+                "animals": [{"name": "mystery_beast", "count": 3}],
+                "total": 3,
+            }
+        ]
+        body = "\n".join(bulk_ops.preview_lines(rows))
+        self.assertIn("Unknown", body)
+        self.assertIn("mystery_beast", body)
+        self.assertIn("≈ **0** cowoncy", body)
+
+    def test_preview_top_value(self):
+        body = "\n".join(bulk_ops.preview_lines(self.ZOO_ROWS))
+        self.assertIn("Top value", body)
+        self.assertIn("wolf` ×1 (250,000)", body)
+
+    def test_preview_total_matches_rows(self):
+        self.assertEqual(bulk_ops.preview_total(self.ZOO_ROWS), 250010)
+
+    def test_preview_rows_limited(self):
+        rows = [
+            {"uid": str(i), "name": f"acc_{i}", "animals": [{"name": "bee", "count": 1}]}
+            for i in range(30)
+        ]
+        body = "\n".join(bulk_ops.preview_lines(rows, limit=25))
+        self.assertIn("+5 more", body)
+
+    def test_zoo_running_eta(self):
+        body = "\n".join(bulk_ops.zoo_running_lines(3, gap_sec=4))
+        self.assertIn("zoo check", body)
+        self.assertIn("~1m 12s", body)
+        self.assertIn("kuch nahi becha", body)
+
+
+class SoldCompareTests(unittest.TestCase):
+    def test_estimate_line_added(self):
+        rows = [{"uid": "1", "name": "a", "count": 11, "cowoncy": 250010}]
+        body = "\n".join(
+            bulk_ops.sold_compare_lines(
+                "sell", rows, estimate_cowoncy=250010, took=90, engine="bulk-1"
+            )
+        )
+        self.assertIn("Estimate", body)
+        self.assertIn("actual **250,010**", body)
+
+    def test_no_estimate_no_line(self):
+        rows = [{"uid": "1", "name": "a", "count": 1, "cowoncy": 10}]
+        body = "\n".join(bulk_ops.sold_compare_lines("sell", rows))
+        self.assertNotIn("Estimate", body)
+
+
 class CancelFailCardTests(unittest.TestCase):
     def test_cancel_says_nothing_ran(self):
         body = "\n".join(bulk_ops.cancelled_lines("sell"))
