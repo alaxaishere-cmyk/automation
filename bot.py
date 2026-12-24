@@ -55,6 +55,8 @@ from verify_guard_feed import (
     normalise_event,
 )
 import cowoncy_client
+import panel_ui
+import web_tunnel
 import captcha_providers
 import owo_cookies
 
@@ -122,6 +124,9 @@ def _int_env(name: str, default: int) -> int:
 # Sliding TTL keep-alive: cookie ko har N minute probe karke zinda rakho
 # (0 = band). Isse cookie apni asli OwO validity tak chalti hai.
 COOKIE_KEEPALIVE_MIN = _int_env("COOKIE_KEEPALIVE_MIN", 60)
+WEB_PORT = _int_env("WEB_PORT", 8000)
+WEB_URL_TTL_MIN = _int_env("WEB_URL_TTL_MIN", 55)
+WEB_TUNNEL_CMD = os.getenv("WEB_TUNNEL_CMD", "").strip()
 COOKIE_PROMPT_TTL_SEC = 1800    # 30 min bache to DM
 COOKIE_PROMPT_RESEND_SEC = 3 * 3600  # ek hi cookie ke liye reminder gap
 COOKIE_PROMPT_MAX_PER_CYCLE = 3      # ek baar mei itne se zyada DM nahi
@@ -4193,6 +4198,76 @@ def register_commands(bot: VPSControllerBot) -> None:
         names = cowoncy_client.account_names(bot_ref.accounts_mgr.load_accounts())
         return base, await asyncio.to_thread(cowoncy_client.read_balances, base, names)
 
+    def _stock_card(rows, *, note: str = ""):
+        """`!stock` — boxed (Components V2) card, embed fallback ke saath."""
+        total = sum(int(row.get("cash") or 0) for row in rows)
+        lines = panel_ui.stock_card_lines(rows, total=total)
+        if note:
+            lines.insert(3, f"• {note}")
+        return lines
+
+    async def _send_stock_card(
+        bot_ref, ctx, rows, *, note: str = "", ephemeral: bool = False
+    ) -> None:
+        lines = _stock_card(rows, note=note)
+
+        async def _live(interaction: discord.Interaction) -> None:
+            await interaction.response.defer(ephemeral=True)
+            _, result = await _fetch_live_stock(bot_ref)
+            if not result:
+                await interaction.followup.send(
+                    embed=build_toast_embed(
+                        "Engine Jawab Nahi Diya",
+                        "Engine band hai ya busy — panel se **▶ Start** karo.",
+                        COLOR_STOPPED,
+                    ),
+                    ephemeral=True,
+                )
+                return
+            names_map = cowoncy_client.account_names(bot_ref.accounts_mgr.load_accounts())
+            fresh = []
+            for row in result.get("accounts") or []:
+                uid = str(row.get("uid") or "")
+                fresh.append(
+                    {
+                        "uid": uid,
+                        "name": names_map.get(uid) or row.get("name") or uid,
+                        "cash": int(row.get("cash") or 0),
+                        "stale": bool(row.get("stale")),
+                    }
+                )
+            fresh.sort(key=lambda item: item["cash"], reverse=True)
+            await _send_stock_card(
+                bot_ref,
+                interaction.followup,
+                fresh,
+                note=f"live read · {result.get('took', '?')}s",
+                ephemeral=True,
+            )
+
+        view = panel_ui.build_box_view(
+            lines,
+            buttons=[
+                panel_ui.CallbackButton("🔄  Refresh (live)", _live),
+            ],
+        )
+        if view is not None:
+            await ctx.send(view=view, ephemeral=ephemeral)
+            return
+        await ctx.send(
+            embed=build_stock_embed(rows, note=note or "Tip: 🔄 **Refresh (live)** dabao."),
+            view=StockRefreshView(bot_ref),
+            ephemeral=ephemeral,
+        )
+
+    async def _fetch_live_stock(bot_ref: "VPSControllerBot"):
+        base = cowoncy_dir(bot_ref)
+        rid = await asyncio.to_thread(
+            cowoncy_client.submit_request, base, {"action": "cash"}
+        )
+        result = await bot_ref.await_remote_result(base, rid, STOCK_TIMEOUT_SEC)
+        return base, result
+
     @bot.hybrid_command(
         name="stock",
         description="OwO cowoncy — saare accounts ka total (panel)",
@@ -4209,19 +4284,13 @@ def register_commands(bot: VPSControllerBot) -> None:
 
         base, rows = await _stock_rows(bot)
         if not live:
-            await ctx.send(
-                embed=build_stock_embed(
-                    rows,
-                    note="Tip: 🔄 **Refresh (live)** = har account se `owo cash` bhejke fresh figure.",
-                ),
-                view=StockRefreshView(bot),
+            await _send_stock_card(
+                bot, ctx, rows,
+                note="Tip: 🔄 **Refresh (live)** = har account se `owo cash`.",
             )
             return
 
-        rid = await asyncio.to_thread(
-            cowoncy_client.submit_request, base, {"action": "cash"}
-        )
-        result = await bot.await_remote_result(base, rid, STOCK_TIMEOUT_SEC)
+        base, result = await _fetch_live_stock(bot)
         if not result:
             await ctx.send(
                 embed=build_toast_embed(
@@ -4245,11 +4314,8 @@ def register_commands(bot: VPSControllerBot) -> None:
                 }
             )
         fresh.sort(key=lambda item: item["cash"], reverse=True)
-        await ctx.send(
-            embed=build_stock_embed(
-                fresh, live=True, note=f"Live read: {result.get('took', '?')}s"
-            ),
-            view=StockRefreshView(bot),
+        await _send_stock_card(
+            bot, ctx, fresh, note=f"live read · {result.get('took', '?')}s"
         )
 
     @bot.hybrid_command(
@@ -4773,6 +4839,91 @@ def register_commands(bot: VPSControllerBot) -> None:
         )
         await ctx.send(
             embed=build_toast_embed("🩺 Node Diagnostics", body[:3900], COLOR_STANDBY)
+        )
+
+    def _web_card(bot_ref: "VPSControllerBot"):
+        """`!web` ke liye (lines, view) — tunnel state se."""
+        tunnel = web_tunnel.WebTunnel(
+            provider_engine_dir(bot_ref), port=WEB_PORT, cmd=WEB_TUNNEL_CMD
+        )
+        status = tunnel.status(ttl_min=WEB_URL_TTL_MIN)
+        lines = panel_ui.web_card_lines(status, port=WEB_PORT, ttl_min=WEB_URL_TTL_MIN)
+
+        async def _refresh(interaction: discord.Interaction) -> None:
+            await interaction.response.defer(ephemeral=True)
+            result = await asyncio.to_thread(tunnel.start)
+            note = (
+                "✅ naya link ban gaya"
+                if result.get("ok")
+                else f"⚠️ {result.get('error')}"
+            )
+            new_lines = panel_ui.web_card_lines(
+                tunnel.state(), port=WEB_PORT, ttl_min=WEB_URL_TTL_MIN
+            )
+            new_lines.extend(["", f"-# {note}"])
+            new_view = _web_view(bot_ref, new_lines)
+            if new_view is not None:
+                await interaction.followup.send(view=new_view, ephemeral=True)
+            else:
+                await interaction.followup.send(
+                    embed=panel_ui.build_fallback_embed(
+                        new_lines, title="🌐 Dashboard"
+                    ),
+                    ephemeral=True,
+                )
+
+        async def _stop(interaction: discord.Interaction) -> None:
+            await interaction.response.defer(ephemeral=True)
+            await asyncio.to_thread(tunnel.stop)
+            new_lines = panel_ui.web_card_lines(
+                {}, port=WEB_PORT, ttl_min=WEB_URL_TTL_MIN
+            )
+            new_lines.extend(["", "-# tunnel band kar diya"])
+            new_view = _web_view(bot_ref, new_lines)
+            if new_view is not None:
+                await interaction.followup.send(view=new_view, ephemeral=True)
+            else:
+                await interaction.followup.send(
+                    embed=panel_ui.build_fallback_embed(
+                        new_lines, title="🌐 Dashboard"
+                    ),
+                    ephemeral=True,
+                )
+
+        buttons = [
+            panel_ui.CallbackButton("🔄  New Link", _refresh),
+            panel_ui.CallbackButton(
+                "⏹  Stop Tunnel", _stop, style=discord.ButtonStyle.danger
+            ),
+        ]
+        if status.get("url"):
+            buttons.insert(
+                0, panel_ui.CallbackButton("🌐  Open Dashboard", url=str(status["url"]))
+            )
+        view = _web_view(bot_ref, lines, buttons=buttons)
+        return lines, view
+
+    def _web_view(bot_ref, lines, buttons=None):
+        if buttons is None:
+            buttons = [panel_ui.CallbackButton("🔄  New Link", None)]
+        return panel_ui.build_box_view(lines, buttons=buttons)
+
+    @bot.hybrid_command(
+        name="web",
+        description="Dashboard ka public pinggy link (owner-only)",
+    )
+    async def web_cmd(ctx: commands.Context) -> None:
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await ctx.defer()
+        if not await bot.is_user_authorized(ctx.author):
+            await _deny_access(ctx, "Owner-only command.")
+            return
+        lines, view = _web_card(bot)
+        if view is not None:
+            await ctx.send(view=view)
+            return
+        await ctx.send(
+            embed=panel_ui.build_fallback_embed(lines, title="🌐 Dashboard")
         )
 
     @bot.hybrid_command(
