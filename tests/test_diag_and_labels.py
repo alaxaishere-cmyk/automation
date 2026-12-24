@@ -142,5 +142,51 @@ class DiagLinesTests(unittest.TestCase):
             self.assertIn("vault me YesCaptcha key hai par settings me nahi", text)
 
 
+class EngineKeyStateTests(unittest.TestCase):
+    """Engine ki exhausted keys vault me reflect hon + active key pehle rahe."""
+
+    def _engine(self):
+        tmp = tempfile.TemporaryDirectory()
+        base = Path(tmp.name)
+        (base / "config").mkdir()
+        (base / "config" / "settings.json").write_text(
+            json.dumps({"security": {"captcha_solver": {"service": "yescaptcha"}}})
+        )
+        (base / ".nexcord_yescaptcha_pool.json").write_text(
+            json.dumps(
+                {
+                    "keys": [
+                        {"key": "dead-key", "balance": 0, "status": "ready"},
+                        {"key": "live-key", "balance": 2820, "status": "ready"},
+                    ]
+                }
+            )
+        )
+        (base / "config" / "yescaptcha_key_state.json").write_text(
+            json.dumps({"exhausted": ["dead-key"], "active": "live-key"})
+        )
+        return tmp, base
+
+    def test_engine_exhausted_keys_mark_vault(self):
+        tmp, base = self._engine()
+        with tmp:
+            changed = cp.sync_yescaptcha_state_from_engine(base)
+            self.assertTrue(changed)
+            entries = {e["key"]: e["status"] for e in cp.load_yescaptcha_entries(base)}
+            self.assertEqual(entries["dead-key"], "exhausted")
+            self.assertEqual(entries["live-key"], "ready")
+
+    def test_report_uses_engine_active_key_first(self):
+        tmp, base = self._engine()
+        with tmp:
+            report = cp.sync_yescaptcha_report(base)
+            self.assertFalse(report["errors"], report["errors"])
+            self.assertTrue(report["updated"] or report["verified"])
+            solver = cp.solver_settings(base)
+            self.assertEqual(solver["yescaptcha_api_key"], "live-key")
+            self.assertEqual(solver["yescaptcha_api_keys"][0], "live-key")
+            self.assertNotIn("dead-key", solver["yescaptcha_api_keys"])
+
+
 if __name__ == "__main__":
     unittest.main()

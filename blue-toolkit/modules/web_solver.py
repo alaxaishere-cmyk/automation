@@ -36,6 +36,7 @@ import webbrowser
 import sys
 import os
 import subprocess
+from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
 
@@ -312,6 +313,17 @@ class WebSolver:
                     return True
                 continue
 
+            if service_name == "yescaptcha":
+                if await self._auto_verify_yescaptcha(max(1, tries), page_url):
+                    return True
+                if not [
+                    entry for entry in self._yescaptcha_keys() if not entry["exhausted"]
+                ]:
+                    self.gate.mark_empty("yescaptcha")
+                    self._log("WARN", "Yescaptcha: saari keys khatam — next provider.")
+                self._log("WARN", "Yescaptcha could not solve - failing over.")
+                continue
+
             self._build_service(service_name)
 
             self._log("SYS", f"Auto-solve using {service_name.capitalize()}...")
@@ -556,6 +568,134 @@ class WebSolver:
             except Exception as exc:
                 self._log("DEBUG", f"gate loop: {exc}")
             await asyncio.sleep(300)
+
+    # ------------------------------------------------- yescaptcha multi-key ring
+    def _yescaptcha_state_path(self) -> Optional["Path"]:
+        base = getattr(self.bot, "base_dir", None)
+        if not base:
+            return None
+        return Path(base) / "config" / "yescaptcha_key_state.json"
+
+    def _load_yescaptcha_state(self) -> dict:
+        path = self._yescaptcha_state_path()
+        if path is None:
+            return {}
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        return doc if isinstance(doc, dict) else {}
+
+    def _save_yescaptcha_state(self, state_doc: dict) -> None:
+        path = self._yescaptcha_state_path()
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(state_doc, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+    def _yescaptcha_keys(self) -> list:
+        """settings ke ``yescaptcha_api_key`` + ``yescaptcha_api_keys`` → ordered keys.
+
+        Active key pehle, phir baaki; jo keys khatam ho chuki hain (persisted
+        state) wo list ke **end** me jaati hain — taaki rotate karte waqt dead
+        key par dobara paisa/time waste na ho.
+        """
+        cfg = self.solver_cfg or {}
+        primary = str(cfg.get("yescaptcha_api_key") or "").strip()
+        raw = cfg.get("yescaptcha_api_keys") or []
+        if not isinstance(raw, (list, tuple)):
+            raw = []
+        keys: list = []
+        for candidate in ([primary] if primary else []) + [
+            str(k).strip() for k in raw if str(k or "").strip()
+        ]:
+            if candidate and candidate not in keys:
+                keys.append(candidate)
+        exhausted = set(self._load_yescaptcha_state().get("exhausted") or [])
+        entries = [{"key": key, "exhausted": key in exhausted} for key in keys]
+        entries.sort(key=lambda entry: bool(entry["exhausted"]))
+        return entries
+
+    def _remember_yescaptcha_key(self, key: str) -> None:
+        """Working key ko settings me active karo aur exhausted list se hatao."""
+        state_doc = self._load_yescaptcha_state()
+        exhausted = {k for k in (state_doc.get("exhausted") or []) if k != key}
+        state_doc["exhausted"] = sorted(exhausted)
+        state_doc["active"] = key
+        state_doc["updated_at"] = time.time()
+        self._save_yescaptcha_state(state_doc)
+        base = getattr(self.bot, "base_dir", None)
+        if not base:
+            return
+        path = Path(base) / "config" / "settings.json"
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        try:
+            solver = doc.setdefault("security", {}).setdefault("captcha_solver", {})
+            if solver.get("yescaptcha_api_key") == key:
+                return
+            solver["yescaptcha_api_key"] = key
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(doc, indent=4, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+    async def _auto_verify_yescaptcha(self, tries: int, page_url=None) -> bool:
+        """Yescaptcha multi-key loop — key khatam ho to **usi challenge** par agli key.
+
+        Pehle sirf ek ``yescaptcha_api_key`` use hoti thi, isliye key out of
+        credits hote hi solve fail ho jata tha (jabki vault me aur keys thi).
+        Captchaly wala wahi pattern yahan bhi lagaya gaya hai.
+        """
+        entries = self._yescaptcha_keys()
+        if not entries:
+            self.last_solve_error = "no_key"
+            return False
+        state_doc = self._load_yescaptcha_state()
+        exhausted = set(state_doc.get("exhausted") or [])
+        usable = [entry for entry in entries if entry["key"] not in exhausted]
+        for entry in usable:
+            key = entry["key"]
+            self._build_service("yescaptcha")
+            self.service.api_key = key
+            self.service.site_key = self.site_key
+            self._log("SYS", f"Auto-solve using Yescaptcha ({mask_key(key)})...")
+            for attempt in range(1, max(1, tries) + 1):
+                ok = await self._attempt_solve("yescaptcha", attempt)
+                if ok:
+                    self._remember_yescaptcha_key(key)
+                    return True
+                err = self.last_solve_error or getattr(self.service, "last_error", None)
+                if err in ("insufficient", "invalid_key"):
+                    exhausted.add(key)
+                    state_doc["exhausted"] = sorted(exhausted)
+                    state_doc["updated_at"] = time.time()
+                    self._save_yescaptcha_state(state_doc)
+                    left = max(0, len(usable) - len(exhausted))
+                    self._log(
+                        "WARN",
+                        f"Yescaptcha key {mask_key(key)} "
+                        f"{'out of credits' if err == 'insufficient' else 'invalid'}"
+                        f" — switching to next key instantly ({left} usable left).",
+                    )
+                    break  # next key, no sleep
+                if attempt < tries:
+                    delay = 3 * attempt
+                    self._log(
+                        "SYS",
+                        f"Yescaptcha attempt {attempt} failed - retrying in {delay}s...",
+                    )
+                    await asyncio.sleep(delay)
+        self.last_solve_error = "keys_exhausted"
+        return False
 
     async def _captchaly_token(self, sitekey: str, page_url: str = "") -> Optional[str]:
         """hCaptcha token for ``sitekey`` using the pooled Captchaly keys."""

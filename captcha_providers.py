@@ -281,6 +281,42 @@ def sync_yescaptcha_to_settings(base_dir: Any) -> List[str]:
     return sync_yescaptcha_report(base_dir).get("updated") or []
 
 
+def engine_yescaptcha_state(base_dir: Any) -> Dict[str, Any]:
+    """Engine ka key-state (``config/yescaptcha_key_state.json``)."""
+    return _read_json(engine_dir(base_dir) / "config" / "yescaptcha_key_state.json")
+
+
+def sync_yescaptcha_state_from_engine(base_dir: Any) -> List[str]:
+    """Engine ne jo keys exhausted mark ki hain, vault me bhi mark karo.
+
+    Warna panel card "1 key · 2820 cr" dikhata rehta hai jabki engine us key
+    ko already dead maan chuka hota hai (aur agli key use kar raha hota hai).
+    """
+    state = engine_yescaptcha_state(base_dir)
+    exhausted = {str(k) for k in (state.get("exhausted") or []) if str(k or "").strip()}
+    active = str(state.get("active") or "").strip()
+    if not exhausted and not active:
+        return []
+    try:
+        entries = load_yescaptcha_entries(base_dir)
+    except Exception:
+        return []
+    changed: List[str] = []
+    for entry in entries:
+        key = entry.get("key") or ""
+        if key in exhausted and entry.get("status") != "exhausted":
+            entry["status"] = "exhausted"
+            entry["last_checked"] = time.time()
+            changed.append(mask(key))
+        elif key == active and entry.get("status") == "exhausted":
+            entry["status"] = "ready"
+            entry["last_checked"] = time.time()
+            changed.append(mask(key))
+    if changed:
+        save_yescaptcha_entries(base_dir, entries)
+    return changed
+
+
 def sync_yescaptcha_report(base_dir: Any) -> Dict[str, Any]:
     """Vault → settings sync, **asli wajah ke saath**.
 
@@ -298,6 +334,7 @@ def sync_yescaptcha_report(base_dir: Any) -> Dict[str, Any]:
         "keys": 0,
         "settings_files": [],
         "updated": [],
+        "verified": [],
         "errors": [],
         "service": "",
         "order": [],
@@ -313,15 +350,39 @@ def sync_yescaptcha_report(base_dir: Any) -> Dict[str, Any]:
         return report
 
     try:
+        try:
+            sync_yescaptcha_state_from_engine(base)
+            entries = load_yescaptcha_entries(base)
+        except Exception:
+            pass
         patch = solver_patch_for_entries(entries)
+        active = str(engine_yescaptcha_state(base).get("active") or "").strip()
+        keys = list(patch.get("yescaptcha_api_keys") or [])
+        if active and active in keys:
+            keys = [active] + [k for k in keys if k != active]
+        if keys:
+            patch["yescaptcha_api_keys"] = keys
+            patch["yescaptcha_api_key"] = keys[0]
         targets = settings_files(base) or [settings_path(base)]
         report["settings_files"] = [p.name for p in targets]
         for path in targets:
             try:
-                if update_solver_settings_for(path, dict(patch)):
-                    report["updated"].append(path.name)
+                changed = update_solver_settings_for(path, dict(patch))
             except Exception as exc:
                 report["errors"].append(f"{path.name}: {exc}")
+                continue
+            if changed:
+                report["updated"].append(path.name)
+                continue
+            # Naya kuch nahi likha, par file pehle se sahi hai? Wo failure nahi hai.
+            try:
+                solver = (_read_json(path).get("security") or {}).get("captcha_solver") or {}
+                if all(solver.get(k) == v for k, v in patch.items()):
+                    report["verified"].append(path.name)
+                else:
+                    report["errors"].append(f"{path.name}: patch apply nahi hua")
+            except Exception as exc:
+                report["errors"].append(f"{path.name}: verify {exc}")
         if patch.get("yescaptcha_api_key"):
             order = provider_order(base)
             if "yescaptcha" not in order:
