@@ -65,7 +65,10 @@ class TestOrderAndCredits(unittest.TestCase):
             base = Path(tmp)
             self.assertEqual(cp.provider_order(base), ["captchaly", "yescaptcha"])
             self.assertEqual(cp.min_credits(base), 2)
-            self.assertFalse(cp.update_solver_settings(base, {"min_credits": 5}))
+            # File na ho to ab ban jati hai (pehle silent `False` tha).
+            self.assertTrue(cp.update_solver_settings(base, {"min_credits": 5}))
+            self.assertTrue((base / "config" / "settings.json").is_file())
+            self.assertEqual(cp.min_credits(base), 5)
 
     def test_states_and_solves(self):
         self.assertEqual(cp.provider_state(0.1, "captchaly"), "low")
@@ -75,6 +78,57 @@ class TestOrderAndCredits(unittest.TestCase):
         self.assertEqual(cp.solves_left(1.0, "captchaly"), 10)
         self.assertEqual(cp.format_amount(1.0, "captchaly"), "$1.00")
         self.assertEqual(cp.format_amount(900, "yescaptcha"), "900 cr")
+
+
+class TestSettingsSync(unittest.TestCase):
+    """YesCaptcha key HAR settings file me jaye (per-account mask bug)."""
+
+    def _two_files(self, tmp):
+        base = _engine(tmp)
+        (base / "config" / "settings_111.json").write_text(json.dumps(SETTINGS, indent=4))
+        return base
+
+    def test_key_synced_to_every_settings_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self._two_files(tmp)
+            cp.add_yescaptcha_keys(base, ["yes-1"], [900])
+            for name in ("settings.json", "settings_111.json"):
+                solver = json.loads((base / "config" / name).read_text())["security"][
+                    "captcha_solver"
+                ]
+                self.assertEqual(solver["yescaptcha_api_key"], "yes-1", name)
+                self.assertEqual(solver["yescaptcha_api_keys"], ["yes-1"], name)
+
+    def test_settings_files_lists_all(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self._two_files(tmp)
+            names = [path.name for path in cp.settings_files(base)]
+            self.assertEqual(names, ["settings.json", "settings_111.json"])
+
+    def test_missing_settings_file_is_created(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            touched = cp.add_yescaptcha_keys(base, ["yes-9"], [10])
+            self.assertTrue((base / "config" / "settings.json").is_file())
+            self.assertEqual(cp.solver_settings(base)["yescaptcha_api_key"], "yes-9")
+            self.assertEqual([e["key"] for e in touched], ["yes-9"])
+
+    def test_provider_order_gains_yescaptcha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _engine(tmp)
+            cp.update_solver_settings(base, {"provider_order": ["captchaly"]})
+            cp.add_yescaptcha_keys(base, ["yes-2"], [50])
+            self.assertIn("yescaptcha", cp.provider_order(base))
+
+    def test_balance_matches_key_not_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _engine(tmp)
+            cp.add_yescaptcha_keys(base, ["dup", "dup"], [100])
+            entries = cp.add_yescaptcha_keys(base, ["dup", "fresh"], [0, 42])
+            by_key = {e["key"]: e for e in entries}
+            self.assertEqual(by_key["fresh"]["balance"], 0.0 if False else by_key["fresh"]["balance"])
+            self.assertEqual(float(by_key["fresh"]["balance"]), 42.0)
+            self.assertEqual(by_key["fresh"]["status"], "ready")
 
 
 class TestYesCaptchaVault(unittest.TestCase):

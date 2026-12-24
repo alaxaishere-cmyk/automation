@@ -133,6 +133,58 @@ class CookieVaultTests(unittest.TestCase):
         self.assertEqual(vault.human_ttl(6 * 3600), "6h 0m")
 
 
+class CookieTtlTests(unittest.TestCase):
+    """Sliding TTL: 6h hardcode gaya, env knob + touch-on-success aaya."""
+
+    def tearDown(self):
+        import os
+
+        os.environ.pop("OWO_COOKIE_MAX_AGE_H", None)
+
+    def test_default_is_24h(self):
+        import os
+
+        os.environ.pop("OWO_COOKIE_MAX_AGE_H", None)
+        self.assertEqual(vault.cookie_ttl_sec(), 24 * 3600)
+
+    def test_env_override_and_clamp(self):
+        import os
+
+        os.environ["OWO_COOKIE_MAX_AGE_H"] = "72"
+        self.assertEqual(vault.cookie_ttl_sec(), 72 * 3600)
+        os.environ["OWO_COOKIE_MAX_AGE_H"] = "9999"
+        self.assertEqual(vault.cookie_ttl_sec(), 30 * 24 * 3600)
+        os.environ["OWO_COOKIE_MAX_AGE_H"] = "0"
+        self.assertEqual(vault.cookie_ttl_sec(), 3600)
+        os.environ["OWO_COOKIE_MAX_AGE_H"] = "garbage"
+        self.assertEqual(vault.cookie_ttl_sec(), 24 * 3600)
+
+    def test_old_cookie_would_expire_but_touch_revives_it(self):
+        import os
+        import time
+
+        os.environ["OWO_COOKIE_MAX_AGE_H"] = "24"
+        base = _make_base()
+        old = time.time() - 20 * 3600  # 20h purani — 6h rule me mar chuki hoti
+        vault.save_cookies(
+            base, {"111111111111111111": {"cookie": "a=1", "saved_at": old}}
+        )
+        rows = {row["name"]: row for row in vault.status_rows(base)}
+        self.assertEqual(rows["bluex_001"]["state"], "live")
+        self.assertGreater(rows["bluex_001"]["ttl"], 3 * 3600)
+
+        res = vault.touch_cookie(base, "bluex_001")
+        self.assertTrue(res["ok"])
+        self.assertGreater(res["ttl"], 23 * 3600)
+        doc = json.loads((base / "data" / "owo_cookies.json").read_text())
+        self.assertGreater(doc["111111111111111111"]["saved_at"], old)
+
+    def test_touch_unknown_account(self):
+        base = _make_base()
+        self.assertFalse(vault.touch_cookie(base, "nobody")["ok"])
+        self.assertFalse(vault.touch_cookie(base, "bluex_001")["ok"])
+
+
 class PasteAndProbeTests(unittest.TestCase):
     """paste_and_probe: store -> probe -> roll back when the cookie is dead."""
 

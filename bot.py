@@ -110,6 +110,18 @@ CAPTCHA_DM_MAX_PER_BATCH = 6
 # ── Cookie expiry → Accept / Reject DM ──────────────────────────────────────
 # Guard/panel ke beech decision: data/owo_cookie_policy.json (owo_cookies.py).
 COOKIE_WATCH_SEC = 300          # har 5 min TTL check
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return int(str(os.getenv(name, "") or default).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+# Sliding TTL keep-alive: cookie ko har N minute probe karke zinda rakho
+# (0 = band). Isse cookie apni asli OwO validity tak chalti hai.
+COOKIE_KEEPALIVE_MIN = _int_env("COOKIE_KEEPALIVE_MIN", 60)
 COOKIE_PROMPT_TTL_SEC = 1800    # 30 min bache to DM
 COOKIE_PROMPT_RESEND_SEC = 3 * 3600  # ek hi cookie ke liye reminder gap
 COOKIE_PROMPT_MAX_PER_CYCLE = 3      # ek baar mei itne se zyada DM nahi
@@ -474,8 +486,35 @@ async def _process_bulk_accounts_submission(
     return build_accounts_status_embed(bot.accounts_mgr, headline_note="\n".join(notes))
 
 
+def looks_like_captchaly(key: str) -> bool:
+    """Captchaly keys ``CP_...`` hoti hain."""
+    return str(key or "").strip().upper().startswith("CP_")
+
+
+def key_section_hint(keys: Sequence[str], provider: str) -> str:
+    """Galat vault me key paste ho to saaf hint (chupchap discard band)."""
+    keys = [str(k or "").strip() for k in keys if str(k or "").strip()]
+    if not keys:
+        return ""
+    if provider == "captchaly":
+        wrong = [k for k in keys if not looks_like_captchaly(k)]
+        if wrong:
+            return (
+                f"⚠️ **{len(wrong)}** key(s) Captchaly format (`CP_...`) ki nahi lag rahi. "
+                "Agar wo YesCaptcha ki hai to **🔑 API Keys → YesCaptcha** me daalo."
+            )
+        return ""
+    wrong = [k for k in keys if looks_like_captchaly(k)]
+    if wrong:
+        return (
+            f"⚠️ **{len(wrong)}** key(s) `CP_...` hain — wo **Captchaly** vault ki hain, "
+            "yahan YesCaptcha vault me nahi lagengi."
+        )
+    return ""
+
+
 async def _process_bulk_keys_submission(
-    bot: "VPSControllerBot", raw_keys: Sequence[str]
+    bot: "VPSControllerBot", raw_keys: Sequence[str], extra_note: str = ""
 ) -> discord.Embed:
     if not raw_keys:
         return build_toast_embed(
@@ -507,6 +546,9 @@ async def _process_bulk_keys_submission(
         notes.append(
             f"🔑 Synced active key across **{res.updated_settings_files}** account config file(s)."
         )
+
+    if extra_note:
+        notes.append(extra_note)
 
     bot.schedule_auto_dm_backup()
     await bot.update_active_panel_once()
@@ -1032,6 +1074,69 @@ class PoolManageView(discord.ui.View):
         )
 
 
+class ApiKeyChooserView(discord.ui.View):
+    """🔑 API Keys → pehle **provider** chuno.
+
+    Pehle ye button seedha *Captchaly* modal kholta tha, isliye YesCaptcha ki
+    ``clientKey`` wahan paste hone par Captchaly API se verify hokar chupchap
+    discard ho jaati thi ("API daali par kaam nahi karta").
+    """
+
+    def __init__(self, bot: "VPSControllerBot") -> None:
+        super().__init__(timeout=300)
+        self.bot = bot
+
+    @discord.ui.button(
+        label="Captchaly keys (CP_...)",
+        style=discord.ButtonStyle.success,
+        custom_id="vps_apikeys:captchaly",
+        row=0,
+    )
+    async def captchaly_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.send_modal(CaptchalyKeyModal(self.bot))
+
+    @discord.ui.button(
+        label="YesCaptcha keys (clientKey)",
+        style=discord.ButtonStyle.primary,
+        custom_id="vps_apikeys:yescaptcha",
+        row=0,
+    )
+    async def yescaptcha_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self.bot.ensure_authorized(interaction):
+            return
+        await interaction.response.send_modal(YesCaptchaKeyModal(self.bot))
+
+
+def build_api_key_chooser_embed(bot: "VPSControllerBot") -> discord.Embed:
+    base = provider_engine_dir(bot)
+    try:
+        cap_keys = len(bot.captchaly.pool)
+    except Exception:
+        cap_keys = 0
+    try:
+        yes_keys = len(captcha_providers.load_yescaptcha_entries(base))
+    except Exception:
+        yes_keys = 0
+    order = captcha_providers.provider_order(base)
+    return build_toast_embed(
+        "🔑 API Keys — provider chuno",
+        "**Captchaly** keys `CP_...` se shuru hoti hain "
+        f"(vault me abhi **{cap_keys}**).\n"
+        "**YesCaptcha** keys `clientKey` hoti hain "
+        f"(vault me abhi **{yes_keys}**).\n\n"
+        f"Neeche sahi provider chuno — galat vault me daalne par key reject ho jati hai.\n"
+        f"🔀 Order: **{' → '.join(captcha_providers.display_name(n) for n in order)}**\n"
+        f"📁 Engine dir: `{base}`",
+        COLOR_ONLINE,
+    )
+
+
 class YesCaptchaKeyModal(discord.ui.Modal, title="YesCaptcha API Keys"):
     """YesCaptcha keys paste karo — balance turant verify hota hai."""
 
@@ -1067,8 +1172,34 @@ class YesCaptchaKeyModal(discord.ui.Modal, title="YesCaptcha API Keys"):
             balances.append(None if isinstance(result, BaseException) else result)
         entries = captcha_providers.add_yescaptcha_keys(base, keys, balances)
 
+        # Keys ko HAR settings file me likho (global + per-account), warna
+        # engine ka per-account file nayi key ko mask kar deta hai.
+        try:
+            files = captcha_providers.sync_yescaptcha_to_settings(base)
+        except Exception:
+            files = []
+
         good = sum(1 for value in balances if value and float(value) > 0)
         note = f"✅ Added **{len(keys)}** YesCaptcha key(s) · funded: **{good}**"
+        if files:
+            note += (
+                f"\n📝 Settings updated: **{len(files)}** file(s) "
+                f"(`{', '.join(files[:4])}{'…' if len(files) > 4 else ''}`) — "
+                "engine turant utha lega."
+            )
+            if self.bot.manager.is_running:
+                try:
+                    await self.bot.reload_running_node_for_new_key()
+                    note += " 🔄 Running node reloaded."
+                except Exception:
+                    pass
+        else:
+            note += "\n⚠️ settings files update nahi hue — `!diag` se engine dir check karo."
+        hint = key_section_hint(keys, "yescaptcha")
+        if hint:
+            note += f"\n{hint}"
+        order = captcha_providers.provider_order(base)
+        note += f"\n🔀 Provider order: **{' → '.join(captcha_providers.display_name(n) for n in order)}**"
         await self.bot.update_active_panel_once()
         await interaction.followup.send(
             embeds=build_provider_embeds(self.bot, note=note, yes_entries=entries),
@@ -1110,7 +1241,11 @@ class CaptchalyKeyModal(discord.ui.Modal, title="Captchaly Unlimited API Vault")
 
         await interaction.response.defer(ephemeral=True)
         parsed_keys = parse_bulk_keys(self.api_keys_input.value)
-        embed = await _process_bulk_keys_submission(self.bot, parsed_keys)
+        embed = await _process_bulk_keys_submission(
+            self.bot,
+            parsed_keys,
+            extra_note=key_section_hint(parsed_keys, "captchaly"),
+        )
 
         if self.panel_message is not None:
             await self.bot.edit_message_with_dashboard(self.panel_message)
@@ -1861,8 +1996,11 @@ class ControlPanelView(discord.ui.View):
         if not await self.bot.ensure_authorized(interaction):
             return
 
-        modal = CaptchalyKeyModal(self.bot, panel_message=interaction.message)
-        await interaction.response.send_modal(modal)
+        await interaction.response.send_message(
+            embed=build_api_key_chooser_embed(self.bot),
+            view=ApiKeyChooserView(self.bot),
+            ephemeral=True,
+        )
 
     @discord.ui.button(
         label="🍪  Cookie",
@@ -3338,6 +3476,7 @@ class VPSControllerBot(commands.Bot):
         self._vguard_task = asyncio.create_task(self._verify_guard_loop())
         self._target_task = asyncio.create_task(self._target_watchdog_loop())
         self._cookie_expiry_task = asyncio.create_task(self._cookie_expiry_loop())
+        self._cookie_keepalive_task = asyncio.create_task(self._cookie_keepalive_loop())
         self._restore_cookie_prompt_views()
 
     async def await_remote_result(
@@ -3377,6 +3516,55 @@ class VPSControllerBot(commands.Bot):
             except Exception as exc:
                 logger.debug("Cookie expiry watch failed: %s", exc)
             await asyncio.sleep(COOKIE_WATCH_SEC)
+
+    async def _cookie_keepalive_loop(self) -> None:
+        """Sliding TTL — cookie probe pass ho to ``saved_at`` aage badhao.
+
+        Cookie ki asli umar OwO ke haath me hai; hum sirf tab expire karte hain
+        jab OwO khud reject kare. ``COOKIE_KEEPALIVE_MIN=0`` se band.
+        """
+        if COOKIE_KEEPALIVE_MIN <= 0:
+            return
+        await asyncio.sleep(150)
+        while not self.is_closed():
+            try:
+                touched, dead = await asyncio.to_thread(self._cookie_keepalive_once)
+                if touched or dead:
+                    logger.info(
+                        "Cookie keep-alive: %d live (touched), %d dead.", touched, dead
+                    )
+            except Exception as exc:
+                logger.debug("Cookie keep-alive failed: %s", exc)
+            await asyncio.sleep(max(300, COOKIE_KEEPALIVE_MIN * 60))
+
+    def _cookie_keepalive_once(self) -> Tuple[int, int]:
+        """Har cookie ko ek read-only probe + touch (network thread me)."""
+        base = owo_cookie_dir(self)
+        doc = owo_cookies.load_cookies(base)
+        touched = dead = 0
+        now = time.time()
+        for uid, entry in list(doc.items()):
+            entry = entry if isinstance(entry, dict) else {}
+            cookie = str(entry.get("cookie") or "")
+            if not cookie:
+                continue
+            result = owo_cookies.probe_cookie(cookie)
+            if result.get("ok"):
+                entry = dict(entry)
+                entry["saved_at"] = now
+                entry["last_ok"] = now
+                entry["last_probe"] = {
+                    "at": now,
+                    "username": result.get("username") or "",
+                    "captcha_active": bool(result.get("captcha_active")),
+                }
+                doc[uid] = entry
+                touched += 1
+            else:
+                dead += 1
+        if touched:
+            owo_cookies.save_cookies(base, doc)
+        return touched, dead
 
     async def _check_cookie_expiry(self) -> int:
         """Prompt for every expiring account that still needs a decision."""
