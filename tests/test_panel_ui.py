@@ -23,7 +23,8 @@ class StockCardTests(unittest.TestCase):
         text = "\n".join(lines)
         self.assertIn("## 📦 NEXCORD STOCK", text)
         self.assertIn("125,000", text)
-        self.assertIn("**Accounts** — 2 (1 active)", text)
+        # "active" jhooth band — ab fresh/purane ka sach
+        self.assertIn("**Accounts** — 2 (1 fresh · 1 purane)", text)
 
     def test_rows_are_bulleted_with_names_and_amounts(self):
         text = "\n".join(panel_ui.stock_card_lines(ROWS, total=125000))
@@ -40,6 +41,24 @@ class StockCardTests(unittest.TestCase):
     def test_empty_state(self):
         text = "\n".join(panel_ui.stock_card_lines([], total=0))
         self.assertIn("Koi balance nahi mila", text)
+
+    def test_no_data_account_shows_dash_not_zero(self):
+        rows = [
+            {"uid": "1", "name": "killer1", "cash": 0, "has_data": True, "stale": False},
+            {"uid": "2", "name": "acc9", "cash": 0, "has_data": False, "stale": True},
+        ]
+        text = "\n".join(panel_ui.stock_card_lines(rows, total=0))
+        self.assertIn("» `acc9` — — *(no data)*", text)
+        self.assertIn("» `killer1` — **0**", text)
+
+    def test_hidden_old_and_data_note(self):
+        text = "\n".join(
+            panel_ui.stock_card_lines(
+                ROWS, total=125000, hidden_old=8, data_note="3h 12m purana"
+            )
+        )
+        self.assertIn("**Old** — 8 purane accounts hidden", text)
+        self.assertIn("data: 3h 12m purana", text)
 
 
 class WebCardTests(unittest.TestCase):
@@ -190,6 +209,32 @@ class TunnelStateTests(unittest.TestCase):
             web_tunnel.write_state(tmp, {"url": "https://a.pinggy.link", "pid": 5})
             self.assertEqual(web_tunnel.read_state(tmp)["pid"], 5)
             self.assertTrue(web_tunnel.state_path(tmp).is_file())
+
+
+class AccentBarTests(unittest.TestCase):
+    def test_default_is_off(self):
+        self.assertFalse(panel_ui.accent_bar_enabled())
+
+    def test_env_toggles(self):
+        import os
+
+        old = os.environ.get("CARD_ACCENT_BAR")
+        try:
+            for value, expected in (("1", True), ("true", True), ("0", False), ("off", False)):
+                os.environ["CARD_ACCENT_BAR"] = value
+                self.assertEqual(panel_ui.accent_bar_enabled(), expected, value)
+        finally:
+            if old is None:
+                os.environ.pop("CARD_ACCENT_BAR", None)
+            else:
+                os.environ["CARD_ACCENT_BAR"] = old
+
+    def test_box_view_works_without_accent(self):
+        view = panel_ui.build_box_view(panel_ui.stock_card_lines(ROWS, total=1))
+        if panel_ui.components_v2_available():
+            self.assertIsNotNone(view)
+        else:
+            self.assertIsNone(view)
 
 
 class BuildTests(unittest.TestCase):

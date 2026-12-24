@@ -133,6 +133,11 @@ WEB_TUNNEL_CMD = os.getenv("WEB_TUNNEL_CMD", "").strip()
 BULK_TIMEOUT_SEC = _int_env("BULK_TIMEOUT_SEC", 900)
 BULK_GAP_SEC = float(os.getenv("BULK_GAP_SEC", "6") or 6)
 ZOO_TIMEOUT_SEC = _int_env("ZOO_TIMEOUT_SEC", 600)
+# `!stock`: kitne ghante purana data stale mana jaye, aur stale hone par khud live fetch
+STOCK_STALE_HOURS = float(os.getenv("STOCK_STALE_HOURS", "6") or 6)
+STOCK_AUTO_LIVE = str(os.getenv("STOCK_AUTO_LIVE", "1")).strip().lower() not in (
+    "0", "false", "no", "off",
+)
 COOKIE_PROMPT_TTL_SEC = 1800    # 30 min bache to DM
 COOKIE_PROMPT_RESEND_SEC = 3 * 3600  # ek hi cookie ke liye reminder gap
 COOKIE_PROMPT_MAX_PER_CYCLE = 3      # ek baar mei itne se zyada DM nahi
@@ -4199,23 +4204,90 @@ def register_commands(bot: VPSControllerBot) -> None:
         else:
             await ctx.send(embed=embed)
 
-    async def _stock_rows(bot_ref: "VPSControllerBot"):
-        base = cowoncy_dir(bot_ref)
-        names = cowoncy_client.account_names(bot_ref.accounts_mgr.load_accounts())
-        return base, await asyncio.to_thread(cowoncy_client.read_balances, base, names)
+    def _stock_names(bot_ref: "VPSControllerBot") -> Dict[str, str]:
+        """``{uid: name}`` — sirf configured accounts (accounts.json)."""
+        try:
+            return cowoncy_client.account_names(bot_ref.accounts_mgr.load_accounts())
+        except Exception:
+            return {}
 
-    def _stock_card(rows, *, note: str = ""):
-        """`!stock` — boxed (Components V2) card, embed fallback ke saath."""
-        total = sum(int(row.get("cash") or 0) for row in rows)
-        lines = panel_ui.stock_card_lines(rows, total=total)
+    def _stock_rows_cached(base, names: Dict[str, str]):
+        """stats.json se rows — sirf configured accounts, asli staleness ke saath."""
+        return cowoncy_client.balance_rows(base, names, stale_hours=STOCK_STALE_HOURS)
+
+    def _data_note(rows, *, live: bool = False, took: Any = None) -> str:
+        if live:
+            return f"live · {took}s" if took else "live"
+        stamps = [float(row.get("updated") or 0) for row in rows if row.get("updated")]
+        if not stamps:
+            return "purana / no timestamp"
+        newest = max(stamps)
+        age_min = max(0, int((time.time() - newest) / 60))
+        if age_min < 1:
+            return "abhi"
+        if age_min < 60:
+            return f"{age_min} min purana"
+        return f"{age_min // 60}h {age_min % 60}m purana"
+
+    def _stock_card(rows, *, note: str = "", hidden_old: int = 0, data_note: str = ""):
+        """`!stock` — boxed card (sirf configured accounts, asli stale marks)."""
+        total = sum(int(row.get("cash") or 0) for row in rows if row.get("has_data") is not False)
+        lines = panel_ui.stock_card_lines(
+            rows, total=total, hidden_old=hidden_old, data_note=data_note
+        )
         if note:
             lines.insert(3, f"• {note}")
         return lines
 
+    def _fresh_rows(bot_ref, result):
+        """Engine ke live ``cash`` jawab → configured accounts ke rows."""
+        names_map = _stock_names(bot_ref)
+        by_uid = {}
+        for row in result.get("accounts") or []:
+            uid = str(row.get("uid") or "")
+            by_uid[uid] = row
+        rows = []
+        for uid, name in names_map.items():
+            row = by_uid.get(uid)
+            if row is None:
+                rows.append(
+                    {
+                        "uid": uid,
+                        "name": name,
+                        "cash": 0,
+                        "has_data": False,
+                        "updated": 0.0,
+                        "stale": True,
+                    }
+                )
+                continue
+            rows.append(
+                {
+                    "uid": uid,
+                    "name": name or row.get("name") or uid,
+                    "cash": int(row.get("cash") or 0),
+                    "has_data": True,
+                    "updated": time.time(),
+                    "stale": bool(row.get("stale")),
+                }
+            )
+        # engine ke extra accounts (agar accounts.json me nahi) — chhod do
+        rows.sort(key=lambda item: (item.get("has_data", False), item["cash"]), reverse=True)
+        return rows
+
     async def _send_stock_card(
-        bot_ref, ctx, rows, *, note: str = "", ephemeral: bool = False
+        bot_ref,
+        ctx,
+        rows,
+        *,
+        note: str = "",
+        hidden_old: int = 0,
+        data_note: str = "",
+        ephemeral: bool = False,
     ) -> None:
-        lines = _stock_card(rows, note=note)
+        lines = _stock_card(
+            rows, note=note, hidden_old=hidden_old, data_note=data_note
+        )
 
         async def _live(interaction: discord.Interaction) -> None:
             await interaction.response.defer(ephemeral=True)
@@ -4230,24 +4302,14 @@ def register_commands(bot: VPSControllerBot) -> None:
                     ephemeral=True,
                 )
                 return
-            names_map = cowoncy_client.account_names(bot_ref.accounts_mgr.load_accounts())
-            fresh = []
-            for row in result.get("accounts") or []:
-                uid = str(row.get("uid") or "")
-                fresh.append(
-                    {
-                        "uid": uid,
-                        "name": names_map.get(uid) or row.get("name") or uid,
-                        "cash": int(row.get("cash") or 0),
-                        "stale": bool(row.get("stale")),
-                    }
-                )
-            fresh.sort(key=lambda item: item["cash"], reverse=True)
+            fresh = _fresh_rows(bot_ref, result)
             await _send_stock_card(
                 bot_ref,
                 interaction.followup,
                 fresh,
-                note=f"live read · {result.get('took', '?')}s",
+                note=f"✅ live read · {result.get('took', '?')}s",
+                hidden_old=hidden_old,
+                data_note="live",
                 ephemeral=True,
             )
 
@@ -4266,6 +4328,33 @@ def register_commands(bot: VPSControllerBot) -> None:
             ephemeral=ephemeral,
         )
 
+    def _clean_stale_stats(bot_ref) -> Tuple[int, int, str]:
+        """stats.json se purane accounts hatao (backup ke saath).
+
+        Returns ``(removed, kept, backup_path)``.
+        """
+        base = cowoncy_dir(bot_ref)
+        path = cowoncy_client.stats_path(base)
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return 0, 0, ""
+        if not isinstance(raw, dict):
+            return 0, 0, ""
+        names = _stock_names(bot_ref)
+        keep = {str(uid): entry for uid, entry in raw.items() if str(uid) in names}
+        removed = len(raw) - len(keep)
+        if removed <= 0:
+            return 0, len(keep), ""
+        backup = path.with_name(f"stats.json.bak-{int(time.time())}")
+        try:
+            backup.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+            path.write_text(json.dumps(keep, indent=2), encoding="utf-8")
+        except Exception as exc:
+            logger.warning("stats clean fail: %s", exc)
+            return 0, len(keep), ""
+        return removed, len(keep), backup.name
+
     async def _fetch_live_stock(bot_ref: "VPSControllerBot"):
         base = cowoncy_dir(bot_ref)
         rid = await asyncio.to_thread(
@@ -4279,20 +4368,52 @@ def register_commands(bot: VPSControllerBot) -> None:
         description="OwO cowoncy — saare accounts ka total (panel)",
     )
     @app_commands.describe(
-        live="True = har account se 'owo cash' bhejke fresh balance (~15s)"
+        live="True = har account se 'owo cash' bhejke fresh balance (~15s)",
+        clean="True = stats.json se purane (configured nahi) accounts hata de",
     )
-    async def stock_cmd(ctx: commands.Context, live: bool = False) -> None:
+    async def stock_cmd(
+        ctx: commands.Context, live: bool = False, clean: bool = False
+    ) -> None:
         if ctx.interaction and not ctx.interaction.response.is_done():
             await ctx.defer()
         if not await bot.is_user_authorized(ctx.author):
             await _deny_access(ctx, "Sirf admin/owner hi `!stock` chala sakta hai.")
             return
 
-        base, rows = await _stock_rows(bot)
-        if not live:
+        base = cowoncy_dir(bot)
+        names = _stock_names(bot)
+        hidden = await asyncio.to_thread(cowoncy_client.hidden_records, base, names)
+
+        if clean:
+            removed, kept, backup = await asyncio.to_thread(_clean_stale_stats, bot)
+            note = (
+                f"🧹 {removed} purane accounts hata diye ({kept} bache)"
+                f" · backup `{backup}`"
+                if removed
+                else "🧹 Kuch hatane ko nahi mila (sab configured hain)."
+            )
+            await ctx.send(embed=build_toast_embed("Stock Clean", note, COLOR_STANDBY))
+            hidden = 0
+
+        rows = await asyncio.to_thread(_stock_rows_cached, base, names)
+        stale_all = (not rows) or all(row.get("stale") for row in rows)
+        auto_live = bool(STOCK_AUTO_LIVE and stale_all and not live)
+        if auto_live:
+            await ctx.send(
+                embed=build_toast_embed(
+                    "🔄 Fresh balance le raha hoon",
+                    f"Cache purana hai — har account se `owo cash` (max {STOCK_TIMEOUT_SEC}s).",
+                    COLOR_STANDBY,
+                )
+            )
+
+        if not (live or auto_live):
             await _send_stock_card(
-                bot, ctx, rows,
-                note="Tip: 🔄 **Refresh (live)** = har account se `owo cash`.",
+                bot,
+                ctx,
+                rows,
+                hidden_old=hidden,
+                data_note=_data_note(rows),
             )
             return
 
@@ -4307,21 +4428,15 @@ def register_commands(bot: VPSControllerBot) -> None:
                 )
             )
             return
-        names = cowoncy_client.account_names(bot.accounts_mgr.load_accounts())
-        fresh = []
-        for row in result.get("accounts") or []:
-            uid = str(row.get("uid") or "")
-            fresh.append(
-                {
-                    "uid": uid,
-                    "name": names.get(uid) or row.get("name") or uid,
-                    "cash": int(row.get("cash") or 0),
-                    "stale": bool(row.get("stale")),
-                }
-            )
-        fresh.sort(key=lambda item: item["cash"], reverse=True)
+
+        fresh = _fresh_rows(bot, result)
         await _send_stock_card(
-            bot, ctx, fresh, note=f"live read · {result.get('took', '?')}s"
+            bot,
+            ctx,
+            fresh,
+            note=f"✅ live read · {result.get('took', '?')}s",
+            hidden_old=hidden,
+            data_note="live",
         )
 
     @bot.hybrid_command(
@@ -4383,7 +4498,11 @@ def register_commands(bot: VPSControllerBot) -> None:
             )
             return
 
-        base, rows = await _stock_rows(bot)
+        base = cowoncy_dir(bot)
+        rows = await asyncio.to_thread(
+            _stock_rows_cached, base, _stock_names(bot)
+        )
+        rows = [row for row in rows if row.get("has_data") is not False]
         plan = cowoncy_client.plan_give(
             rows,
             amount,

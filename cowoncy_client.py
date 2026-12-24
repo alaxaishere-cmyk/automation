@@ -18,7 +18,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 STATS_FILENAME = "stats.json"
 REMOTE_DIRNAME = ("data", "remote")
@@ -50,30 +50,108 @@ def _read_json(path: Path) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------- balances
-def read_balances(base_dir: Any, names: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
-    """Fast (last-known) balances from the engine's ``data/stats.json``."""
+# `data/stats.json` me last-known cash per account hota hai. Uska
+# `last_cash_update` purana ho sakta hai — us par bharosa karna `!stock` ko
+# jhootha bana deta tha ("13 active" jabki data mahino purana).
+STALE_HOURS = 6.0
+
+
+def stats_uids(base_dir: Any) -> Set[str]:
+    """``stats.json`` me jinke records hain (purane accounts bhi)."""
+    return {str(uid) for uid in _read_json(stats_path(base_dir))}
+
+
+def read_balances(
+    base_dir: Any,
+    names: Optional[Dict[str, str]] = None,
+    *,
+    only_uids: Optional[Set[str]] = None,
+    stale_hours: float = STALE_HOURS,
+    now: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Last-known balances + sach me stale hai ya nahi.
+
+    ``only_uids`` diya to sirf wahi accounts (panel ke configured accounts),
+    warna purane/foreign records bhi aa jate hain — jo `!stock` ko galat
+    total dikhate the.
+    """
     names = names or {}
+    now = time.time() if now is None else float(now)
+    limit_sec = max(0.0, float(stale_hours)) * 3600.0
     doc = _read_json(stats_path(base_dir))
     rows: List[Dict[str, Any]] = []
     for uid, entry in doc.items():
         if not isinstance(entry, dict):
             continue
+        uid = str(uid)
+        if only_uids is not None and uid not in only_uids:
+            continue
         cash = entry.get("current_cash")
+        has_data = cash is not None
         if cash is None:
             cash = entry.get("cash")
+            has_data = cash is not None
         try:
             value = max(0, int(cash or 0))
         except (TypeError, ValueError):
             value = 0
+        try:
+            updated = float(entry.get("last_cash_update") or 0.0)
+        except (TypeError, ValueError):
+            updated = 0.0
+        stale = (updated <= 0) or (limit_sec and (now - updated) > limit_sec)
         rows.append(
             {
-                "uid": str(uid),
-                "name": str(names.get(str(uid)) or entry.get("username") or uid),
+                "uid": uid,
+                "name": str(names.get(uid) or entry.get("username") or uid),
                 "cash": value,
+                "has_data": bool(has_data),
+                "updated": updated,
+                "stale": bool(stale),
             }
         )
     rows.sort(key=lambda row: row["cash"], reverse=True)
     return rows
+
+
+def balance_rows(
+    base_dir: Any,
+    names: Optional[Dict[str, str]] = None,
+    *,
+    stale_hours: float = STALE_HOURS,
+    now: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Configured accounts ke rows — jinka stats nahi unke liye ``— (no data)``."""
+    names = names or {}
+    found = {
+        row["uid"]: row
+        for row in read_balances(
+            base_dir, names, only_uids=set(names) or None, stale_hours=stale_hours, now=now
+        )
+    }
+    rows: List[Dict[str, Any]] = []
+    for uid, name in names.items():
+        row = found.get(uid)
+        if row is None:
+            row = {
+                "uid": uid,
+                "name": name,
+                "cash": 0,
+                "has_data": False,
+                "updated": 0.0,
+                "stale": True,
+            }
+        rows.append(row)
+    rows.sort(key=lambda row: (row.get("has_data", False), row["cash"]), reverse=True)
+    return rows
+
+
+def hidden_records(base_dir: Any, names: Optional[Dict[str, str]] = None) -> int:
+    """``stats.json`` me pade purane accounts (configured list se bahar)."""
+    known = set(names or {})
+    if not known:
+        return 0
+    return len(stats_uids(base_dir) - known)
 
 
 def total(rows: Sequence[Dict[str, Any]]) -> int:

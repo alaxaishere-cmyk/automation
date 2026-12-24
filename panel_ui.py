@@ -13,6 +13,7 @@ Design rules (jaisa user ne choose kiya):
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
@@ -30,6 +31,13 @@ LIGHT_PALETTE = {
     "muted": 0x6B7280,
     "border": 0xE3E7EE,
 }
+
+# Baju wali rangeen line (container accent). User ne plain box maanga tha —
+# default OFF. Wapas chahiye to CARD_ACCENT_BAR=1 karo.
+def accent_bar_enabled() -> bool:
+    raw = str(os.getenv("CARD_ACCENT_BAR", "0")).strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
+
 
 STATE_DOT = {
     "ok": "🟢",
@@ -53,27 +61,41 @@ def stock_card_lines(
     *,
     total: int = 0,
     limit: int = 20,
+    hidden_old: int = 0,
+    data_note: str = "",
     now: Optional[float] = None,
 ) -> List[str]:
-    """`!stock` ke box ke andar ki lines (pure — testable)."""
-    active = sum(1 for row in rows if not row.get("stale"))
+    """`!stock` ke box ke andar ki lines (pure — testable).
+
+    ``hidden_old`` = stats.json me pade purane accounts (jo ab configured nahi),
+    ``data_note`` = "live" ya "3h purana" jaisa source hint.
+    """
+    fresh = sum(1 for row in rows if not row.get("stale") and row.get("has_data", True))
     lines = [
         "## 📦 NEXCORD STOCK",
         f"• **Total** — {total:,} cowoncy",
-        f"• **Accounts** — {len(rows)} ({active} active)",
+        f"• **Accounts** — {len(rows)} ({fresh} fresh · {len(rows) - fresh} purane)",
     ]
+    if hidden_old:
+        lines.append(f"• **Old** — {hidden_old} purane accounts hidden (configured nahi)")
     if not rows:
         lines.append("• Koi balance nahi mila — 🔄 Refresh (live) dabao.")
     else:
         lines.extend(["", "─────────────────────────────"])
         for row in rows[:limit]:
             name = str(row.get("name") or row.get("uid") or "?")
+            if row.get("has_data") is False:
+                lines.append(f"» `{name}` — — *(no data)*")
+                continue
             cash = int(row.get("cash") or 0)
             mark = " ⚠️" if row.get("stale") else ""
             lines.append(f"» `{name}` — **{cash:,}**{mark}")
         if len(rows) > limit:
             lines.append(f"… +{len(rows) - limit} more")
-    lines.extend(["", "-# refresh (live) = har account se `owo cash`"])
+    footer = "-# refresh (live) = har account se `owo cash`"
+    if data_note:
+        footer += f" · data: {data_note}"
+    lines.extend(["", footer])
     return lines
 
 
@@ -147,15 +169,22 @@ def _clean(lines: Sequence[str]) -> str:
 def build_box_view(
     title_lines: Sequence[str],
     *,
-    accent: int = ACCENT_BLUE,
+    accent: Optional[int] = None,
     buttons: Optional[Sequence[discord.ui.Item]] = None,
     timeout: Optional[float] = None,
 ) -> Optional["discord.ui.LayoutView"]:
-    """Components V2 container; agar version support nahi karta to ``None``."""
+    """Components V2 container; agar version support nahi karta to ``None``.
+
+    ``accent`` sirf tab lagta hai jab ``CARD_ACCENT_BAR=1`` ho — warna box
+    bilkul plain rehta hai (koi left line nahi).
+    """
     if not components_v2_available():
         return None
     view = discord.ui.LayoutView(timeout=timeout)
-    container = discord.ui.Container(accent_colour=discord.Colour(accent))
+    if accent is not None and accent_bar_enabled():
+        container = discord.ui.Container(accent_colour=discord.Colour(accent))
+    else:
+        container = discord.ui.Container()
     container.add_item(discord.ui.TextDisplay(_clean(title_lines)))
     if buttons:
         container.add_item(discord.ui.ActionRow(*buttons))
