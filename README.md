@@ -153,6 +153,12 @@ Buttons: **➕ Add Unlimited Keys** (Captchaly) · **🔄 Refresh Balances** · 
 - `/diag` (ya `!diag`) batata hai: engine dir + `config/` hai ya nahi, settings files count, `.env` me token lines (duplicate flag), owners, strict mode, active solver + order + `min_credits`, YesCaptcha key settings me SET/EMPTY, Captchaly keys/$balance/floor, engine running.
 - Read-only — kuch likhta nahi. Pehle kai messages me "`!diag` se check karo" likha tha jabki wo command exist hi nahi karta tha; ab hai.
 
+### 🔑 Multi-key rotation (dono providers)
+- **Captchaly**: keys pool (`config/captchaly_keys.json`) — key khatam → **usi challenge** par agli key, saari khatam to provider failover.
+- **YesCaptcha**: `yescaptcha_api_key` + `yescaptcha_api_keys` list par loop (`web_solver._auto_verify_yescaptcha`) — `insufficient`/`invalid_key` par key **exhausted** mark hoti hai (`config/yescaptcha_key_state.json`), agli key turant try hoti hai, jeetne wali key `settings.json` me active likh di jaati hai.
+- Panel vault bhi engine ki exhausted list absorb karta hai, isliye card/`!diag` me dead keys "exhausted" dikhti hain.
+- Provider-level pause/switch abhi bhi `min_credits` floor + `provider_order` se chalta hai.
+
 ### 🔀 Auto provider switch
 - Jab panel me naya **YesCaptcha** key add hota hai aur Captchaly ka balance floor (`0.10 × min_credits`) se neeche hai, panel khud `service` = `yescaptcha` set kar deta hai (global + per-account settings), taaki engine khaali provider par captcha fail na karta rahe.
 - Settings sync ab **asli error** dikhata hai (`sync_yescaptcha_report`): engine dir, `config/` state aur per-file error — pehle exception chupchap nigal li jati thi aur bas "settings file update nahi hui" aata tha.

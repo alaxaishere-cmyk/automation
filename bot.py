@@ -1175,7 +1175,9 @@ class YesCaptchaKeyModal(discord.ui.Modal, title="YesCaptcha API Keys"):
         # Keys ko HAR settings file me likho (global + per-account), warna
         # engine ka per-account file nayi key ko mask kar deta hai.
         report = captcha_providers.sync_yescaptcha_report(base)
-        files = report.get("updated") or []
+        files = list(report.get("updated") or [])
+        if not files and report.get("verified"):
+            files = list(report["verified"])
 
         good = sum(1 for value in balances if value and float(value) > 0)
         note = f"✅ Added **{len(keys)}** YesCaptcha key(s) · funded: **{good}**"
