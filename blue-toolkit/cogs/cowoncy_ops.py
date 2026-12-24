@@ -24,12 +24,15 @@ from discord.ext import commands
 
 try:
     from modules.cowoncy_ops import (
+        bulk_command,
+        normalize_bulk_kind,
         component_dump,
         describe_components,
         find_confirm_button,
         find_confirm_button_v2,
         format_amount,
         is_give_prompt,
+        parse_bulk_reply,
         parse_cash,
         parse_give,
         v2_prompt_text,
@@ -48,6 +51,15 @@ except Exception:  # pragma: no cover - path safety
         return ""
 
     def parse_cash(text: str):  # type: ignore
+        return None
+
+    def parse_bulk_reply(text: str, kind: str):  # type: ignore
+        return {"count": None, "cowoncy": None, "empty": False, "matched": False}
+
+    def bulk_command(kind: str):  # type: ignore
+        return None
+
+    def normalize_bulk_kind(kind: str):  # type: ignore
         return None
 
     def parse_give(text: str):  # type: ignore
@@ -76,6 +88,13 @@ GIVE_DEBUG_WINDOW = 120.0    # give ke aas-paas OwO payloads dump karo (debug)
 GIVE_REPLY_WAIT = 15.0       # give ke baad OwO ke success reply ka max wait
 GIVE_POLL_SEC = 0.6          # reply poll interval
 CASH_REFRESH_WAIT = 8.0      # give ke baad "owo cash" reply ka max wait
+BULK_WAIT_SEC = 14.0         # ek account ke OwO reply ka max wait
+BULK_GAP_SEC = 6.0           # accounts ke beech gap (rate-limit safe)
+BULK_MIN_GAP = 3.0
+BULK_MAX_GAP = 30.0
+BULK_REPLY_POLL_SEC = 0.8
+# Panel/log par dikhne wala marker — bulk (`!sell all` / `!lb all` / `!wc all`).
+BULK_ENGINE = "bulk-1"
 GIVE_TERMINAL_STATES = ("ok", "insufficient", "refused", "no_user", "owo_error")
 # OwO ka "there was an error sending cowoncy! Please try again later" — OwO
 # khud retry karne bolta hai, isliye ek safe retry (balance na kate hone par).
@@ -245,6 +264,14 @@ def _client_for(uid: str) -> Optional[Any]:
     return None
 
 
+def _clamp(value: Any, low: float, high: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = low
+    return max(low, min(high, number))
+
+
 def _cash_of(uid: str) -> Optional[int]:
     try:
         entry = state.account_stats.get(str(uid)) or {}
@@ -267,7 +294,7 @@ class CowoncyOps(commands.Cog):
             self.task = asyncio.create_task(self._poll_loop())
         self._log(
             f"[REMOTE] cowoncy ops ready (confirm engine {CONFIRM_ENGINE}, "
-            f"report {REPORT_ENGINE}, join {JOIN_ENGINE}, give {GIVE_ENGINE})"
+            f"report {REPORT_ENGINE}, join {JOIN_ENGINE}, give {GIVE_ENGINE}, bulk {BULK_ENGINE})"
         )
 
     # ------------------------------------------------------------- poll loop
@@ -316,7 +343,97 @@ class CowoncyOps(commands.Cog):
             return await self._action_give(request)
         if action == "info":
             return await self._action_info(request)
+        if action == "bulk":
+            return await self._action_bulk(request)
         return {"ok": False, "error": f"unknown action '{action}'"}
+
+    # ----------------------------------------------------------------- bulk
+    async def _action_bulk(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """Har account par ek OwO command: ``owo sell all`` / ``lootbox all`` / ``crate all``.
+
+        Panel ke ``!sell all`` / ``!lb all`` / ``!wc all`` yahi action use karte hain.
+        Accounts sequentially chalte hain (gap ke saath) taaki OwO rate-limit na lage.
+        """
+        kind = str(request.get("what") or "").strip()
+        canonical = normalize_bulk_kind(kind)
+        command = bulk_command(kind) if canonical else None
+        if not canonical or not command:
+            return {"ok": False, "error": f"unknown bulk kind '{kind}'"}
+
+        wanted = {str(uid) for uid in (request.get("uids") or [])}
+        targets = [
+            bot for bot in _clients()
+            if not wanted or str(bot.user.id) in wanted
+        ]
+        if not targets:
+            return {"ok": False, "error": "koi account ready nahi hai (engine me account add karo)"}
+
+        gap = _clamp(request.get("gap_sec", BULK_GAP_SEC), BULK_MIN_GAP, BULK_MAX_GAP)
+        wait = _clamp(request.get("wait_sec", BULK_WAIT_SEC), 5.0, 40.0)
+
+        started = time.time()
+        rows: List[Dict[str, Any]] = []
+        for index, bot in enumerate(targets):
+            uid = str(bot.user.id)
+            name = str(getattr(bot, "username", "") or uid)
+            channel = getattr(bot, "channel_id", None)
+            if not channel:
+                rows.append({"uid": uid, "name": name, "error": "channel set nahi hai"})
+                continue
+
+            since = time.time()
+            try:
+                await bot.send_message(command, target_channel_id=channel)
+            except Exception as exc:
+                rows.append({"uid": uid, "name": name, "error": f"send fail: {exc}"})
+                continue
+
+            reply, matched = await self._wait_bulk_reply(uid, since, canonical, wait)
+            row: Dict[str, Any] = {"uid": uid, "name": name, "cmd": command}
+            if reply is None:
+                row["error"] = "reply nahi aaya"
+            else:
+                row.update(parse_bulk_reply(reply, canonical))
+                row["matched"] = bool(matched)
+                row["reply"] = reply[:280]
+                if not matched:
+                    row["error"] = "reply samajh nahi aaya"
+            rows.append(row)
+            self._log(
+                f"[REMOTE] bulk {canonical} · {name}: "
+                f"{row.get('count')} / {row.get('error') or 'ok'}"
+            )
+
+            if index < len(targets) - 1:
+                await asyncio.sleep(gap)
+
+        return {
+            "ok": True,
+            "what": canonical,
+            "cmd": command,
+            "accounts": rows,
+            "took": round(time.time() - started, 1),
+            "engine": BULK_ENGINE,
+        }
+
+    async def _wait_bulk_reply(
+        self, uid: str, since: float, kind: str, wait_sec: float
+    ):
+        """Is account ka pehla *samajh aane wala* reply; warna latest text.
+
+        Returns ``(text, matched)`` — text ``None`` = koi reply hi nahi aaya.
+        """
+        deadline = time.time() + max(5.0, float(wait_sec))
+        fallback: Optional[str] = None
+        while time.time() < deadline:
+            texts = _owo_texts(uid, since)
+            for text in reversed(texts):
+                if parse_bulk_reply(text, kind).get("matched"):
+                    return text, True
+            if texts and fallback is None:
+                fallback = texts[-1]
+            await asyncio.sleep(BULK_REPLY_POLL_SEC)
+        return fallback, False
 
     # ----------------------------------------------------------------- info
     async def _action_info(self, request: Dict[str, Any]) -> Dict[str, Any]:

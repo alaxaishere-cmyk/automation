@@ -55,6 +55,7 @@ from verify_guard_feed import (
     normalise_event,
 )
 import cowoncy_client
+import bulk_ops
 import panel_ui
 import web_tunnel
 import captcha_providers
@@ -127,6 +128,9 @@ COOKIE_KEEPALIVE_MIN = _int_env("COOKIE_KEEPALIVE_MIN", 60)
 WEB_PORT = _int_env("WEB_PORT", 8000)
 WEB_URL_TTL_MIN = _int_env("WEB_URL_TTL_MIN", 55)
 WEB_TUNNEL_CMD = os.getenv("WEB_TUNNEL_CMD", "").strip()
+# Bulk OwO actions (`!sell all` / `!lb all` / `!wc all`)
+BULK_TIMEOUT_SEC = _int_env("BULK_TIMEOUT_SEC", 900)
+BULK_GAP_SEC = float(os.getenv("BULK_GAP_SEC", "6") or 6)
 COOKIE_PROMPT_TTL_SEC = 1800    # 30 min bache to DM
 COOKIE_PROMPT_RESEND_SEC = 3 * 3600  # ek hi cookie ke liye reminder gap
 COOKIE_PROMPT_MAX_PER_CYCLE = 3      # ek baar mei itne se zyada DM nahi
@@ -4840,6 +4844,175 @@ def register_commands(bot: VPSControllerBot) -> None:
         await ctx.send(
             embed=build_toast_embed("🩺 Node Diagnostics", body[:3900], COLOR_STANDBY)
         )
+
+    # ------------------------------------------------------- bulk OwO actions
+    def _bulk_names(bot_ref) -> List[str]:
+        """Accounts ke display names (confirm card me dikhane ke liye)."""
+        try:
+            names = cowoncy_client.account_names(bot_ref.accounts_mgr.load_accounts())
+        except Exception:
+            names = {}
+        labels = [str(name) for name in names.values() if str(name).strip()]
+        return labels or ["(saare accounts)"]
+
+    async def _bulk_card_send(bot_ref, ctx, kind: str, *, ephemeral: bool = True):
+        """Confirm card bhejo: ✅ Confirm / ❌ Cancel — tabhi OwO chalta hai."""
+        base = cowoncy_dir(bot_ref)
+        labels = _bulk_names(bot_ref)
+        info = bulk_ops.kind_info(kind)
+        lines = bulk_ops.confirm_lines(kind, labels, gap_sec=BULK_GAP_SEC)
+        accent = bulk_ops.accent_of(kind)
+
+        async def _cancel(interaction: discord.Interaction) -> None:
+            done = bulk_ops.cancelled_lines(kind)
+            view = panel_ui.build_box_view(done, accent=accent)
+            if view is not None:
+                await interaction.response.edit_message(view=view)
+            else:
+                await interaction.response.edit_message(
+                    embed=panel_ui.build_fallback_embed(
+                        done, accent=accent, title=f"{info['emoji']} {info['title']}"
+                    ),
+                    view=None,
+                )
+
+        async def _confirm(interaction: discord.Interaction) -> None:
+            await interaction.response.defer()
+            running = bulk_ops.running_lines(kind, len(labels), gap_sec=BULK_GAP_SEC)
+            run_view = panel_ui.build_box_view(running, accent=accent)
+            try:
+                if run_view is not None:
+                    await interaction.message.edit(view=run_view)
+                else:
+                    await interaction.message.edit(
+                        embed=panel_ui.build_fallback_embed(
+                            running, accent=accent, title=f"{info['emoji']} {info['title']}"
+                        ),
+                        view=None,
+                    )
+            except Exception:
+                pass
+
+            payload = bulk_ops.request_payload(kind, gap_sec=BULK_GAP_SEC)
+            payload["requested_by"] = str(getattr(interaction.user, "id", "") or "")
+            try:
+                rid = await asyncio.to_thread(
+                    cowoncy_client.submit_request, base, payload
+                )
+                result = await bot_ref.await_remote_result(base, rid, BULK_TIMEOUT_SEC)
+            except Exception as exc:  # pragma: no cover - defensive
+                result = None
+                logger.warning("bulk request fail: %s", exc)
+
+            if not result:
+                final = bulk_ops.failure_lines(
+                    kind,
+                    "queue me hai par engine ne reply nahi diya "
+                    "(engine band hai ya busy) — `!stock` se check karo",
+                )
+            elif not result.get("ok"):
+                final = bulk_ops.failure_lines(kind, str(result.get("error") or "unknown"))
+            else:
+                final = bulk_ops.result_lines(
+                    kind,
+                    result.get("accounts") or [],
+                    took=result.get("took"),
+                    engine=str(result.get("engine") or ""),
+                )
+
+            final_view = panel_ui.build_box_view(final, accent=accent)
+            try:
+                if final_view is not None:
+                    await interaction.message.edit(view=final_view)
+                else:
+                    await interaction.message.edit(
+                        embed=panel_ui.build_fallback_embed(
+                            final, accent=accent, title=f"{info['emoji']} {info['title']}"
+                        ),
+                        view=None,
+                    )
+            except Exception:
+                try:
+                    await interaction.followup.send(
+                        embed=panel_ui.build_fallback_embed(
+                            final, accent=accent, title=f"{info['emoji']} {info['title']}"
+                        ),
+                        ephemeral=True,
+                    )
+                except Exception:
+                    pass
+
+        buttons = [
+            panel_ui.CallbackButton("✅  Confirm", _confirm),
+            panel_ui.CallbackButton(
+                "❌  Cancel", _cancel, style=discord.ButtonStyle.secondary
+            ),
+        ]
+        view = panel_ui.build_box_view(lines, accent=accent, buttons=buttons)
+        if view is not None:
+            await ctx.send(view=view, ephemeral=ephemeral)
+            return
+
+        # Components V2 nahi hai (discord.py < 2.6) — embed + normal view.
+        plain = discord.ui.View(timeout=600)
+        for button in buttons:
+            plain.add_item(
+                panel_ui.CallbackButton(
+                    button.label, button._handler, style=button.style
+                )
+            )
+        await ctx.send(
+            embed=panel_ui.build_fallback_embed(
+                lines, accent=accent, title=f"{info['emoji']} {info['title']}"
+            ),
+            view=plain,
+            ephemeral=ephemeral,
+        )
+
+    async def _bulk_command(bot_ref, ctx, kind: str, arg: str = "all") -> None:
+        """Common flow for `!sell all` / `!lb all` / `!wc all`."""
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await ctx.defer()
+        if not await bot_ref.is_user_authorized(ctx.author):
+            await _deny_access(ctx, "Sirf admin/owner hi bulk OwO commands chala sakta hai.")
+            return
+        word = str(arg or "all").strip().lower()
+        if word not in ("all", "a", "everything", "sab"):
+            info = bulk_ops.kind_info(kind)
+            await ctx.send(
+                embed=build_toast_embed(
+                    f"{info['emoji']} {info['title']}",
+                    f"Sirf `all` support hai — `{info['owo']}` chalta hai.\n"
+                    f"Example: `!{info['key'] if info['key'] != 'lootbox' else 'lb'} all`",
+                    COLOR_STANDBY,
+                )
+            )
+            return
+        await _bulk_card_send(bot_ref, ctx, kind)
+
+    @bot.hybrid_command(
+        name="sell",
+        description="Saare accounts ke animals sell (owo sell all) — confirm ke saath",
+    )
+    @app_commands.describe(all="all = har account par `owo sell all`")
+    async def sell_cmd(ctx: commands.Context, all: str = "all") -> None:
+        await _bulk_command(bot, ctx, "sell", all)
+
+    @bot.hybrid_command(
+        name="lb",
+        description="Saare accounts ke lootboxes open (owo lootbox all) — confirm ke saath",
+    )
+    @app_commands.describe(all="all = har account par `owo lootbox all`")
+    async def lb_cmd(ctx: commands.Context, all: str = "all") -> None:
+        await _bulk_command(bot, ctx, "lootbox", all)
+
+    @bot.hybrid_command(
+        name="wc",
+        description="Saare accounts ke weapon crates open (owo crate all) — confirm ke saath",
+    )
+    @app_commands.describe(all="all = har account par `owo crate all`")
+    async def wc_cmd(ctx: commands.Context, all: str = "all") -> None:
+        await _bulk_command(bot, ctx, "crate", all)
 
     def _web_view(bot_ref, lines, buttons=None):
         return panel_ui.build_box_view(lines, buttons=buttons)
