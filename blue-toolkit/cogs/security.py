@@ -226,6 +226,36 @@ class Security(commands.Cog):
                     return url
         return None
 
+    # ── solve latch ────────────────────────────────────────────────
+    # Purana bug: `_solving_captcha` fail hone par reset nahi hota tha, to
+    # ek fail ke baad har naya captcha "already being solved" keh kar skip ho
+    # jata tha. Ab claim time-bound hai aur har attempt ke baad release hota hai.
+    LATCH_TIMEOUT = 180.0
+
+    def _claim_solve(self, kind: str = "captcha") -> bool:
+        """True = solve karo; False = duplicate ya stale latch chhod do."""
+        if getattr(self.bot, "_solving_captcha", False):
+            since = float(getattr(self.bot, "_solving_since", 0.0) or 0.0)
+            if since and (time.time() - since) < self.LATCH_TIMEOUT:
+                self.bot.log(
+                    "SECURITY",
+                    f"[GUARD] Captcha already being solved – skipping duplicate {kind} task.",
+                )
+                return False
+            self.bot.log(
+                "WARN",
+                f"[GUARD] Purana solve latch stale tha ({(time.time() - since):.0f}s) "
+                f"– naya attempt shuru.",
+            )
+        self.bot._solving_captcha = True
+        self.bot._solving_since = time.time()
+        return True
+
+    def _release_solve(self) -> None:
+        """Attempt khatam — success ho ya fail, latch hamesha khula chhodo."""
+        self.bot._solving_captcha = False
+        self.bot._solving_since = 0.0
+
     @commands.Cog.listener()
     async def on_message(self, message):
         if not self.enabled: return
@@ -233,7 +263,7 @@ class Security(commands.Cog):
             if (discord.utils.utcnow() - message.created_at).total_seconds() > 30: return
             if "i have verified that you are human" in message.content.lower():
                 self.bot.web_solver.mark_verification_done(str(self.bot.user.id))
-                self.bot._solving_captcha = False
+                self._release_solve()
                 try:
                     from dashboard.app import clear_captcha_challenge
                     clear_captcha_challenge(str(self.bot.user.id))
@@ -305,10 +335,8 @@ class Security(commands.Cog):
                 except Exception as e:
                     self.bot.log("ERROR", f"Failed to register captcha for dashboard: {e}")
 
-                if getattr(self.bot, '_solving_captcha', False):
-                    self.bot.log("SECURITY", "[GUARD] Captcha already being solved – skipping duplicate DM captcha task.")
+                if not self._claim_solve("DM captcha"):
                     return
-                self.bot._solving_captcha = True
 
                 autosolved = False
                 has_key = bool(
@@ -322,12 +350,14 @@ class Security(commands.Cog):
                     self.bot.log("SYS", f"Attempting {service_name} auto-solve for DM...")
                     autosolved = await self.bot.web_solver.auto_verify()
                     if autosolved:
-                        self.bot._solving_captcha = False
+                        self._release_solve()
                         self.bot.log("SUCCESS", f"{service_name} solved successfully (DM)!")
                         self._show_desktop_notification(f"{service_name} solved successfully!")
                     else:
-                        self.bot.log("ERROR", f"{service_name} auto-solve failed (DM)!")
-                        self._show_desktop_notification(f"{service_name} failed! Solve manually.")
+                        self._release_solve()
+                        reason = str(getattr(self.bot.web_solver, "last_solve_error", "") or "unknown")
+                        self.bot.log("ERROR", f"{service_name} auto-solve failed (DM) — reason: {reason}")
+                        self._show_desktop_notification(f"{service_name} failed ({reason})! Solve manually.")
 
                 if not autosolved:
                     self._send_webhook("DM CAPTCHA", f"Solve link in DM: {captcha_url}")
@@ -422,10 +452,8 @@ class Security(commands.Cog):
                     except Exception as e:
                         self.bot.log("ERROR", f"Failed to register captcha for dashboard: {e}")
 
-                    if getattr(self.bot, '_solving_captcha', False):
-                        self.bot.log("SECURITY", "[GUARD] Captcha already being solved – skipping duplicate warning captcha task.")
+                    if not self._claim_solve("warning captcha"):
                         return
-                    self.bot._solving_captcha = True
 
                     autosolved = False
                     has_key = bool(
@@ -439,12 +467,14 @@ class Security(commands.Cog):
                         self.bot.log("SYS", f"Attempting {service_name} auto-solve...")
                         autosolved = await self.bot.web_solver.auto_verify()
                         if autosolved:
-                            self.bot._solving_captcha = False
+                            self._release_solve()
                             self.bot.log("SUCCESS", f"{service_name} solved successfully!")
                             self._show_desktop_notification(f"{service_name} solved successfully!")
                         else:
-                            self.bot.log("ERROR", f"{service_name} auto-solve failed!")
-                            self._show_desktop_notification(f"{service_name} failed! Solve manually.")
+                            self._release_solve()
+                            reason = str(getattr(self.bot.web_solver, "last_solve_error", "") or "unknown")
+                            self.bot.log("ERROR", f"{service_name} auto-solve failed! (reason: {reason})")
+                            self._show_desktop_notification(f"{service_name} failed ({reason})! Solve manually.")
 
                     if not autosolved:
                         solve_link = captcha_url or "https://owobot.com/captcha"
@@ -520,10 +550,8 @@ class Security(commands.Cog):
             except Exception as e:
                 self.bot.log("ERROR", f"Failed to register captcha for dashboard: {e}")
 
-            if getattr(self.bot, '_solving_captcha', False):
-                self.bot.log("SECURITY", "[GUARD] Captcha already being solved – skipping duplicate channel captcha task.")
+            if not self._claim_solve("channel captcha"):
                 return
-            self.bot._solving_captcha = True
 
             autosolved = False
             has_key = bool(
@@ -537,12 +565,14 @@ class Security(commands.Cog):
                 self.bot.log("SYS", f"Attempting {service_name} auto-solve...")
                 autosolved = await self.bot.web_solver.auto_verify()
                 if autosolved:
-                    self.bot._solving_captcha = False
+                    self._release_solve()
                     self.bot.log("SUCCESS", f"{service_name} solved successfully!")
                     self._show_desktop_notification(f"{service_name} solved successfully!")
                 else:
-                    self.bot.log("ERROR", f"{service_name} auto-solve failed!")
-                    self._show_desktop_notification(f"{service_name} failed! Solve manually.")
+                    self._release_solve()
+                    reason = str(getattr(self.bot.web_solver, "last_solve_error", "") or "unknown")
+                    self.bot.log("ERROR", f"{service_name} auto-solve failed! (reason: {reason})")
+                    self._show_desktop_notification(f"{service_name} failed ({reason})! Solve manually.")
 
             if not autosolved:
                 solve_link = captcha_url or "https://owobot.com/captcha"

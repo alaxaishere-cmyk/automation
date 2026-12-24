@@ -229,6 +229,28 @@ class TestMisc(unittest.TestCase):
         self.assertIn("⚠️", text)
         self.assertIn("1,500", text)
 
+    def test_report_limit_state_honest(self):
+        """OwO daily give limit — card bole limit, 'confirm nahi hua' nahi."""
+        text = cc.give_report_lines(
+            {
+                "target": TARGET,
+                "moved_total": 0,
+                "results": [
+                    {
+                        "name": "killer1",
+                        "state": "limit",
+                        "amount": 77_157,
+                        "planned": 77_157,
+                        "limit": 106_000,
+                        "detail": "Daily give limit — aaj sirf 106,000 bhej sakte the",
+                    }
+                ],
+            }
+        )
+        self.assertIn("⏳", text)
+        self.assertIn("give limit", text.lower())
+        self.assertNotIn("Confirm click nahi hua", text)
+
     def test_report_shows_confirm_state(self):
         text = cc.give_report_lines(
             {

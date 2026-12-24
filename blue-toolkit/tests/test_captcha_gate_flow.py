@@ -21,6 +21,11 @@ if BASE_DIR not in sys.path:
 from modules.web_solver import WebSolver  # noqa: E402
 
 
+from modules.captcha_gate import SOLVE_COST
+
+CH_COST = SOLVE_COST["captchaly"]
+
+
 class FakeBot:
     def __init__(self, base: Path, solver_cfg=None):
         self.base_dir = str(base)
@@ -124,7 +129,7 @@ class TestGateRefresh(unittest.IsolatedAsyncioTestCase):
     async def test_low_credit_switches_to_second_provider(self):
         with tempfile.TemporaryDirectory() as tmp:
             solver, _ = make_solver(tmp)
-            solver.gate.note("captchaly", 0.1)      # 1 solve → low
+            solver.gate.note("captchaly", CH_COST)    # 1 solve → low
             solver.gate.note("yescaptcha", 600)     # plenty
             self.assertEqual(solver.gate.state_of("captchaly"), "low")
             self.assertEqual(solver.gate.pick("captchaly"), "yescaptcha")

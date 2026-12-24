@@ -859,6 +859,7 @@ def give_report_lines(summary: Dict[str, Any]) -> str:
         "owo_error": "💥",
         "no_user": "🚷",
         "refused": "🚫",
+        "limit": "⏳",
         "unknown": "❓",
     }
     for row in results:
@@ -872,6 +873,7 @@ def give_report_lines(summary: Dict[str, Any]) -> str:
             "unconfirmed",
             "owo_error",
             "no_user",
+            "limit",
         ):
             _failed += 1
         bits = []
@@ -896,6 +898,12 @@ def give_report_lines(summary: Dict[str, Any]) -> str:
         lines.append(
             "\n🖐 **OwO ka Confirm click nahi hua — cowoncy transfer NAHI hua.** "
             "Channel me OwO ka prompt khula ho to manually ✅ Confirm dabao."
+        )
+    if any(str(row.get("state")) == "limit" for row in results):
+        lines.append(
+            "\n⏳ **OwO ki daily give limit lag gayi — transfer NAHI hua.** "
+            "OwO: \"you can only send N more cowoncy today\". Bot ne N amount se "
+            "ek retry kiya; phir bhi bacha to kal bhejo (limit roz reset hoti hai)."
         )
     if any(str(row.get("state")) == "owo_error" for row in results):
         lines.append(

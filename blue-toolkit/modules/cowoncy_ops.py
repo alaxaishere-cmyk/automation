@@ -80,6 +80,22 @@ GIVE_OWO_ERROR_PATTERNS = (
     "try again later",
 )
 
+# OwO ki daily give/receive limit (source: cowoncyUtils.js — canGive):
+#   send limit    = 50,000 + level*14,000 + floor(level/10)*5,000,000
+#   receive limit = ceil(send_limit * (floor(level/10)/2 + 1))
+# OwO in cases me bhi error deta hai, aur "N more" = aaj kitna baaki hai:
+#   ", you can only send **N** more cowoncy today!"
+#   ", you already hit your daily cowoncy give limit of: **N**"
+#   ", **user** can only receive **N** more cowoncy today!"
+#   ", **user** cannot receive any more cowoncy today."
+GIVE_LIMIT_PATTERNS = (
+    "can only send",
+    "can only receive",
+    "already hit your daily cowoncy give limit",
+    "cannot receive any more cowoncy",
+)
+GIVE_LIMIT_AMOUNT = re.compile(r"can only (?:send|receive) \**([\d,]+)\**", re.I)
+
 GIVE_DISABLED_PATTERNS = (
     "owo give is disabled",
     "gifts are disabled",
@@ -122,6 +138,13 @@ def parse_give(text: str) -> Dict[str, Any]:
     body = str(text or "").lower()
     if not body:
         return {"state": "unknown", "amount": None}
+    if any(needle in body for needle in GIVE_LIMIT_PATTERNS):
+        # Transfer NAHI hua — sirf aaj ki limit khatam/ kam hai. "N more" =
+        # itna hi aaj bhej sakte hain, isliye amount me wahi number dete hain.
+        match = GIVE_LIMIT_AMOUNT.search(str(text or ""))
+        allowed = parse_number(match.group(1)) if match else None
+        kind = "receive" if "receive" in body else "send"
+        return {"state": "limit", "amount": allowed, "kind": kind}
     if any(needle in body for needle in GIVE_NO_USER_PATTERNS):
         return {"state": "no_user", "amount": None}
     if any(needle in body for needle in INSUFFICIENT_PATTERNS):

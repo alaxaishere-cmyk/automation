@@ -97,6 +97,10 @@ def save_account_stats():
             serializable_stats[uid] = {
                 'last_reset_date': st.get('last_reset_date'),
                 'captchas_solved': st.get('captchas_solved', 0),
+                # Aaj ka count bhi save karo — warna restart par 0 ho jata tha
+                # aur "aaj kitne solve hue" kabhi pata nahi chalta tha.
+                'captchas_solved_today': st.get('captchas_solved_today', 0),
+                'captcha_success_count': st.get('captcha_success_count', 0),
                 'bans_detected': st.get('bans_detected', 0),
                 'warnings_detected': st.get('warnings_detected', 0),
                 'hunt_count': st.get('hunt_count', 0),
