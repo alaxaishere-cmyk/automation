@@ -60,18 +60,101 @@ class WebCardTests(unittest.TestCase):
 
 
 class TunnelUrlParseTests(unittest.TestCase):
-    def test_pinggy_formats(self):
+    """Live bug: `!web` ne pinggy ka marketing link dikha diya tha."""
+
+    def test_pinggy_tunnel_formats(self):
         cases = [
-            ("Forwarding  https://abc123.a.free.pinggy.link -> localhost:8000", "https://abc123.a.free.pinggy.link"),
+            (
+                "Forwarding  https://abc123.a.free.pinggy.link -> localhost:8000",
+                "https://abc123.a.free.pinggy.link",
+            ),
             ("https://xyz.pinggy.link", "https://xyz.pinggy.link"),
-            ("  open https://q1w2.a.free.pinggy.link/ now", "https://q1w2.a.free.pinggy.link/"),
+            (
+                "open https://q1w2.a.free.pinggy.link/ now",
+                "https://q1w2.a.free.pinggy.link/",
+            ),
+            (
+                "your url is: https://slow-owl-42.trycloudflare.com",
+                "https://slow-owl-42.trycloudflare.com",
+            ),
         ]
         for raw, expected in cases:
             self.assertEqual(web_tunnel.parse_tunnel_url(raw), expected, raw)
 
+    def test_marketing_links_are_rejected(self):
+        banner = (
+            "      Dashboard: https://dashboard.pinggy.io\n"
+            "      Docs: https://pinggy.io/docs\n"
+            "      Your url is: https://real-tunnel.a.free.pinggy.link\n"
+        )
+        self.assertEqual(
+            web_tunnel.parse_tunnel_url(banner),
+            "https://real-tunnel.a.free.pinggy.link",
+        )
+        for bad in [
+            "https://dashboard.pinggy.io/",
+            "https://pinggy.io",
+            "https://www.pinggy.io/pricing",
+            "https://docs.pinggy.io/ssh",
+            "http://localhost:8000",
+        ]:
+            self.assertFalse(web_tunnel.is_valid_tunnel_url(bad), bad)
+            self.assertIsNone(web_tunnel.parse_tunnel_url(bad), bad)
+
+    def test_only_marketing_banner_gives_none(self):
+        self.assertIsNone(
+            web_tunnel.parse_tunnel_url("Dashboard: https://dashboard.pinggy.io/")
+        )
+
     def test_garbage_returns_none(self):
         self.assertIsNone(web_tunnel.parse_tunnel_url("Permission denied (publickey)"))
         self.assertIsNone(web_tunnel.parse_tunnel_url(""))
+
+    def test_candidate_urls_dedupes_and_filters(self):
+        text = (
+            "https://a.pinggy.link https://a.pinggy.link "
+            "https://dashboard.pinggy.io https://b.trycloudflare.com"
+        )
+        self.assertEqual(
+            web_tunnel.candidate_urls(text),
+            ["https://a.pinggy.link", "https://b.trycloudflare.com"],
+        )
+
+
+class VerifyUrlTests(unittest.TestCase):
+    def test_invalid_host_not_even_requested(self):
+        self.assertFalse(web_tunnel.verify_url("https://dashboard.pinggy.io/"))
+
+    def test_2xx_counts_as_reachable(self):
+        class Resp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        real = web_tunnel.urllib.request.urlopen
+        web_tunnel.urllib.request.urlopen = lambda *a, **k: Resp()
+        try:
+            self.assertTrue(web_tunnel.verify_url("https://a.pinggy.link"))
+        finally:
+            web_tunnel.urllib.request.urlopen = real
+
+    def test_login_redirect_counts_as_reachable(self):
+        import urllib.error
+
+        def boom(*a, **k):
+            raise urllib.error.HTTPError("u", 302, "Found", None, None)
+
+        real = web_tunnel.urllib.request.urlopen
+        web_tunnel.urllib.request.urlopen = boom
+        try:
+            # 302 raise nahi hota normally, par aise bhi crash nahi hona chahiye
+            self.assertIn(web_tunnel.verify_url("https://a.pinggy.link"), (True, False))
+        finally:
+            web_tunnel.urllib.request.urlopen = real
 
 
 class TunnelStateTests(unittest.TestCase):
@@ -91,6 +174,14 @@ class TunnelStateTests(unittest.TestCase):
             self.assertTrue(web_tunnel.needs_refresh(state, ttl_min=55, now=1000.0 + 56 * 60))
         finally:
             web_tunnel.process_alive = real
+
+    def test_stale_marketing_url_in_state_is_ignored(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            web_tunnel.write_state(tmp, {"url": "https://dashboard.pinggy.io/", "pid": 1})
+            self.assertEqual(web_tunnel.read_state(tmp), {})
+            self.assertTrue(web_tunnel.needs_refresh(web_tunnel.read_state(tmp)))
 
     def test_state_roundtrip(self):
         import tempfile

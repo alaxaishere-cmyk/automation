@@ -4841,29 +4841,48 @@ def register_commands(bot: VPSControllerBot) -> None:
             embed=build_toast_embed("🩺 Node Diagnostics", body[:3900], COLOR_STANDBY)
         )
 
-    def _web_card(bot_ref: "VPSControllerBot"):
-        """`!web` ke liye (lines, view) — tunnel state se."""
+    def _web_view(bot_ref, lines, buttons=None):
+        return panel_ui.build_box_view(lines, buttons=buttons)
+
+    async def _web_send(bot_ref, ctx, *, ephemeral: bool = False):
+        """`!web` card bhejo (tunnel state fresh padh kar)."""
         tunnel = web_tunnel.WebTunnel(
             provider_engine_dir(bot_ref), port=WEB_PORT, cmd=WEB_TUNNEL_CMD
         )
         status = tunnel.status(ttl_min=WEB_URL_TTL_MIN)
         lines = panel_ui.web_card_lines(status, port=WEB_PORT, ttl_min=WEB_URL_TTL_MIN)
+        view = _web_view(
+            bot_ref, lines, buttons=_web_buttons(bot_ref, tunnel, status, ephemeral)
+        )
+        if view is not None:
+            await ctx.send(view=view, ephemeral=ephemeral)
+            return
+        await ctx.send(
+            embed=panel_ui.build_fallback_embed(lines, title="🌐 Dashboard"),
+            ephemeral=ephemeral,
+        )
+
+    def _web_buttons(bot_ref, tunnel, status, ephemeral: bool = False):
+        """Open (agar URL hai) + New Link + Stop — har card par same."""
 
         async def _refresh(interaction: discord.Interaction) -> None:
             await interaction.response.defer(ephemeral=True)
             result = await asyncio.to_thread(tunnel.start)
+            fresh = tunnel.status(ttl_min=WEB_URL_TTL_MIN)
+            new_lines = panel_ui.web_card_lines(
+                fresh, port=WEB_PORT, ttl_min=WEB_URL_TTL_MIN
+            )
             note = (
                 "✅ naya link ban gaya"
                 if result.get("ok")
                 else f"⚠️ {result.get('error')}"
             )
-            new_lines = panel_ui.web_card_lines(
-                tunnel.state(), port=WEB_PORT, ttl_min=WEB_URL_TTL_MIN
-            )
             new_lines.extend(["", f"-# {note}"])
-            new_view = _web_view(bot_ref, new_lines)
-            if new_view is not None:
-                await interaction.followup.send(view=new_view, ephemeral=True)
+            view = _web_view(
+                bot_ref, new_lines, buttons=_web_buttons(bot_ref, tunnel, fresh, True)
+            )
+            if view is not None:
+                await interaction.followup.send(view=view, ephemeral=True)
             else:
                 await interaction.followup.send(
                     embed=panel_ui.build_fallback_embed(
@@ -4879,9 +4898,11 @@ def register_commands(bot: VPSControllerBot) -> None:
                 {}, port=WEB_PORT, ttl_min=WEB_URL_TTL_MIN
             )
             new_lines.extend(["", "-# tunnel band kar diya"])
-            new_view = _web_view(bot_ref, new_lines)
-            if new_view is not None:
-                await interaction.followup.send(view=new_view, ephemeral=True)
+            view = _web_view(
+                bot_ref, new_lines, buttons=_web_buttons(bot_ref, tunnel, {}, True)
+            )
+            if view is not None:
+                await interaction.followup.send(view=view, ephemeral=True)
             else:
                 await interaction.followup.send(
                     embed=panel_ui.build_fallback_embed(
@@ -4890,23 +4911,17 @@ def register_commands(bot: VPSControllerBot) -> None:
                     ephemeral=True,
                 )
 
-        buttons = [
-            panel_ui.CallbackButton("🔄  New Link", _refresh),
+        buttons = []
+        url = str(status.get("url") or "")
+        if url:
+            buttons.append(panel_ui.CallbackButton("🌐  Open Dashboard", url=url))
+        buttons.append(panel_ui.CallbackButton("🔄  New Link", _refresh))
+        buttons.append(
             panel_ui.CallbackButton(
                 "⏹  Stop Tunnel", _stop, style=discord.ButtonStyle.danger
-            ),
-        ]
-        if status.get("url"):
-            buttons.insert(
-                0, panel_ui.CallbackButton("🌐  Open Dashboard", url=str(status["url"]))
             )
-        view = _web_view(bot_ref, lines, buttons=buttons)
-        return lines, view
-
-    def _web_view(bot_ref, lines, buttons=None):
-        if buttons is None:
-            buttons = [panel_ui.CallbackButton("🔄  New Link", None)]
-        return panel_ui.build_box_view(lines, buttons=buttons)
+        )
+        return buttons
 
     @bot.hybrid_command(
         name="web",
@@ -4918,13 +4933,7 @@ def register_commands(bot: VPSControllerBot) -> None:
         if not await bot.is_user_authorized(ctx.author):
             await _deny_access(ctx, "Owner-only command.")
             return
-        lines, view = _web_card(bot)
-        if view is not None:
-            await ctx.send(view=view)
-            return
-        await ctx.send(
-            embed=panel_ui.build_fallback_embed(lines, title="🌐 Dashboard")
-        )
+        await _web_send(bot, ctx)
 
     @bot.hybrid_command(
         name="uptime",
