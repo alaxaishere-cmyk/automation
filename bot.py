@@ -55,6 +55,7 @@ from verify_guard_feed import (
     normalise_event,
 )
 import cowoncy_client
+import animal_prices
 import bulk_ops
 import panel_ui
 import web_tunnel
@@ -131,6 +132,7 @@ WEB_TUNNEL_CMD = os.getenv("WEB_TUNNEL_CMD", "").strip()
 # Bulk OwO actions (`!sell all` / `!lb all` / `!wc all`)
 BULK_TIMEOUT_SEC = _int_env("BULK_TIMEOUT_SEC", 900)
 BULK_GAP_SEC = float(os.getenv("BULK_GAP_SEC", "6") or 6)
+ZOO_TIMEOUT_SEC = _int_env("ZOO_TIMEOUT_SEC", 600)
 COOKIE_PROMPT_TTL_SEC = 1800    # 30 min bache to DM
 COOKIE_PROMPT_RESEND_SEC = 3 * 3600  # ek hi cookie ke liye reminder gap
 COOKIE_PROMPT_MAX_PER_CYCLE = 3      # ek baar mei itne se zyada DM nahi
@@ -4847,7 +4849,7 @@ def register_commands(bot: VPSControllerBot) -> None:
 
     # ------------------------------------------------------- bulk OwO actions
     def _bulk_names(bot_ref) -> List[str]:
-        """Accounts ke display names (confirm card me dikhane ke liye)."""
+        """Accounts ke display names (cards me dikhane ke liye)."""
         try:
             names = cowoncy_client.account_names(bot_ref.accounts_mgr.load_accounts())
         except Exception:
@@ -4855,60 +4857,171 @@ def register_commands(bot: VPSControllerBot) -> None:
         labels = [str(name) for name in names.values() if str(name).strip()]
         return labels or ["(saare accounts)"]
 
-    async def _bulk_card_send(bot_ref, ctx, kind: str, *, ephemeral: bool = True):
-        """Confirm card bhejo: ✅ Confirm / ❌ Cancel — tabhi OwO chalta hai."""
+    def _box_view(lines, accent, buttons=None):
+        return panel_ui.build_box_view(lines, accent=accent, buttons=buttons)
+
+    def _plain_view(buttons):
+        """Components V2 na ho to normal View (handlers same rehte hain)."""
+        view = discord.ui.View(timeout=900)
+        for button in buttons or []:
+            view.add_item(
+                panel_ui.CallbackButton(
+                    button.label, getattr(button, "_handler", None), style=button.style
+                )
+            )
+        return view
+
+    async def _send_box(ctx, lines, *, accent, title, buttons=None, ephemeral=True):
+        view = _box_view(lines, accent, buttons)
+        if view is not None:
+            return await ctx.send(view=view, ephemeral=ephemeral)
+        return await ctx.send(
+            embed=panel_ui.build_fallback_embed(lines, accent=accent, title=title),
+            view=_plain_view(buttons),
+            ephemeral=ephemeral,
+        )
+
+    async def _edit_box(message, lines, *, accent, title, buttons=None):
+        if message is None:
+            return
+        view = _box_view(lines, accent, buttons)
+        try:
+            if view is not None:
+                await message.edit(view=view)
+            else:
+                await message.edit(
+                    embed=panel_ui.build_fallback_embed(lines, accent=accent, title=title),
+                    view=_plain_view(buttons),
+                )
+        except Exception as exc:
+            logger.debug("bulk card edit fail: %s", exc)
+
+    async def _bulk_request(bot_ref, base, payload, timeout: float):
+        try:
+            rid = await asyncio.to_thread(cowoncy_client.submit_request, base, payload)
+            return await bot_ref.await_remote_result(base, rid, timeout)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("bulk request fail: %s", exc)
+            return None
+
+    async def _sell_preview_send(bot_ref, ctx, *, ephemeral: bool = True) -> None:
+        """`!sell all` — pehle `owo zoo` se estimate, phir confirm par asli sell."""
+        base = cowoncy_dir(bot_ref)
+        labels = _bulk_names(bot_ref)
+        info = bulk_ops.kind_info("sell")
+        accent = bulk_ops.accent_of("sell")
+        title = f"{info['emoji']} {info['title']}"
+
+        status = await _send_box(
+            ctx,
+            bulk_ops.zoo_running_lines(len(labels)),
+            accent=accent,
+            title=title,
+            ephemeral=ephemeral,
+        )
+
+        zoo = await _bulk_request(bot_ref, base, {"action": "zoo"}, ZOO_TIMEOUT_SEC)
+        if not zoo:
+            await _edit_box(
+                status,
+                bulk_ops.failure_lines(
+                    "sell", "zoo request ka jawab nahi aaya (engine band hai?)"
+                ),
+                accent=accent,
+                title=title,
+            )
+            return
+        if not zoo.get("ok"):
+            await _edit_box(
+                status,
+                bulk_ops.failure_lines("sell", str(zoo.get("error") or "zoo fail")),
+                accent=accent,
+                title=title,
+            )
+            return
+
+        rows = zoo.get("accounts") or []
+        try:
+            prices = await asyncio.to_thread(
+                animal_prices.price_table, provider_engine_dir(bot_ref)
+            )
+        except Exception:
+            prices = {}
+        estimate_total = bulk_ops.preview_total(rows, prices=prices)
+        preview = bulk_ops.preview_lines(rows, prices=prices, took=zoo.get("took"))
+
+        async def _cancel(interaction: discord.Interaction) -> None:
+            await interaction.response.defer()
+            await _edit_box(
+                interaction.message,
+                bulk_ops.cancelled_lines("sell"),
+                accent=accent,
+                title=title,
+            )
+
+        async def _sell(interaction: discord.Interaction) -> None:
+            await interaction.response.defer()
+            running = bulk_ops.running_lines("sell", len(rows), gap_sec=BULK_GAP_SEC)
+            await _edit_box(interaction.message, running, accent=accent, title=title)
+
+            payload = bulk_ops.request_payload("sell", gap_sec=BULK_GAP_SEC)
+            payload["requested_by"] = str(getattr(interaction.user, "id", "") or "")
+            result = await _bulk_request(bot_ref, base, payload, BULK_TIMEOUT_SEC)
+
+            if not result:
+                final = bulk_ops.failure_lines(
+                    "sell", "sell queue me hai par engine ne reply nahi diya"
+                )
+            elif not result.get("ok"):
+                final = bulk_ops.failure_lines("sell", str(result.get("error") or "unknown"))
+            else:
+                final = bulk_ops.sold_compare_lines(
+                    "sell",
+                    result.get("accounts") or [],
+                    estimate_cowoncy=estimate_total,
+                    took=result.get("took"),
+                    engine=str(result.get("engine") or ""),
+                )
+            await _edit_box(interaction.message, final, accent=accent, title=title)
+
+        buttons = [
+            panel_ui.CallbackButton("✅  Sell All", _sell),
+            panel_ui.CallbackButton(
+                "❌  Cancel", _cancel, style=discord.ButtonStyle.secondary
+            ),
+        ]
+        await _edit_box(status, preview, accent=accent, title=title, buttons=buttons)
+
+    async def _bulk_confirm_send(bot_ref, ctx, kind: str, *, ephemeral: bool = True) -> None:
+        """`!lb all` / `!wc all` — seedha confirm, phir engine par command."""
         base = cowoncy_dir(bot_ref)
         labels = _bulk_names(bot_ref)
         info = bulk_ops.kind_info(kind)
-        lines = bulk_ops.confirm_lines(kind, labels, gap_sec=BULK_GAP_SEC)
         accent = bulk_ops.accent_of(kind)
+        title = f"{info['emoji']} {info['title']}"
+        lines = bulk_ops.confirm_lines(kind, labels, gap_sec=BULK_GAP_SEC)
 
         async def _cancel(interaction: discord.Interaction) -> None:
-            done = bulk_ops.cancelled_lines(kind)
-            view = panel_ui.build_box_view(done, accent=accent)
-            if view is not None:
-                await interaction.response.edit_message(view=view)
-            else:
-                await interaction.response.edit_message(
-                    embed=panel_ui.build_fallback_embed(
-                        done, accent=accent, title=f"{info['emoji']} {info['title']}"
-                    ),
-                    view=None,
-                )
+            await interaction.response.defer()
+            await _edit_box(
+                interaction.message,
+                bulk_ops.cancelled_lines(kind),
+                accent=accent,
+                title=title,
+            )
 
         async def _confirm(interaction: discord.Interaction) -> None:
             await interaction.response.defer()
             running = bulk_ops.running_lines(kind, len(labels), gap_sec=BULK_GAP_SEC)
-            run_view = panel_ui.build_box_view(running, accent=accent)
-            try:
-                if run_view is not None:
-                    await interaction.message.edit(view=run_view)
-                else:
-                    await interaction.message.edit(
-                        embed=panel_ui.build_fallback_embed(
-                            running, accent=accent, title=f"{info['emoji']} {info['title']}"
-                        ),
-                        view=None,
-                    )
-            except Exception:
-                pass
+            await _edit_box(interaction.message, running, accent=accent, title=title)
 
             payload = bulk_ops.request_payload(kind, gap_sec=BULK_GAP_SEC)
             payload["requested_by"] = str(getattr(interaction.user, "id", "") or "")
-            try:
-                rid = await asyncio.to_thread(
-                    cowoncy_client.submit_request, base, payload
-                )
-                result = await bot_ref.await_remote_result(base, rid, BULK_TIMEOUT_SEC)
-            except Exception as exc:  # pragma: no cover - defensive
-                result = None
-                logger.warning("bulk request fail: %s", exc)
+            result = await _bulk_request(bot_ref, base, payload, BULK_TIMEOUT_SEC)
 
             if not result:
                 final = bulk_ops.failure_lines(
-                    kind,
-                    "queue me hai par engine ne reply nahi diya "
-                    "(engine band hai ya busy) — `!stock` se check karo",
+                    kind, "queue me hai par engine ne reply nahi diya"
                 )
             elif not result.get("ok"):
                 final = bulk_ops.failure_lines(kind, str(result.get("error") or "unknown"))
@@ -4919,28 +5032,7 @@ def register_commands(bot: VPSControllerBot) -> None:
                     took=result.get("took"),
                     engine=str(result.get("engine") or ""),
                 )
-
-            final_view = panel_ui.build_box_view(final, accent=accent)
-            try:
-                if final_view is not None:
-                    await interaction.message.edit(view=final_view)
-                else:
-                    await interaction.message.edit(
-                        embed=panel_ui.build_fallback_embed(
-                            final, accent=accent, title=f"{info['emoji']} {info['title']}"
-                        ),
-                        view=None,
-                    )
-            except Exception:
-                try:
-                    await interaction.followup.send(
-                        embed=panel_ui.build_fallback_embed(
-                            final, accent=accent, title=f"{info['emoji']} {info['title']}"
-                        ),
-                        ephemeral=True,
-                    )
-                except Exception:
-                    pass
+            await _edit_box(interaction.message, final, accent=accent, title=title)
 
         buttons = [
             panel_ui.CallbackButton("✅  Confirm", _confirm),
@@ -4948,25 +5040,8 @@ def register_commands(bot: VPSControllerBot) -> None:
                 "❌  Cancel", _cancel, style=discord.ButtonStyle.secondary
             ),
         ]
-        view = panel_ui.build_box_view(lines, accent=accent, buttons=buttons)
-        if view is not None:
-            await ctx.send(view=view, ephemeral=ephemeral)
-            return
-
-        # Components V2 nahi hai (discord.py < 2.6) — embed + normal view.
-        plain = discord.ui.View(timeout=600)
-        for button in buttons:
-            plain.add_item(
-                panel_ui.CallbackButton(
-                    button.label, button._handler, style=button.style
-                )
-            )
-        await ctx.send(
-            embed=panel_ui.build_fallback_embed(
-                lines, accent=accent, title=f"{info['emoji']} {info['title']}"
-            ),
-            view=plain,
-            ephemeral=ephemeral,
+        await _send_box(
+            ctx, lines, accent=accent, title=title, buttons=buttons, ephemeral=ephemeral
         )
 
     async def _bulk_command(bot_ref, ctx, kind: str, arg: str = "all") -> None:
@@ -4977,24 +5052,27 @@ def register_commands(bot: VPSControllerBot) -> None:
             await _deny_access(ctx, "Sirf admin/owner hi bulk OwO commands chala sakta hai.")
             return
         word = str(arg or "all").strip().lower()
-        if word not in ("all", "a", "everything", "sab"):
+        if word not in ("all", "a", "everything", "sab", "preview"):
             info = bulk_ops.kind_info(kind)
             await ctx.send(
                 embed=build_toast_embed(
                     f"{info['emoji']} {info['title']}",
                     f"Sirf `all` support hai — `{info['owo']}` chalta hai.\n"
-                    f"Example: `!{info['key'] if info['key'] != 'lootbox' else 'lb'} all`",
+                    f"Example: `!{kind if kind != 'lootbox' else 'lb'} all`",
                     COLOR_STANDBY,
                 )
             )
             return
-        await _bulk_card_send(bot_ref, ctx, kind)
+        if bulk_ops.normalize_kind(kind) == "sell":
+            await _sell_preview_send(bot_ref, ctx)
+            return
+        await _bulk_confirm_send(bot_ref, ctx, kind)
 
     @bot.hybrid_command(
         name="sell",
-        description="Saare accounts ke animals sell (owo sell all) — confirm ke saath",
+        description="Pehle zoo se price estimate, phir saare accounts ke animals sell",
     )
-    @app_commands.describe(all="all = har account par `owo sell all`")
+    @app_commands.describe(all="all = zoo preview + har account par `owo sell all`")
     async def sell_cmd(ctx: commands.Context, all: str = "all") -> None:
         await _bulk_command(bot, ctx, "sell", all)
 

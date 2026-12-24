@@ -33,6 +33,7 @@ try:
         format_amount,
         is_give_prompt,
         parse_bulk_reply,
+        parse_zoo,
         parse_cash,
         parse_give,
         v2_prompt_text,
@@ -55,6 +56,9 @@ except Exception:  # pragma: no cover - path safety
 
     def parse_bulk_reply(text: str, kind: str):  # type: ignore
         return {"count": None, "cowoncy": None, "empty": False, "matched": False}
+
+    def parse_zoo(text: str):  # type: ignore
+        return {}
 
     def bulk_command(kind: str):  # type: ignore
         return None
@@ -88,11 +92,52 @@ GIVE_DEBUG_WINDOW = 120.0    # give ke aas-paas OwO payloads dump karo (debug)
 GIVE_REPLY_WAIT = 15.0       # give ke baad OwO ke success reply ka max wait
 GIVE_POLL_SEC = 0.6          # reply poll interval
 CASH_REFRESH_WAIT = 8.0      # give ke baad "owo cash" reply ka max wait
-BULK_WAIT_SEC = 14.0         # ek account ke OwO reply ka max wait
+BULK_WAIT_SEC = 25.0         # ek account ke OwO reply ka max wait ("crate all" slow hota hai)
 BULK_GAP_SEC = 6.0           # accounts ke beech gap (rate-limit safe)
 BULK_MIN_GAP = 3.0
 BULK_MAX_GAP = 30.0
 BULK_REPLY_POLL_SEC = 0.8
+ZOO_WAIT_SEC = 30.0          # `owo zoo` reply (bada zoo = bada message)
+ZOO_ENGINE = "zoo-1"
+# Bulk/zoo chal raha ho to us account ke SAARE OwO replies inbox me jayein —
+# warna "opens 12 weapon crates" jaisa reply keyword filter me drop ho jata tha.
+_CAPTURE: Dict[str, float] = {}
+INBOX_KEYWORDS = (
+    "cowoncy", "gave", "give",
+    "open", "opens", "opened", "sold", "sell",
+    "lootbox", "lootboxes", "crate", "crates", "weapon",
+    "zoo", "and finds",
+)
+
+
+def capture_open(uid: str, seconds: float) -> None:
+    """Is account ke replies ko ``seconds`` tak बिना filter ke inbox me lo."""
+    try:
+        _CAPTURE[str(uid)] = time.time() + max(5.0, float(seconds))
+    except (TypeError, ValueError):
+        pass
+
+
+def capture_close(uid: str) -> None:
+    _CAPTURE.pop(str(uid), None)
+
+
+def capture_active(uid: str, now: Optional[float] = None) -> bool:
+    now = time.time() if now is None else now
+    until = _CAPTURE.get(str(uid))
+    if until is None:
+        return False
+    if until < now:
+        _CAPTURE.pop(str(uid), None)
+        return False
+    return True
+
+
+def inbox_keep(uid: str, low: str) -> bool:
+    """Reply inbox me daalna chahiye? (capture window ya keyword)."""
+    if capture_active(uid):
+        return True
+    return any(word in low for word in INBOX_KEYWORDS)
 # Panel/log par dikhne wala marker — bulk (`!sell all` / `!lb all` / `!wc all`).
 BULK_ENGINE = "bulk-1"
 GIVE_TERMINAL_STATES = ("ok", "insufficient", "refused", "no_user", "owo_error")
@@ -294,7 +339,8 @@ class CowoncyOps(commands.Cog):
             self.task = asyncio.create_task(self._poll_loop())
         self._log(
             f"[REMOTE] cowoncy ops ready (confirm engine {CONFIRM_ENGINE}, "
-            f"report {REPORT_ENGINE}, join {JOIN_ENGINE}, give {GIVE_ENGINE}, bulk {BULK_ENGINE})"
+            f"report {REPORT_ENGINE}, join {JOIN_ENGINE}, give {GIVE_ENGINE}, "
+            f"bulk {BULK_ENGINE}, zoo {ZOO_ENGINE})"
         )
 
     # ------------------------------------------------------------- poll loop
@@ -345,7 +391,83 @@ class CowoncyOps(commands.Cog):
             return await self._action_info(request)
         if action == "bulk":
             return await self._action_bulk(request)
+        if action == "zoo":
+            return await self._action_zoo(request)
         return {"ok": False, "error": f"unknown action '{action}'"}
+
+    # ------------------------------------------------------------------ zoo
+    async def _action_zoo(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """Har account se ``owo zoo`` — animals + counts (sell preview ke liye)."""
+        wanted = {str(uid) for uid in (request.get("uids") or [])}
+        targets = [
+            bot for bot in _clients()
+            if not wanted or str(bot.user.id) in wanted
+        ]
+        if not targets:
+            return {"ok": False, "error": "koi account ready nahi hai (engine me account add karo)"}
+
+        gap = _clamp(request.get("gap_sec", 4.0), 2.0, 20.0)
+        wait = _clamp(request.get("wait_sec", ZOO_WAIT_SEC), 8.0, 60.0)
+        started = time.time()
+        rows: List[Dict[str, Any]] = []
+
+        for index, bot in enumerate(targets):
+            uid = str(bot.user.id)
+            name = str(getattr(bot, "username", "") or uid)
+            channel = getattr(bot, "channel_id", None)
+            if not channel:
+                rows.append({"uid": uid, "name": name, "error": "channel set nahi hai"})
+                continue
+
+            since = time.time()
+            capture_open(uid, wait + 10.0)
+            try:
+                await bot.send_message("owo zoo", target_channel_id=channel)
+            except Exception as exc:
+                capture_close(uid)
+                rows.append({"uid": uid, "name": name, "error": f"send fail: {exc}"})
+                continue
+
+            animals: Dict[str, int] = {}
+            raw = ""
+            deadline = time.time() + wait
+            while time.time() < deadline:
+                texts = _owo_texts(uid, since)
+                for text in reversed(texts):
+                    found = parse_zoo(text)
+                    if found:
+                        animals = found
+                        raw = text
+                        break
+                if animals:
+                    break
+                await asyncio.sleep(BULK_REPLY_POLL_SEC)
+            capture_close(uid)
+
+            row: Dict[str, Any] = {"uid": uid, "name": name}
+            if animals:
+                row["animals"] = [
+                    {"name": key, "count": int(value)}
+                    for key, value in sorted(animals.items(), key=lambda kv: -kv[1])
+                ]
+                row["total"] = sum(animals.values())
+                row["zoo"] = True
+            else:
+                texts = _owo_texts(uid, since)
+                row["error"] = "zoo reply nahi mila / parse nahi hua"
+                row["raw"] = (texts[-1][:300] if texts else "")
+            rows.append(row)
+            self._log(f"[REMOTE] zoo · {name}: {row.get('total')} animals")
+
+            if index < len(targets) - 1:
+                await asyncio.sleep(gap)
+
+        return {
+            "ok": True,
+            "accounts": rows,
+            "took": round(time.time() - started, 1),
+            "engine": ZOO_ENGINE,
+        }
 
     # ----------------------------------------------------------------- bulk
     async def _action_bulk(self, request: Dict[str, Any]) -> Dict[str, Any]:
@@ -382,13 +504,16 @@ class CowoncyOps(commands.Cog):
                 continue
 
             since = time.time()
+            capture_open(uid, wait + gap + 10.0)
             try:
                 await bot.send_message(command, target_channel_id=channel)
             except Exception as exc:
+                capture_close(uid)
                 rows.append({"uid": uid, "name": name, "error": f"send fail: {exc}"})
                 continue
 
             reply, matched = await self._wait_bulk_reply(uid, since, canonical, wait)
+            capture_close(uid)
             row: Dict[str, Any] = {"uid": uid, "name": name, "cmd": command}
             if reply is None:
                 row["error"] = "reply nahi aaya"
@@ -1137,9 +1262,9 @@ class CowoncyOps(commands.Cog):
             if extra:
                 text = f"{text}\n{extra}".strip()
             low = text.lower()
-            if not any(word in low for word in ("cowoncy", "gave", "give")):
-                return
             uid = self._uid()
+            if not uid or not inbox_keep(uid, low):
+                return
             _INBOX.append({"uid": uid, "at": time.time(), "text": text})
             self._dump_prompt_candidate(uid, "message", text, flat)
             found = find_confirm_button(components) or find_confirm_button_v2(flat, text)
@@ -1198,7 +1323,7 @@ class CowoncyOps(commands.Cog):
             if extra:
                 text = f"{text}\n{extra}".strip()
             low = text.lower()
-            if any(word in low for word in ("cowoncy", "gave", "give")) and uid:
+            if uid and inbox_keep(uid, low):
                 _INBOX.append({"uid": uid, "at": time.time(), "text": text})
             self._dump_prompt_candidate(uid, "raw", text, components)
             found = find_confirm_button_v2(components, text)

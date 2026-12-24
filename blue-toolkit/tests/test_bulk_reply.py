@@ -18,6 +18,7 @@ from modules.cowoncy_ops import (  # noqa: E402
     bulk_command,
     normalize_bulk_kind,
     parse_bulk_reply,
+    parse_zoo,
 )
 
 
@@ -61,6 +62,55 @@ class SellReplyTests(unittest.TestCase):
         self.assertTrue(out["empty"])
         self.assertEqual(out["count"], 0)
         self.assertEqual(out["cowoncy"], 0)
+
+
+class OwORealFormatTests(unittest.TestCase):
+    """Live bug: OwO "opens 12 weapon crates" likhta hai — "opened" nahi."""
+
+    def test_opens_variant_crate(self):
+        out = parse_bulk_reply(
+            "Reyansh Thakur opens 12 weapon crates | and finds: "
+            "<:sword:1> <:axe:2> <:shield:3>",
+            "crate",
+        )
+        self.assertTrue(out["matched"])
+        self.assertEqual(out["count"], 12)
+
+    def test_opens_variant_lootbox(self):
+        out = parse_bulk_reply("**blue** opens 5 lootboxes and finds: <:gem:1>", "lootbox")
+        self.assertTrue(out["matched"])
+        self.assertEqual(out["count"], 5)
+
+    def test_and_finds_without_count_still_matched(self):
+        out = parse_bulk_reply("someone opens some crates and finds: <:a:1>", "crate")
+        self.assertTrue(out["matched"])
+        self.assertIsNone(out["count"])
+
+    def test_generic_open_mention_matched(self):
+        out = parse_bulk_reply("you can open lootboxes with owo lootbox", "lootbox")
+        self.assertTrue(out["matched"])
+
+
+class ZooParseTests(unittest.TestCase):
+    def test_bold_emoji_rows(self):
+        body = "**test's zoo!**\n:bee: **Bee** ×3 :bug: **Bug** x 4\n**Fox** ×2"
+        animals = parse_zoo(body)
+        self.assertEqual(animals["bee"], 3)
+        self.assertEqual(animals["bug"], 4)
+        self.assertEqual(animals["fox"], 2)
+
+    def test_parenthesis_format(self):
+        animals = parse_zoo("Owl (5) · Squid (2)")
+        self.assertEqual(animals["owl"], 5)
+        self.assertEqual(animals["squid"], 2)
+
+    def test_skip_words_not_animals(self):
+        animals = parse_zoo("zoo page 1 of 3, total animals: 12")
+        self.assertEqual(animals, {})
+
+    def test_garbage_gives_empty(self):
+        self.assertEqual(parse_zoo("Permission denied"), {})
+        self.assertEqual(parse_zoo(""), {})
 
 
 class OpenReplyTests(unittest.TestCase):

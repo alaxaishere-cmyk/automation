@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence
 
+import animal_prices
+
 # ------------------------------------------------------------------ metadata
 ACCENT_SELL = 0xE5484D
 ACCENT_LOOTBOX = 0xF5A524
@@ -178,10 +180,18 @@ def result_lines(
     for row in list(rows)[:limit]:
         name = str(row.get("name") or row.get("uid") or "?")
         if row.get("error") and not row.get("matched"):
-            lines.append(f"» `{name}` — ⚠️ {row.get('error')}")
+            piece = f"» `{name}` — ⚠️ {row.get('error')}"
+            snippet = str(row.get("reply") or "").strip().replace("\n", " ")
+            if snippet:
+                piece += f" · \"{snippet[:60]}\""
+            lines.append(piece)
             continue
         if row.get("empty"):
             lines.append(f"» `{name}` — kuch nahi tha ⚪")
+            continue
+        if row.get("count") is None:
+            # Reply aaya par count nahi mila ("and finds: …") — kaam ho gaya.
+            lines.append(f"» `{name}` — ✅ chala (count nahi mila)")
             continue
         count = int(row.get("count") or 0)
         piece = f"» `{name}` — **{count:,}** {unit}"
@@ -201,6 +211,125 @@ def result_lines(
     if engine:
         meta += f" · engine {engine}"
     lines.extend(["", f"-# {meta}"])
+    return lines
+
+
+def zoo_running_lines(count: int, *, gap_sec: float = 4.0) -> List[str]:
+    """Zoo check shuru — kuch nahi bikta."""
+    info = kind_info(kind="sell")
+    eta = int(round(max(0, count) * (float(gap_sec) + 20.0)))
+    return [
+        f"## {info['emoji']} SELL ALL · zoo check",
+        f"• **Accounts** — {count}",
+        "• **Command** — `owo zoo` (kuch nahi becha jayega)",
+        f"• **ETA** — ~{eta // 60}m {eta % 60:02d}s",
+        "",
+        "-# har account ka zoo padha ja raha hai — phir price estimate aayega",
+    ]
+
+
+def preview_total(
+    rows: Sequence[Dict[str, Any]], *, prices: Optional[Dict[str, int]] = None
+) -> int:
+    """Preview card ka ≈ total cowoncy (sirf jinke price pata hain)."""
+    total = 0
+    for row in rows:
+        animals = row.get("animals") or []
+        if not animals or row.get("error"):
+            continue
+        total += int(animal_prices.estimate(animals, prices=prices)["cowoncy"])
+    return total
+
+
+def preview_lines(
+    rows: Sequence[Dict[str, Any]],
+    *,
+    prices: Optional[Dict[str, int]] = None,
+    took: Any = 0,
+    limit: int = 25,
+) -> List[str]:
+    """Zoo preview — per account animals + ≈ cowoncy, grand total."""
+    ok = failed = 0
+    total_animals = 0
+    total_cowoncy = 0
+    unknown_all: List[str] = []
+    top: List[Dict[str, Any]] = []
+    body_rows: List[str] = []
+
+    for row in rows:
+        name = str(row.get("name") or row.get("uid") or "?")
+        animals = row.get("animals") or []
+        if row.get("error") or not animals:
+            failed += 1
+            body_rows.append(f"» `{name}` — ⚠️ {row.get('error') or 'zoo khaali / parse nahi hua'}")
+            continue
+        ok += 1
+        est = animal_prices.estimate(animals, prices=prices)
+        total_animals += int(est["total"])
+        total_cowoncy += int(est["cowoncy"])
+        for missing in est["unknown"]:
+            if missing not in unknown_all:
+                unknown_all.append(missing)
+        for animal in animals:
+            unit = animal_prices.price_of(animal.get("name"), prices=prices)
+            if unit:
+                top.append({"name": str(animal.get("name")), "count": int(animal.get("count") or 0), "unit": unit})
+        body_rows.append(
+            f"» `{name}` — **{int(est['total']):,}** animals · ≈ **{int(est['cowoncy']):,}** cowoncy"
+        )
+
+    lines = [
+        "## 🧨 SELL ALL · preview",
+        f"• **Accounts** — {len(rows)} ({ok} zoo ok · {failed} fail)",
+        "• **Command** — `owo zoo` (kuch nahi becha)",
+    ]
+    if not rows:
+        lines.append("• ⚠️ Engine ne koi account report nahi kiya.")
+        return lines
+
+    lines.append(SEP)
+    lines.extend(body_rows[:limit])
+    if len(body_rows) > limit:
+        lines.append(f"… +{len(body_rows) - limit} more")
+    lines.append(SEP)
+    lines.append(f"• **Total** — **{total_animals:,}** animals · ≈ **{total_cowoncy:,}** cowoncy")
+
+    if top:
+        top.sort(key=lambda item: -(item["unit"] * item["count"]))
+        best = top[:2]
+        pretty = " · ".join(
+            f"`{item['name']}` ×{item['count']} ({item['unit'] * item['count']:,})" for item in best
+        )
+        lines.append(f"• **Top value** — {pretty}")
+    if unknown_all:
+        lines.append(
+            "• **Unknown** — " + ", ".join(f"`{n}`" for n in unknown_all[:6]) + " (total me nahi jode)"
+        )
+
+    meta = _fmt_seconds(took)
+    lines.extend(["", f"-# ✅ Sell All dabao → asli `owo sell all` chalega · {meta}"])
+    return lines
+
+
+def sold_compare_lines(
+    kind: str,
+    rows: Sequence[Dict[str, Any]],
+    *,
+    estimate_cowoncy: int = 0,
+    took: Any = 0,
+    engine: str = "",
+) -> List[str]:
+    """Result card + estimate vs actual line (sell ke baad)."""
+    lines = result_lines(kind, rows, took=took, engine=engine)
+    actual = sum(int(row.get("cowoncy") or 0) for row in rows if not row.get("error"))
+    if estimate_cowoncy:
+        diff = actual - int(estimate_cowoncy)
+        sign = "+" if diff >= 0 else "−"
+        lines.insert(
+            len(lines) - 2,
+            f"• **Estimate** — ≈ {int(estimate_cowoncy):,} · actual **{actual:,}** "
+            f"({sign}{abs(diff):,})",
+        )
     return lines
 
 
