@@ -149,6 +149,13 @@ Buttons: **➕ Add Unlimited Keys** (Captchaly) · **🔄 Refresh Balances** · 
 - YesCaptcha key **har** settings file me sync hoti hai (`settings.json` + `settings_<uid>.json`), warna per-account file nayi key ko mask kar deti thi. `settings.json` missing ho to khud ban jati hai.
 - Key add karte hi running node **reload** ho jata hai — engine restart ki zaroorat nahi.
 
+### 🤖 Panel se Bot Token set karo
+- `/panel` par **🤖 Token** button → modal me token paste karo.
+- Token pehle Discord REST (`/users/@me`) se **validate** hota hai; invalid hone par save hi nahi hota.
+- `.env` me **sirf 1 line** likhi jati hai — duplicate lines / `export` form / `\r` sab hata diye jate hain (yahi `401 Improper token` ka sabse bada karan tha: systemd aakhri duplicate line leta hai).
+- Save hone ke baad panel **~5s me auto restart** hota hai (naya token load ho jaye).
+- Startup par duplicate lines milne par `journalctl -u neuraself-bot` me warning aati hai.
+
 ### 🍪 Cookie TTL (sliding)
 - `OWO_COOKIE_MAX_AGE_H` (default **24h**, max 30 din) — kitni der cookie "valid" maani jaye.
 - `COOKIE_KEEPALIVE_MIN` (default **60**, `0` = band) — panel har N min cookie ko read-only probe karta hai ("`GET /api/auth`"); pass ho to `saved_at` aage badh jata hai. Cookie tabhi expire hoti hai jab OwO khud reject kare (401/403 → engine OAuth/captcha route le leta hai).
