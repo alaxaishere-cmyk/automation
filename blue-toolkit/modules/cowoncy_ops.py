@@ -577,37 +577,129 @@ def parse_bulk_reply(text: str, kind: str) -> Dict[str, Any]:
     return out
 
 
+# --------------------------------------------------------------- embed text
+def embed_text(embed: Any) -> str:
+    """Ek embed (dict ya discord.Embed) se saara text — title/desc/fields/footer."""
+    if embed is None:
+        return ""
+    get = embed.get if isinstance(embed, dict) else lambda key, default=None: getattr(embed, key, default)
+    parts: List[str] = []
+    for key in ("title", "description"):
+        value = get(key)
+        if value:
+            parts.append(str(value))
+    fields = get("fields") or []
+    for field in fields:
+        if isinstance(field, dict):
+            name, value = field.get("name"), field.get("value")
+        else:
+            name = getattr(field, "name", None)
+            value = getattr(field, "value", None)
+        if name:
+            parts.append(str(name))
+        if value:
+            parts.append(str(value))
+    footer = get("footer")
+    if footer:
+        text = footer.get("text") if isinstance(footer, dict) else getattr(footer, "text", None)
+        if text:
+            parts.append(str(text))
+    return "\n".join(part.strip() for part in parts if str(part).strip())
+
+
+def message_text(content: Any, embeds: Any = None) -> str:
+    """Message ka poora text — content + saare embeds.
+
+    Live bug: `owo zoo` ka reply **embed** me aata hai; sirf ``content`` padhne se
+    animals ka list hi nahi milta tha.
+    """
+    parts = [str(content or "").strip()]
+    for embed in list(embeds or []):
+        chunk = embed_text(embed)
+        if chunk:
+            parts.append(chunk)
+    return "\n".join(part for part in parts if part).strip()
+
+
 # ------------------------------------------------------------------- zoo parse
-# `owo zoo` ka reply har account ke animals + count deta hai. Format version ke
-# saath thoda badalta hai, isliye char formats support hain; jo na mile wahi
-# "unknown" rahega (panel use alag dikhata hai, guess nahi karta).
+ZOO_RANK_WORDS = (
+    "common", "uncommon", "rare", "epic", "mythical", "legendary", "fabled",
+    "hidden", "distorted", "gem", "bot", "patreon", "custom patreon", "special",
+)
+ZOO_SKIP_WORDS = ZOO_RANK_WORDS + (
+    "zoo", "page", "total", "animals", "animal", "cowoncy", "rank", "level",
+    "points", "team", "guild", "http", "display", "history", "pets", "pet",
+    "and", "finds", "found", "you", "your", "has", "have",
+)
+
+ZOO_EMOJI_RE = re.compile(r"<a?:[A-Za-z0-9_]+:\d+>|:[A-Za-z0-9_]+:")
 ZOO_COUNT_RE = re.compile(
     r"([A-Za-z][A-Za-z'\- ]{1,28}?)\s*[×x✕*]{1,2}\s*\*{0,2}([\d,]{1,7})", re.IGNORECASE
 )
 ZOO_PAREN_RE = re.compile(r"([A-Za-z][A-Za-z'\- ]{1,28}?)\s*\((?:x\s*)?([\d,]{1,7})\)", re.IGNORECASE)
+ZOO_DASH_RE = re.compile(r"([A-Za-z][A-Za-z'\- ]{1,28}?)\s*(?:—|–|-|:)\s*\*{0,2}([\d,]{1,7})\b")
 ZOO_BOLD_RE = re.compile(r"\*\*([A-Za-z][A-Za-z'\- ]{1,28})\*\*\s*[:×x✕]?\s*([\d,]{1,7})")
-ZOO_SKIP_WORDS = (
-    "zoo", "page", "total", "animals", "animal", "cowoncy", "rank", "level",
-    "points", "team", "guild", "http",
-)
+# Multiplier (`×`/`x`) compulsory — warna emoji ke **ID digits** count ban jate the.
+ZOO_EMOJI_COUNT_RE = re.compile(r"(<a?:[A-Za-z0-9_]+:\d+>|:[A-Za-z0-9_]+:)\s*[×x✕*]\s*(\d{1,6})")
+ZOO_PAGE_RE = re.compile(r"(?:page\s*)?\(?\b(\d{1,2})\s*(?:of|/)\s*(\d{1,2})\b\)?", re.IGNORECASE)
 
 
-def parse_zoo(text: str) -> Dict[str, int]:
-    """Zoo reply se ``{animal_name_lower: count}`` (same animal add ho jate hain)."""
+def _clean_animal(name: str) -> str:
+    text = re.sub(r"[^A-Za-z'\- ]", "", str(name or "")).strip().lower()
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
+def _animal_ok(name: str) -> bool:
+    if not name or len(name) < 2 or len(name) > 28:
+        return False
+    return not any(word == name or word in name.split() for word in ZOO_SKIP_WORDS)
+
+
+def parse_zoo(text: str, emoji_names: Optional[Dict[str, str]] = None) -> Dict[str, int]:
+    """Zoo reply se ``{animal: count}`` — embed/core dono formats.
+
+    ``emoji_names`` (optional) ``{":bee:": "bee"}`` deta hai, to sirf-emoji wale
+    rows bhi padh liye jate hain.
+    """
     body = str(text or "")
     found: Dict[str, int] = {}
-    for pattern in (ZOO_COUNT_RE, ZOO_PAREN_RE, ZOO_BOLD_RE):
-        for match in pattern.finditer(body):
-            name = re.sub(r"[^A-Za-z'\- ]", "", match.group(1)).strip().lower()
-            count = parse_number(match.group(2))
-            if not name or count is None or not count:
-                continue
-            if any(word in name for word in ZOO_SKIP_WORDS):
-                continue
-            if len(name) < 2:
-                continue
-            found[name] = max(found.get(name, 0), int(count))
+
+    def _add(name: str, count: Any) -> None:
+        clean = _clean_animal(name)
+        value = parse_number(count)
+        if not value or not _animal_ok(clean):
+            return
+        found[clean] = max(found.get(clean, 0), int(value))
+
+    # 1) Sirf-emoji rows (emoji × N) — map ho to naam nikal lo.
+    if emoji_names:
+        for emoji, count in ZOO_EMOJI_COUNT_RE.findall(body):
+            name = emoji_names.get(emoji) or emoji_names.get(emoji.strip(":"))
+            if name:
+                _add(name, count)
+
+    # 2) Naam wale rows. Pehle emoji tokens hatao — warna `<:bee:111>` ka
+    #    `:111` galti se count ban jata tha (live bug: "bee" = 111).
+    clean_body = ZOO_EMOJI_RE.sub(" ", body)
+    for pattern in (ZOO_COUNT_RE, ZOO_PAREN_RE, ZOO_DASH_RE, ZOO_BOLD_RE):
+        for name, count in pattern.findall(clean_body):
+            _add(name, count)
+
     return found
+
+
+def zoo_pages(text: str) -> Dict[str, int]:
+    """``page 1/3`` ya ``(1/3)`` → ``{"page": 1, "total": 3}`` (na mile to {})."""
+    match = ZOO_PAGE_RE.search(str(text or ""))
+    if not match:
+        return {}
+    try:
+        page, total = int(match.group(1)), int(match.group(2))
+    except (TypeError, ValueError):
+        return {}
+    if page < 1 or total < 1 or page > total or total > 20:
+        return {}
+    return {"page": page, "total": total}
 
 
 def zoo_totals(animals: Dict[str, int]) -> int:

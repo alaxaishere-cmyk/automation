@@ -16,9 +16,12 @@ if BASE_DIR not in sys.path:
 
 from modules.cowoncy_ops import (  # noqa: E402
     bulk_command,
+    embed_text,
+    message_text,
     normalize_bulk_kind,
     parse_bulk_reply,
     parse_zoo,
+    zoo_pages,
 )
 
 
@@ -111,6 +114,85 @@ class ZooParseTests(unittest.TestCase):
     def test_garbage_gives_empty(self):
         self.assertEqual(parse_zoo("Permission denied"), {})
         self.assertEqual(parse_zoo(""), {})
+
+
+class EmbedTextTests(unittest.TestCase):
+    """Live bug: `owo zoo` embed me aata hai, engine sirf content padhta tha."""
+
+    EMBED = {
+        "title": "**killer's zoo!**",
+        "description": "**Common**\n<:bee:111> **Bee** ×12 <:bug:222> **Bug** ×3",
+        "fields": [
+            {"name": "**Rare**", "value": "<:cat:333> Cat ×2"},
+        ],
+        "footer": {"text": "page 1/2"},
+    }
+
+    def test_embed_text_collects_everything(self):
+        text = embed_text(self.EMBED)
+        self.assertIn("killer's zoo", text)
+        self.assertIn("Bee", text)
+        self.assertIn("Cat", text)
+        self.assertIn("page 1/2", text)
+
+    def test_message_text_merges_content_and_embeds(self):
+        text = message_text("header", [self.EMBED])
+        self.assertTrue(text.startswith("header"))
+        self.assertIn("**Bug** ×3", text)
+
+    def test_message_text_without_embeds(self):
+        self.assertEqual(message_text("  hello  ", None), "hello")
+        self.assertEqual(message_text("", []), "")
+
+    def test_object_style_embed(self):
+        class Footer:
+            text = "foot"
+
+        class Embed:
+            title = "t"
+            description = "**Bee** ×2"
+            fields = []
+            footer = Footer()
+
+        text = embed_text(Embed())
+        self.assertIn("Bee", text)
+        self.assertIn("foot", text)
+
+
+class ZooEmbedParseTests(unittest.TestCase):
+    def test_emoji_id_never_becomes_count(self):
+        # Regression: `<:bee:111>` ka 111 count ban raha tha.
+        animals = parse_zoo("<:bee:111> **Bee** ×12")
+        self.assertEqual(animals["bee"], 12)
+
+    def test_emoji_only_rows_use_map(self):
+        animals = parse_zoo(
+            "<:bee:111> ×12 <:cat:222> ×3",
+            {"<:bee:111>": "bee", "<:cat:222>": "cat"},
+        )
+        self.assertEqual(animals, {"bee": 12, "cat": 3})
+
+    def test_rank_headings_not_animals(self):
+        animals = parse_zoo("**Common** \n**Rare** \n**Bee** ×2")
+        self.assertEqual(animals, {"bee": 2})
+
+    def test_dash_and_colon_rows(self):
+        animals = parse_zoo("Fox — 3\nCat: 2")
+        self.assertEqual(animals["fox"], 3)
+        self.assertEqual(animals["cat"], 2)
+
+    def test_full_embed_flow(self):
+        text = message_text("", [EmbedTextTests.EMBED])
+        animals = parse_zoo(text, {":bee:": "bee", ":bug:": "bug", ":cat:": "cat"})
+        self.assertEqual(animals["bee"], 12)
+        self.assertEqual(animals["bug"], 3)
+        self.assertEqual(animals["cat"], 2)
+
+    def test_page_detection(self):
+        self.assertEqual(zoo_pages("page 1/3"), {"page": 1, "total": 3})
+        self.assertEqual(zoo_pages("(2/5)"), {"page": 2, "total": 5})
+        self.assertEqual(zoo_pages("no pages here"), {})
+        self.assertEqual(zoo_pages("page 4/2"), {})
 
 
 class OpenReplyTests(unittest.TestCase):
