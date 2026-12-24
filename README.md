@@ -149,6 +149,17 @@ Buttons: **➕ Add Unlimited Keys** (Captchaly) · **🔄 Refresh Balances** · 
 - YesCaptcha key **har** settings file me sync hoti hai (`settings.json` + `settings_<uid>.json`), warna per-account file nayi key ko mask kar deti thi. `settings.json` missing ho to khud ban jati hai.
 - Key add karte hi running node **reload** ho jata hai — engine restart ki zaroorat nahi.
 
+### 🩺 `!diag` — sach wala self-check
+- `/diag` (ya `!diag`) batata hai: engine dir + `config/` hai ya nahi, settings files count, `.env` me token lines (duplicate flag), owners, strict mode, active solver + order + `min_credits`, YesCaptcha key settings me SET/EMPTY, Captchaly keys/$balance/floor, engine running.
+- Read-only — kuch likhta nahi. Pehle kai messages me "`!diag` se check karo" likha tha jabki wo command exist hi nahi karta tha; ab hai.
+
+### 🔀 Auto provider switch
+- Jab panel me naya **YesCaptcha** key add hota hai aur Captchaly ka balance floor (`0.10 × min_credits`) se neeche hai, panel khud `service` = `yescaptcha` set kar deta hai (global + per-account settings), taaki engine khaali provider par captcha fail na karta rahe.
+- Settings sync ab **asli error** dikhata hai (`sync_yescaptcha_report`): engine dir, `config/` state aur per-file error — pehle exception chupchap nigal li jati thi aur bas "settings file update nahi hui" aata tha.
+
+### 👑 Owners
+- Default owners: `1556361490456649798`, `696807438820835369`, `1413976491439554631`. `.env` ka `OWNER_IDS` isko **replace** karta hai — isliye wahan saare ids comma se likho.
+
 ### 🤖 Panel se Bot Token set karo
 - `/panel` par **🤖 Token** button → modal me token paste karo.
 - Token pehle Discord REST (`/users/@me`) se **validate** hota hai; invalid hone par save hi nahi hota.

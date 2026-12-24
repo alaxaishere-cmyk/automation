@@ -288,7 +288,10 @@ class NeuraAccountsManager:
                     solver = sec.get("captcha_solver")
                     if isinstance(solver, dict):
                         solver["enabled"] = True
-                        solver["service"] = "Captchaly"
+                        # Active service ko override mat karo: agar admin ne
+                        # YesCaptcha chuna hai to naya account bhi usi par chale.
+                        if not str(solver.get("service") or "").strip():
+                            solver["service"] = "Captchaly"
                         solver["captchaly_api_key"] = active_captchaly_key
                     elif "captchaly_api_key" in sec:
                         sec["captchaly_api_key"] = active_captchaly_key
