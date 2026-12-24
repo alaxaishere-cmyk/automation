@@ -28,7 +28,27 @@ from typing import Any, Dict, List, Optional, Tuple
 
 COOKIE_FILENAME = "owo_cookies.json"
 ACCOUNTS_FILENAME = "accounts.json"
-COOKIE_MAX_AGE_SEC = 6 * 3600
+DEFAULT_COOKIE_MAX_AGE_H = 24.0
+
+
+def cookie_ttl_sec() -> int:
+    """Cookie kitni der "valid" maani jaye.
+
+    Pehle 6h hardcoded tha — cookie alive hone ke baad bhi engine use chhod
+    deta tha aur OAuth (429/block) par chala jata tha. Ab ``OWO_COOKIE_MAX_AGE_H``
+    (default 24h, max 30 din) se control hota hai. Sliding TTL ke saath —
+    ``touch_cookie`` har successful use par ``saved_at`` aage badha deta hai.
+    """
+    raw = str(os.getenv("OWO_COOKIE_MAX_AGE_H", "") or "").strip()
+    try:
+        hours = float(raw) if raw else DEFAULT_COOKIE_MAX_AGE_H
+    except ValueError:
+        hours = DEFAULT_COOKIE_MAX_AGE_H
+    hours = max(1.0, min(24.0 * 30, hours))
+    return int(hours * 3600)
+
+
+COOKIE_MAX_AGE_SEC = cookie_ttl_sec()
 OWO_AUTH_URL = "https://owobot.com/api/auth"
 BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -171,7 +191,34 @@ def cookie_age(entry: Dict[str, Any]) -> float:
 
 
 def remaining_ttl(entry: Dict[str, Any]) -> int:
-    return max(0, int(COOKIE_MAX_AGE_SEC - cookie_age(entry)))
+    return max(0, int(cookie_ttl_sec() - cookie_age(entry)))
+
+
+def touch_cookie(base_dir: Any, account: str, at: Optional[float] = None) -> Dict[str, Any]:
+    """Sliding TTL — cookie kaam kar rahi hai to ``saved_at`` aage badhao.
+
+    Panel/cron isse call karta hai jab live probe (``probe_cookie``) pass ho.
+    Isse cookie apni asli OwO validity tak chalti hai, fixed window tak nahi.
+    """
+    rows = load_accounts(base_dir)
+    row = find_account(rows, account)
+    if row is None:
+        return {"ok": False, "error": f"account '{account}' nahi mila"}
+    uid = account_uid(row)
+    doc = load_cookies(base_dir)
+    entry = doc.get(uid)
+    if not isinstance(entry, dict) or not entry.get("cookie"):
+        return {"ok": False, "error": "is account ka koi cached cookie nahi hai"}
+    entry["saved_at"] = float(at or time.time())
+    entry["touched_at"] = time.time()
+    doc[uid] = entry
+    save_cookies(base_dir, doc)
+    return {
+        "ok": True,
+        "account": account_name(row) or account,
+        "uid": uid,
+        "ttl": remaining_ttl(entry),
+    }
 
 
 def human_ttl(seconds: float) -> str:

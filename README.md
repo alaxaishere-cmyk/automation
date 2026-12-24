@@ -145,6 +145,13 @@ Buttons: **➕ Add Unlimited Keys** (Captchaly) · **🔄 Refresh Balances** · 
 - Top-up karke **🔄 Refresh** → auto-resume, grind wapas chalu.
 - Captcha **pehle check** hota hai: asli challenge nahi mila (`no_challenge`) to paid solve **skip** — ek credit bhi kharch nahi.
 - Settings sirf 3 naye field: `provider_order`, `min_credits`, `yescaptcha_api_keys`. Captchaly ka purana vault/pool waisa hi hai.
+- **🔑 API Keys** button pehle provider chunne ko kehta hai (Captchaly `CP_...` ya YesCaptcha `clientKey`) — galat vault me daali key ka saaf hint aata hai, chupchap discard nahi hoti.
+- YesCaptcha key **har** settings file me sync hoti hai (`settings.json` + `settings_<uid>.json`), warna per-account file nayi key ko mask kar deti thi. `settings.json` missing ho to khud ban jati hai.
+- Key add karte hi running node **reload** ho jata hai — engine restart ki zaroorat nahi.
+
+### 🍪 Cookie TTL (sliding)
+- `OWO_COOKIE_MAX_AGE_H` (default **24h**, max 30 din) — kitni der cookie "valid" maani jaye.
+- `COOKIE_KEEPALIVE_MIN` (default **60**, `0` = band) — panel har N min cookie ko read-only probe karta hai ("`GET /api/auth`"); pass ho to `saved_at` aage badh jata hai. Cookie tabhi expire hoti hai jab OwO khud reject kare (401/403 → engine OAuth/captcha route le leta hai).
 
 ### 💸 `!stock` / `!give` (admin only)
 
@@ -186,6 +193,8 @@ GIVE_RESERVE=1000
 GIVE_MAX_TOTAL=5000000
 GIVE_MIN=10
 GIVE_TIMEOUT_SEC=900        # panel engine ka jawab kitni der tak wait kare
+OWO_COOKIE_MAX_AGE_H=24     # OwO cookie kitni der valid maani jaye (sliding TTL)
+COOKIE_KEEPALIVE_MIN=60     # har N min cookie probe + touch (0 = band)
 ```
 
 > ⚠️ Ek hi target ko bahut saare accounts se cowoncy bhejna OwO ki nazar me farming lagta hai. Chhote amounts, lambe gaps rakhein — ban ka risk aapke accounts par hai.

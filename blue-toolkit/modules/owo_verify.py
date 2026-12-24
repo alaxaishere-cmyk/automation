@@ -92,7 +92,18 @@ COOKIE_POLICY_FILE = "owo_cookie_policy.json"
 COOKIE_POLICY_MAX_AGE_SEC = 12 * 3600
 OAUTH_COOLDOWN_SEC = 240
 OAUTH_COOLDOWN_MAX = 1800
-COOKIE_MAX_AGE_SEC = 6 * 3600
+def _env_cookie_max_age() -> int:
+    """``OWO_COOKIE_MAX_AGE_H`` (default 24h) — panel ke ``owo_cookies.py`` jaisa."""
+    raw = str(os.getenv("OWO_COOKIE_MAX_AGE_H", "") or "").strip()
+    try:
+        hours = float(raw) if raw else 24.0
+    except ValueError:
+        hours = 24.0
+    hours = max(1.0, min(24.0 * 30, hours))
+    return int(hours * 3600)
+
+
+COOKIE_MAX_AGE_SEC = _env_cookie_max_age()
 
 UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -329,9 +340,36 @@ class OwOVerifier:
         entry = payload.get(self._cache_key()) or {}
         cookie = str(entry.get("cookie") or "")
         saved = float(entry.get("saved_at") or 0)
-        if not cookie or (time.time() - saved) > COOKIE_MAX_AGE_SEC:
+        if not cookie or (time.time() - saved) > _env_cookie_max_age():
             return ""
         return cookie
+
+    def _touch_cookie(self) -> None:
+        """Sliding TTL: cookie se login chal gaya → ``saved_at`` refresh karo.
+
+        Isse cookie fixed 6h window par nahi marti; jab tak OwO accept karta hai
+        tab tak chalti hai, aur reject hote hi ``_forget_cookie`` clear kar deta
+        hai (OAuth/captcha route).
+        """
+        path = self._data_path(COOKIE_CACHE_FILE)
+        if path is None or not path.is_file():
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            entry = payload.get(self._cache_key())
+            if not isinstance(entry, dict) or not entry.get("cookie"):
+                return
+            now = time.time()
+            entry["saved_at"] = now
+            entry["last_ok"] = now
+            payload[self._cache_key()] = entry
+            path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            try:
+                os.chmod(path, 0o600)
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     def _store_cookie(self, session: aiohttp.ClientSession) -> None:
         if not self.cookie_cache:
@@ -729,6 +767,7 @@ class OwOVerifier:
             self._seed_cookie(session)
             if self.cookie and not force_oauth:
                 if await self.get_state(session):
+                    self._touch_cookie()
                     return {"ok": True, "reason": "cached", "steps": self.steps}
                 self._forget_cookie()
                 self.cookie = ""
@@ -804,6 +843,8 @@ class OwOVerifier:
                 if not logged_in:
                     return {"ok": False, "reason": reason, "steps": self.steps}
                 state = await self.get_state(session)
+            if state and self._used_cookie_cache:
+                self._touch_cookie()
             captcha = (state or {}).get("captcha") or {}
             uuid = str(captcha.get("uuid") or "") or None
             active = bool(captcha.get("active")) or bool(uuid)

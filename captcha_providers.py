@@ -73,12 +73,32 @@ def solver_settings(base_dir: Any) -> Dict[str, Any]:
     return solver if isinstance(solver, dict) else {}
 
 
+def settings_files(base_dir: Any) -> List[Path]:
+    """``config/settings.json`` + har ``config/settings_<uid>.json``."""
+    folder = engine_dir(base_dir) / "config"
+    files: List[Path] = []
+    main = folder / "settings.json"
+    if main.is_file():
+        files.append(main)
+    try:
+        for path in sorted(folder.glob("settings_*.json")):
+            if path.is_file():
+                files.append(path)
+    except Exception:
+        pass
+    return files
+
+
 def update_solver_settings(base_dir: Any, patch: Dict[str, Any]) -> bool:
-    """Sirf diye gaye fields update karta hai; baaki file as-is rehti hai."""
+    """Sirf diye gaye fields update karta hai; baaki file as-is rehti hai.
+
+    File na ho to bana deta hai — pehle yahan chupchap ``False`` return hota
+    tha aur panel "key added" dikha kar kuch save nahi karta tha.
+    """
     path = settings_path(base_dir)
     cfg = _read_json(path)
     if not cfg:
-        return False
+        cfg = {}
     security = cfg.setdefault("security", {})
     if not isinstance(security, dict):
         security = {}
@@ -92,8 +112,8 @@ def update_solver_settings(base_dir: Any, patch: Dict[str, Any]) -> bool:
         if solver.get(key) != value:
             solver[key] = value
             changed = True
-    if changed:
-        _atomic_write(path, cfg)
+    if changed or not path.is_file():
+        _atomic_write(path, cfg)  # file na ho to bana do (silent fail band)
     return changed
 
 
@@ -205,17 +225,60 @@ def save_yescaptcha_entries(base_dir: Any, entries: Sequence[Dict[str, Any]]) ->
     _sync_yescaptcha_settings(base_dir, entries)
 
 
-def _sync_yescaptcha_settings(base_dir: Any, entries: Sequence[Dict[str, Any]]) -> None:
-    """Engine ke liye ``yescaptcha_api_key`` + ``yescaptcha_api_keys`` sync."""
+def solver_patch_for_entries(entries: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Vault entries → settings patch (ready keys pehle)."""
     ready = [e["key"] for e in entries if str(e.get("status") or "ready") != "exhausted"]
     keys = ready or [e["key"] for e in entries]
-    update_solver_settings(
-        base_dir,
-        {
-            "yescaptcha_api_keys": keys,
-            "yescaptcha_api_key": keys[0] if keys else "",
-        },
-    )
+    return {
+        "yescaptcha_api_keys": keys,
+        "yescaptcha_api_key": keys[0] if keys else "",
+    }
+
+
+def _sync_yescaptcha_settings(base_dir: Any, entries: Sequence[Dict[str, Any]]) -> List[str]:
+    """``yescaptcha_*`` ko **har** settings file me likho (engine inhi ko padhta hai).
+
+    Engine pehle ``settings_<uid>.json`` load karta hai aur usse global settings
+    par **deep-merge** karta hai. Pehle hum sirf global file likhte the, isliye
+    per-account file me pada khaali ``yescaptcha_api_key: ""`` nayi key ko
+    hamesha ke liye mask kar deta tha (panel "added" dikhata rehta tha).
+    """
+    patch = solver_patch_for_entries(entries)
+    if patch.get("yescaptcha_api_key"):
+        order = provider_order(base_dir)
+        if "yescaptcha" not in order:
+            set_provider_order(base_dir, ["yescaptcha"] + order)
+    touched: List[str] = []
+    for path in settings_files(base_dir) or [settings_path(base_dir)]:
+        if update_solver_settings_for(path, dict(patch)):
+            touched.append(path.name)
+    return touched
+
+
+def update_solver_settings_for(path: Path, patch: Dict[str, Any]) -> bool:
+    """``update_solver_settings`` ka per-file version (create-if-missing)."""
+    doc = _read_json(path)
+    security = doc.setdefault("security", {})
+    if not isinstance(security, dict):
+        security = {}
+        doc["security"] = security
+    solver = security.setdefault("captcha_solver", {})
+    if not isinstance(solver, dict):
+        solver = {}
+        security["captcha_solver"] = solver
+    changed = False
+    for key, value in patch.items():
+        if solver.get(key) != value:
+            solver[key] = value
+            changed = True
+    if changed or not path.is_file():
+        _atomic_write(path, doc)
+    return changed or not path.is_file()
+
+
+def sync_yescaptcha_to_settings(base_dir: Any) -> List[str]:
+    """Vault → settings files sync (panel card ke liye file names return)."""
+    return _sync_yescaptcha_settings(base_dir, load_yescaptcha_entries(base_dir))
 
 
 def add_yescaptcha_keys(
@@ -226,13 +289,20 @@ def add_yescaptcha_keys(
     """Naye keys add karo (duplicate skip), balances optional."""
     existing = load_yescaptcha_entries(base_dir)
     seen = {entry["key"] for entry in existing}
-    for index, raw in enumerate(keys):
-        key = str(raw or "").strip()
+    given = [str(raw or "").strip() for raw in keys]
+    for raw, key in zip(keys, given):
         if not key or key in seen:
             continue
         balance = None
-        if balances is not None and index < len(balances):
-            balance = balances[index]
+        if balances is not None:
+            # Balance ko *is key* se match karo (duplicate skip par index shift
+            # na ho) — warna galat key ka balance/status lag jata tha.
+            try:
+                index = given.index(key)
+            except ValueError:
+                index = -1
+            if 0 <= index < len(balances):
+                balance = balances[index]
         existing.append(
             {
                 "key": key,
