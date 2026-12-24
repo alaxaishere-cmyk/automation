@@ -423,3 +423,121 @@ def steps_summary(steps: Sequence[Dict[str, Any]]) -> str:
     return " · ".join(
         f"{step.get('name')} {format_amount(step.get('amount'))}" for step in steps
     )
+
+
+# ---------------------------------------------------------------- bulk actions
+# Panel ke `!sell all` / `!lb all` / `!wc all` — har account par ek OwO command.
+# OwO ke replies har version me thode alag hote hain, isliye patterns tolerant
+# hain aur "kuch nahi tha" case alag se pakda jata hai.
+
+BULK_COMMANDS = {
+    "sell": "owo sell all",
+    "lootbox": "owo lootbox all",
+    "crate": "owo crate all",
+}
+
+BULK_KIND_ALIASES = {
+    "sell": "sell",
+    "sellall": "sell",
+    "lb": "lootbox",
+    "lootbox": "lootbox",
+    "lootboxes": "lootbox",
+    "wc": "crate",
+    "crate": "crate",
+    "crates": "crate",
+    "weaponcrate": "crate",
+}
+
+BULK_COUNT_PATTERNS = {
+    "sell": (
+        re.compile(r"sold\s+\*{0,2}([\d,]+)\*{0,2}\s+animals?", re.IGNORECASE),
+        re.compile(r"sold\s+(?:a\s+total\s+of\s+)?([\d,]+)\s+(?:animals?|pets?)", re.IGNORECASE),
+        re.compile(r"([\d,]+)\s+animals?\s+(?:sold|beche)", re.IGNORECASE),
+    ),
+    "lootbox": (
+        re.compile(r"opened\s+\*{0,2}([\d,]+)\*{0,2}\s+lootbox", re.IGNORECASE),
+        re.compile(r"([\d,]+)\s+lootbox(?:es)?\s+(?:opened|khule)", re.IGNORECASE),
+    ),
+    "crate": (
+        re.compile(r"opened\s+\*{0,2}([\d,]+)\*{0,2}\s+(?:weapon\s+)?crates?", re.IGNORECASE),
+        re.compile(r"([\d,]+)\s+(?:weapon\s+)?crates?\s+(?:opened|khule)", re.IGNORECASE),
+    ),
+}
+
+BULK_GAIN_PATTERNS = (
+    re.compile(r"for\s+\*{0,2}([\d,]+)\*{0,2}\s*(?:<:cowoncy:\d+>|cowoncy)", re.IGNORECASE),
+    re.compile(r"(?:earned|got|received)\s+\*{0,2}([\d,]+)\*{0,2}\s*(?:<:cowoncy:\d+>|cowoncy)", re.IGNORECASE),
+)
+
+BULK_EMPTY_PATTERNS = {
+    "sell": (
+        "don't have any animals",
+        "do not have any animals",
+        "no animals to sell",
+        "you have no animals",
+    ),
+    "lootbox": (
+        "don't have any lootbox",
+        "do not have any lootbox",
+        "no lootboxes",
+        "you have no lootbox",
+    ),
+    "crate": (
+        "don't have any crate",
+        "do not have any crate",
+        "no crates",
+        "you have no crate",
+        "don't have any weapon crate",
+    ),
+}
+
+
+def normalize_bulk_kind(kind: str) -> Optional[str]:
+    """``sell`` / ``lb`` / ``wc`` → canonical kind (``None`` = unknown)."""
+    key = re.sub(r"[^a-z]", "", str(kind or "").lower())
+    return BULK_KIND_ALIASES.get(key)
+
+
+def bulk_command(kind: str) -> Optional[str]:
+    """Canonical kind → OwO command (``None`` = unknown kind)."""
+    canonical = normalize_bulk_kind(kind)
+    return BULK_COMMANDS.get(canonical) if canonical else None
+
+
+def parse_bulk_reply(text: str, kind: str) -> Dict[str, Any]:
+    """``owo sell all`` / ``owo lootbox all`` / ``owo crate all`` ka reply.
+
+    Returns ``{"count", "cowoncy", "empty", "matched"}`` — ``matched`` batata
+    hai ki reply samajh aaya ya nahi (panel "⚠️ samajh nahi aaya" dikhata hai).
+    """
+    body = str(text or "")
+    out: Dict[str, Any] = {"count": None, "cowoncy": None, "empty": False, "matched": False}
+    canonical = normalize_bulk_kind(kind)
+    if not body or not canonical:
+        return out
+
+    lowered = body.lower()
+    for needle in BULK_EMPTY_PATTERNS.get(canonical, ()):
+        if needle in lowered:
+            out["empty"] = True
+            out["matched"] = True
+            out["count"] = 0
+            if canonical == "sell":
+                out["cowoncy"] = 0
+            return out
+
+    for pattern in BULK_COUNT_PATTERNS.get(canonical, ()):
+        match = pattern.search(body)
+        if match:
+            out["count"] = parse_number(match.group(1))
+            out["matched"] = out["count"] is not None
+            break
+
+    if canonical == "sell":
+        for pattern in BULK_GAIN_PATTERNS:
+            match = pattern.search(body)
+            if match:
+                out["cowoncy"] = parse_number(match.group(1))
+                break
+
+    return out
