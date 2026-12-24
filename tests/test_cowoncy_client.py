@@ -118,6 +118,58 @@ class TestQueue(unittest.TestCase):
             self.assertEqual(rows[0]["name"], "Alpha#1")
             self.assertEqual(len(rows), 2)
 
+    def _stats_base(self, tmp, doc):
+        base = Path(tmp)
+        (base / "data").mkdir(parents=True, exist_ok=True)
+        (base / "data" / "stats.json").write_text(json.dumps(doc))
+        return base
+
+    def test_staleness_flags_old_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self._stats_base(
+                tmp,
+                {
+                    "111": {"current_cash": 500, "last_cash_update": 0},
+                    "222": {"current_cash": 900, "last_cash_update": 1_000_000},
+                },
+            )
+            rows = cc.read_balances(base, {}, stale_hours=6, now=1_000_000 + 60)
+            by_uid = {row["uid"]: row for row in rows}
+            self.assertTrue(by_uid["111"]["stale"])     # timestamp 0 = purana
+            self.assertFalse(by_uid["222"]["stale"])    # 1 min purana = fresh
+
+    def test_only_uids_filters_old_accounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self._stats_base(
+                tmp,
+                {
+                    "111": {"current_cash": 500},
+                    "999": {"current_cash": 999_999},
+                },
+            )
+            rows = cc.read_balances(base, {}, only_uids={"111"})
+            self.assertEqual([row["uid"] for row in rows], ["111"])
+
+    def test_balance_rows_covers_configured_accounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self._stats_base(tmp, {"111": {"current_cash": 500}})
+            rows = cc.balance_rows(
+                base, {"111": "killer1", "222": "acc2"}, stale_hours=6
+            )
+            by_name = {row["name"]: row for row in rows}
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(by_name["killer1"]["has_data"])
+            self.assertFalse(by_name["acc2"]["has_data"])  # no data, not fake 0
+
+    def test_hidden_records_counts_old_accounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self._stats_base(
+                tmp,
+                {"111": {"current_cash": 1}, "888": {}, "999": {}},
+            )
+            self.assertEqual(cc.hidden_records(base, {"111": "killer1"}), 2)
+            self.assertEqual(cc.hidden_records(base, {}), 0)
+
     def test_submit_rejects_non_mapping(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ValueError):
