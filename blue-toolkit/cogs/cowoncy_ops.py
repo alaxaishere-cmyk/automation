@@ -33,7 +33,9 @@ try:
         format_amount,
         is_give_prompt,
         parse_bulk_reply,
+        message_text,
         parse_zoo,
+        zoo_pages,
         parse_cash,
         parse_give,
         v2_prompt_text,
@@ -57,7 +59,13 @@ except Exception:  # pragma: no cover - path safety
     def parse_bulk_reply(text: str, kind: str):  # type: ignore
         return {"count": None, "cowoncy": None, "empty": False, "matched": False}
 
-    def parse_zoo(text: str):  # type: ignore
+    def parse_zoo(text: str, emoji_names=None):  # type: ignore
+        return {}
+
+    def message_text(content, embeds=None):  # type: ignore
+        return str(content or "")
+
+    def zoo_pages(text: str):  # type: ignore
         return {}
 
     def bulk_command(kind: str):  # type: ignore
@@ -102,6 +110,8 @@ ZOO_ENGINE = "zoo-1"
 # Bulk/zoo chal raha ho to us account ke SAARE OwO replies inbox me jayein —
 # warna "opens 12 weapon crates" jaisa reply keyword filter me drop ho jata tha.
 _CAPTURE: Dict[str, float] = {}
+_EMOJI_NAMES: Dict[str, str] = {}
+_EMOJI_NAMES_LOADED = False
 INBOX_KEYWORDS = (
     "cowoncy", "gave", "give",
     "open", "opens", "opened", "sold", "sell",
@@ -396,6 +406,76 @@ class CowoncyOps(commands.Cog):
         return {"ok": False, "error": f"unknown action '{action}'"}
 
     # ------------------------------------------------------------------ zoo
+    def _emoji_names(self) -> Dict[str, str]:
+        """``utils/emojis.json`` → ``{":bee:": "bee", "<:bee:1>": "bee"}``."""
+        global _EMOJI_NAMES_LOADED
+        if _EMOJI_NAMES_LOADED:
+            return _EMOJI_NAMES
+        _EMOJI_NAMES_LOADED = True
+        base = str(getattr(self.bot, "base_dir", "") or ".")
+        candidates = [
+            os.path.join("utils", "emojis.json"),
+            os.path.join(base, "utils", "emojis.json"),
+        ]
+        for path in candidates:
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    doc = json.load(handle)
+            except Exception:
+                continue
+            if isinstance(doc, dict):
+                for key, meta in doc.items():
+                    name = (meta or {}).get("name") if isinstance(meta, dict) else None
+                    if not name:
+                        continue
+                    _EMOJI_NAMES[str(key)] = str(name).lower()
+                    _EMOJI_NAMES[f":{str(name).lower()}:"] = str(name).lower()
+            break
+        return _EMOJI_NAMES
+
+    async def _zoo_once(
+        self, bot: Any, uid: str, channel: Any, arg: str, wait: float
+    ) -> "tuple[Dict[str, int], str]":
+        """Ek ``owo zoo [page]`` → (animals, raw text)."""
+        command = "owo zoo" if not arg else f"owo zoo {arg}"
+        since = time.time()
+        capture_open(uid, wait + 10.0)
+        try:
+            await bot.send_message(command, target_channel_id=channel)
+        except Exception as exc:
+            capture_close(uid)
+            self._log(f"[REMOTE] zoo send fail ({uid}): {exc}")
+            return {}, ""
+        animals: Dict[str, int] = {}
+        raw = ""
+        names = self._emoji_names()
+        deadline = time.time() + wait
+        saw_zoo_text = False
+        while time.time() < deadline:
+            texts = _owo_texts(uid, since)
+            for text in reversed(texts):
+                found = parse_zoo(text, names)
+                if found:
+                    animals, raw = found, text
+                    break
+            if animals:
+                break
+            # Zoo ka reply aa gaya par animals nahi ("zoo khaali") — 30s na ruko.
+            if any(
+                ("zoo" in str(t).lower()) or ("don't have any animal" in str(t).lower())
+                for t in texts
+            ):
+                if saw_zoo_text and time.time() > since + 4.0:
+                    raw = texts[-1] if texts else ""
+                    break
+                saw_zoo_text = True
+            await asyncio.sleep(BULK_REPLY_POLL_SEC)
+        capture_close(uid)
+        if not raw:
+            texts = _owo_texts(uid, since)
+            raw = texts[-1] if texts else ""
+        return animals, raw
+
     async def _action_zoo(self, request: Dict[str, Any]) -> Dict[str, Any]:
         """Har account se ``owo zoo`` — animals + counts (sell preview ke liye)."""
         wanted = {str(uid) for uid in (request.get("uids") or [])}
@@ -408,6 +488,7 @@ class CowoncyOps(commands.Cog):
 
         gap = _clamp(request.get("gap_sec", 4.0), 2.0, 20.0)
         wait = _clamp(request.get("wait_sec", ZOO_WAIT_SEC), 8.0, 60.0)
+        max_pages = int(_clamp(request.get("max_pages", 5), 1.0, 10.0))
         started = time.time()
         rows: List[Dict[str, Any]] = []
 
@@ -419,30 +500,19 @@ class CowoncyOps(commands.Cog):
                 rows.append({"uid": uid, "name": name, "error": "channel set nahi hai"})
                 continue
 
-            since = time.time()
-            capture_open(uid, wait + 10.0)
-            try:
-                await bot.send_message("owo zoo", target_channel_id=channel)
-            except Exception as exc:
-                capture_close(uid)
-                rows.append({"uid": uid, "name": name, "error": f"send fail: {exc}"})
-                continue
-
-            animals: Dict[str, int] = {}
-            raw = ""
-            deadline = time.time() + wait
-            while time.time() < deadline:
-                texts = _owo_texts(uid, since)
-                for text in reversed(texts):
-                    found = parse_zoo(text)
-                    if found:
-                        animals = found
-                        raw = text
+            animals, raw = await self._zoo_once(bot, uid, channel, "", wait)
+            pages = zoo_pages(raw)
+            if animals and pages and pages.get("total", 1) > 1:
+                for page in range(2, min(int(pages["total"]), max_pages) + 1):
+                    await asyncio.sleep(gap)
+                    more, raw_page = await self._zoo_once(
+                        bot, uid, channel, str(page), wait
+                    )
+                    if not more:
                         break
-                if animals:
-                    break
-                await asyncio.sleep(BULK_REPLY_POLL_SEC)
-            capture_close(uid)
+                    raw = f"{raw}\n{raw_page}".strip()
+                    for key, value in more.items():
+                        animals[key] = max(animals.get(key, 0), int(value))
 
             row: Dict[str, Any] = {"uid": uid, "name": name}
             if animals:
@@ -452,10 +522,13 @@ class CowoncyOps(commands.Cog):
                 ]
                 row["total"] = sum(animals.values())
                 row["zoo"] = True
+                if pages:
+                    row["pages"] = pages
             else:
-                texts = _owo_texts(uid, since)
                 row["error"] = "zoo reply nahi mila / parse nahi hua"
-                row["raw"] = (texts[-1][:300] if texts else "")
+                row["raw"] = (raw or "")[:300]
+                if pages:
+                    row["pages"] = pages
             rows.append(row)
             self._log(f"[REMOTE] zoo · {name}: {row.get('total')} animals")
 
@@ -1257,7 +1330,8 @@ class CowoncyOps(commands.Cog):
             content = str(getattr(message, "content", "") or "")
             components = getattr(message, "components", None) or []
             flat = self._flat_components(components)
-            text = content or ""
+            # Embed bhi padho — `owo zoo` ka reply embed me aata hai.
+            text = message_text(content, getattr(message, "embeds", None))
             extra = v2_prompt_text(flat)
             if extra:
                 text = f"{text}\n{extra}".strip()
@@ -1318,7 +1392,7 @@ class CowoncyOps(commands.Cog):
                 return
             components = parse_v2_message(data) or []
             content = str(data.get("content") or "")
-            text = content
+            text = message_text(content, data.get("embeds"))
             extra = v2_prompt_text(components)
             if extra:
                 text = f"{text}\n{extra}".strip()

@@ -206,6 +206,29 @@ class ZooPreviewTests(unittest.TestCase):
         body = "\n".join(bulk_ops.preview_lines(rows, limit=25))
         self.assertIn("+5 more", body)
 
+    def test_failed_row_shows_owo_raw_snippet(self):
+        rows = [
+            {
+                "uid": "1",
+                "name": "acc.",
+                "error": "zoo reply nahi mila / parse nahi hua",
+                "raw": "**acc.'s zoo!** something odd",
+            }
+        ]
+        body = "\n".join(bulk_ops.preview_lines(rows))
+        self.assertIn("something odd", body)
+
+    def test_names_have_trailing_dot_stripped(self):
+        rows = [{"uid": "1", "name": "i_m_rocky_bhai.", "animals": [{"name": "bee", "count": 1}]}]
+        body = "\n".join(bulk_ops.preview_lines(rows))
+        self.assertIn("`i_m_rocky_bhai`", body)
+        self.assertNotIn("i_m_rocky_bhai.`", body)
+
+    def test_clean_name_helper(self):
+        self.assertEqual(bulk_ops.clean_name(" acc.  "), "acc")
+        self.assertEqual(bulk_ops.clean_name(""), "?")
+        self.assertEqual(bulk_ops.clean_name(None), "?")
+
     def test_zoo_running_eta(self):
         body = "\n".join(bulk_ops.zoo_running_lines(3, gap_sec=4))
         self.assertIn("zoo check", body)

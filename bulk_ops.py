@@ -82,10 +82,17 @@ def accent_of(kind: str) -> int:
 
 
 # --------------------------------------------------------------------- cards
+def clean_name(value: Any) -> str:
+    """``i_m_rocky_bhai.`` → ``i_m_rocky_bhai`` (accounts.json ke trailing dot)."""
+    text = str(value or "").strip()
+    text = text.rstrip(" ._-–—")
+    return text or "?"
+
+
 def _one_line_names(names: Sequence[str], *, limit: int = 12) -> List[str]:
     rows: List[str] = []
     for name in list(names)[:limit]:
-        rows.append(f"» `{name}`")
+        rows.append(f"» `{clean_name(name)}`")
     if len(names) > limit:
         rows.append(f"… +{len(names) - limit} more")
     return rows
@@ -178,7 +185,7 @@ def result_lines(
 
     lines.append(SEP)
     for row in list(rows)[:limit]:
-        name = str(row.get("name") or row.get("uid") or "?")
+        name = clean_name(row.get("name") or row.get("uid"))
         if row.get("error") and not row.get("matched"):
             piece = f"» `{name}` — ⚠️ {row.get('error')}"
             snippet = str(row.get("reply") or "").strip().replace("\n", " ")
@@ -257,11 +264,15 @@ def preview_lines(
     body_rows: List[str] = []
 
     for row in rows:
-        name = str(row.get("name") or row.get("uid") or "?")
+        name = clean_name(row.get("name") or row.get("uid"))
         animals = row.get("animals") or []
         if row.get("error") or not animals:
             failed += 1
-            body_rows.append(f"» `{name}` — ⚠️ {row.get('error') or 'zoo khaali / parse nahi hua'}")
+            piece = f"» `{name}` — ⚠️ {row.get('error') or 'zoo khaali / parse nahi hua'}"
+            snippet = str(row.get("raw") or "").strip().replace("\n", " ")
+            if snippet:
+                piece += f" · \"{snippet[:70]}\""
+            body_rows.append(piece)
             continue
         ok += 1
         est = animal_prices.estimate(animals, prices=prices)
