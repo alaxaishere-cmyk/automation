@@ -83,8 +83,8 @@ class CaptchalyService:
             self._log("ERROR", f"Failed to get Captchaly balance: {exc}")
             return 0
 
-    @staticmethod
-    def _extract_token(payload):
+    def _extract_token(self, payload):
+        """Token nikaalo — instance method hona zaroori hai (``self.last_error``)."""
         if not isinstance(payload, dict):
             if self.last_error is None:
                 self.last_error = "no_token"
