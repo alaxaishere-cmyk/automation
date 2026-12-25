@@ -325,10 +325,13 @@ class WebSolver:
                 continue
 
             self._build_service(service_name)
+            # Har provider ka apna error — purane provider ka "keys_exhausted"
+            # leak hone se card/log par galat wajah dikhti thi.
+            self.last_solve_error = None
 
             self._log("SYS", f"Auto-solve using {service_name.capitalize()}...")
             for attempt in range(1, max(1, tries) + 1):
-                ok = await self._attempt_solve(service_name, attempt)
+                ok = await self._attempt_solve(service_name, attempt, page_url)
                 if ok:
                     return True
                 if attempt < tries:
@@ -655,6 +658,7 @@ class WebSolver:
         credits hote hi solve fail ho jata tha (jabki vault me aur keys thi).
         Captchaly wala wahi pattern yahan bhi lagaya gaya hai.
         """
+        self.last_solve_error = None
         entries = self._yescaptcha_keys()
         if not entries:
             self.last_solve_error = "no_key"
@@ -669,7 +673,7 @@ class WebSolver:
             self.service.site_key = self.site_key
             self._log("SYS", f"Auto-solve using Yescaptcha ({mask_key(key)})...")
             for attempt in range(1, max(1, tries) + 1):
-                ok = await self._attempt_solve("yescaptcha", attempt)
+                ok = await self._attempt_solve("yescaptcha", attempt, page_url)
                 if ok:
                     self._remember_yescaptcha_key(key)
                     return True
@@ -822,6 +826,7 @@ class WebSolver:
         not an error: mark it, take the next one and keep going on the *same*
         challenge. Only when every key is empty do we report failure.
         """
+        self.last_solve_error = None
         pool = self.key_pool
         pool.sync_from_settings()
         try:
@@ -856,7 +861,7 @@ class WebSolver:
             )
 
             for attempt in range(1, tries + 1):
-                ok = await self._attempt_solve("captchaly", attempt)
+                ok = await self._attempt_solve("captchaly", attempt, page_url)
                 if ok:
                     pool.spend(key)
                     pool.write_settings_key(key)
@@ -883,7 +888,13 @@ class WebSolver:
         self.last_solve_error = "keys_exhausted" if pool.exhausted() else self.last_solve_error
         return False
 
-    async def _attempt_solve(self, service_name, attempt):
+    async def _attempt_solve(self, service_name, attempt, page_url=None):
+        """``page_url`` = OwO ka asli captcha link (root nahi).
+
+        Pehle ye parameter nahi tha par body me ``page_url`` use ho raha tha,
+        isliye OAuth fallback har baar ``name 'page_url' is not defined`` se
+        crash hota tha aur paid solver tak baat hi nahi pahunchti thi.
+        """
         self.last_solve_error = None
         headers = {
             "Authorization": self.bot.token,
@@ -1142,7 +1153,23 @@ class WebSolver:
                 return False
 
 
+def _headless_host() -> bool:
+    """VPS par DISPLAY nahi hota — browser kholne ki koshish bekaar hai.
+
+    Pehle xdg-open/webbrowser try hote the, fail hote the aur log me sirf
+    "Opening Auth Login..." dikhta tha (user ke paas click karne layak link
+    bhi nahi aata tha). Ab headless par seedha link log karte hain.
+    """
+    if os.name == "nt" or sys.platform == "darwin":
+        return False
+    return not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
 def _open_url(url, bot):
+    if _headless_host() and not getattr(bot, "is_mobile", False):
+        bot.log("SECURITY", f"Manual solve link (headless VPS): {url}")
+        bot.log("SYS", "Headless host — browser nahi khol sakte; link manually kholo.")
+        return
     if getattr(bot, "is_mobile", False):
         try:
             subprocess.Popen(["termux-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
