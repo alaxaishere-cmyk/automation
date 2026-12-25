@@ -348,7 +348,7 @@ class Security(commands.Cog):
                 if sol_cfg.get("enabled", True) and has_key:
                     service_name = self.bot.web_solver.active_service_name.capitalize()
                     self.bot.log("SYS", f"Attempting {service_name} auto-solve for DM...")
-                    autosolved = await self.bot.web_solver.auto_verify()
+                    autosolved = await self.bot.web_solver.auto_verify(page_url=captcha_url)
                     if autosolved:
                         self._release_solve()
                         self.bot.log("SUCCESS", f"{service_name} solved successfully (DM)!")
@@ -465,7 +465,7 @@ class Security(commands.Cog):
                     if sol_cfg.get("enabled", True) and has_key:
                         service_name = self.bot.web_solver.active_service_name.capitalize()
                         self.bot.log("SYS", f"Attempting {service_name} auto-solve...")
-                        autosolved = await self.bot.web_solver.auto_verify()
+                        autosolved = await self.bot.web_solver.auto_verify(page_url=captcha_url)
                         if autosolved:
                             self._release_solve()
                             self.bot.log("SUCCESS", f"{service_name} solved successfully!")
@@ -563,7 +563,7 @@ class Security(commands.Cog):
             if sol_cfg.get("enabled", True) and has_key:
                 service_name = self.bot.web_solver.active_service_name.capitalize()
                 self.bot.log("SYS", f"Attempting {service_name} auto-solve...")
-                autosolved = await self.bot.web_solver.auto_verify()
+                autosolved = await self.bot.web_solver.auto_verify(page_url=captcha_url)
                 if autosolved:
                     self._release_solve()
                     self.bot.log("SUCCESS", f"{service_name} solved successfully!")
