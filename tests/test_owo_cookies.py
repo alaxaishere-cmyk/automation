@@ -185,6 +185,100 @@ class CookieTtlTests(unittest.TestCase):
         self.assertFalse(vault.touch_cookie(base, "bluex_001")["ok"])
 
 
+class CookieDeadProbeTests(unittest.TestCase):
+    """401/403 probe = cookie turant dead (pehle 24h tak 'live' dikhti thi)."""
+
+    def tearDown(self):
+        import os
+
+        os.environ.pop("OWO_COOKIE_MAX_AGE_H", None)
+
+    def test_probe_ok_is_sliding_ttl(self):
+        now = 1_700_000_000.0
+        entry = {"cookie": "a=1", "saved_at": now - 3600, "invalid_at": now - 60}
+        out = vault.apply_probe(entry, {"ok": True, "status": 200, "username": "KILLER"}, now)
+        self.assertEqual(out["saved_at"], now)
+        self.assertEqual(out["last_ok"], now)
+        self.assertNotIn("invalid_at", out)
+        self.assertTrue(out["last_probe"]["ok"])
+        self.assertEqual(out["last_probe"]["username"], "KILLER")
+
+    def test_probe_401_marks_dead_immediately(self):
+        now = 1_700_000_000.0
+        entry = {"cookie": "a=1", "saved_at": now - 60}
+        out = vault.apply_probe(entry, {"ok": False, "status": 401, "error": "unauthorized"}, now)
+        self.assertEqual(out["invalid_at"], now)
+        self.assertEqual(out["invalid_status"], 401)
+        self.assertEqual(vault.cookie_age(out), float("inf"))
+        self.assertEqual(vault.remaining_ttl(out), 0)
+
+    def test_probe_network_blip_keeps_cookie_alive(self):
+        import time
+
+        now = time.time()
+        entry = {"cookie": "a=1", "saved_at": now - 30}
+        out = vault.apply_probe(entry, {"ok": False, "status": 0, "error": "timeout"}, now)
+        self.assertNotIn("invalid_at", out)
+        self.assertFalse(out["last_probe"]["ok"])
+        self.assertEqual(vault.remaining_ttl(out) > 0, True)
+
+    def test_status_rows_show_dead_and_probe(self):
+        import time
+
+        base = _make_base()
+        now = time.time()
+        vault.save_cookies(
+            base,
+            {
+                "111111111111111111": {
+                    "cookie": "a=1",
+                    "saved_at": now - 120,
+                    "invalid_at": now - 60,
+                    "invalid_status": 403,
+                    "invalid_reason": "http_403",
+                    "last_probe": {"at": now - 60, "ok": False, "status": 403},
+                },
+                "222222222222222222": {
+                    "cookie": "b=2",
+                    "saved_at": now - 60,
+                    "last_probe": {"at": now - 60, "ok": True, "status": 200},
+                },
+            },
+        )
+        rows = {row["name"]: row for row in vault.status_rows(base)}
+        self.assertEqual(rows["bluex_001"]["state"], "dead")
+        self.assertIn("403", rows["bluex_001"]["reason"])
+        self.assertEqual(rows["manishh0406"]["state"], "live")
+        self.assertTrue(rows["manishh0406"]["probe"]["ok"])
+
+        text, live = vault.status_text(base)
+        self.assertEqual(live, 1)
+        self.assertIn("💀", text)
+        self.assertIn("probe ❌", text)
+        self.assertIn("probe ✅", text)
+
+    def test_touch_clears_dead_state(self):
+        import time
+
+        base = _make_base()
+        vault.save_cookies(
+            base,
+            {
+                "111111111111111111": {
+                    "cookie": "a=1",
+                    "saved_at": time.time() - 120,
+                    "invalid_at": time.time() - 60,
+                    "invalid_reason": "http_401",
+                }
+            },
+        )
+        rows = {row["name"]: row for row in vault.status_rows(base)}
+        self.assertEqual(rows["bluex_001"]["state"], "dead")
+        self.assertTrue(vault.touch_cookie(base, "bluex_001")["ok"])
+        rows = {row["name"]: row for row in vault.status_rows(base)}
+        self.assertEqual(rows["bluex_001"]["state"], "live")
+
+
 class PasteAndProbeTests(unittest.TestCase):
     """paste_and_probe: store -> probe -> roll back when the cookie is dead."""
 

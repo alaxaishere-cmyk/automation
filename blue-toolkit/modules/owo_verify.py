@@ -340,6 +340,10 @@ class OwOVerifier:
         entry = payload.get(self._cache_key()) or {}
         cookie = str(entry.get("cookie") or "")
         saved = float(entry.get("saved_at") or 0)
+        # Panel ne probe me 401/403 dekha? To cookie abhi dead hai — TTL ka
+        # intezaar mat karo (warna OAuth/captcha route late milta hai).
+        if entry.get("invalid_at"):
+            return ""
         if not cookie or (time.time() - saved) > _env_cookie_max_age():
             return ""
         return cookie

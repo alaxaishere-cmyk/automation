@@ -1470,8 +1470,9 @@ def build_cookie_status_embed(bot: "VPSControllerBot") -> discord.Embed:
         f"🍪 OwO Cookie Vault — {live} live",
         (
             f"{text}\n\n"
-            "✅ live — OAuth ki zaroorat nahi (6h TTL)\n"
+            f"✅ live — OAuth ki zaroorat nahi ({owo_cookies.human_ttl(owo_cookies.cookie_ttl_sec())} sliding TTL)\n"
             "⚪ none — cookie paste karo (`🍪 Cookie` button)\n"
+            "💀 dead — OwO ne reject kiya (401/403), turant naya paste karo\n"
             "❌ expired — dobara paste karo\n\n"
             "**Cookie kahan se:** owobot.com → F12 → Network → `api/auth` → "
             "Headers → Request Headers → `cookie` → Copy value"
@@ -3832,6 +3833,7 @@ class VPSControllerBot(commands.Bot):
         base = owo_cookie_dir(self)
         doc = owo_cookies.load_cookies(base)
         touched = dead = 0
+        changed = False
         now = time.time()
         for uid, entry in list(doc.items()):
             entry = entry if isinstance(entry, dict) else {}
@@ -3839,20 +3841,20 @@ class VPSControllerBot(commands.Bot):
             if not cookie:
                 continue
             result = owo_cookies.probe_cookie(cookie)
+            updated = owo_cookies.apply_probe(entry, result, now)
+            doc[uid] = updated
+            changed = True
             if result.get("ok"):
-                entry = dict(entry)
-                entry["saved_at"] = now
-                entry["last_ok"] = now
-                entry["last_probe"] = {
-                    "at": now,
-                    "username": result.get("username") or "",
-                    "captcha_active": bool(result.get("captcha_active")),
-                }
-                doc[uid] = entry
                 touched += 1
-            else:
+            elif updated.get("invalid_at"):
+                # 401/403 = OwO ne khud reject kiya → cookie turant dead.
+                # Pehle sirf counter badhta tha aur cookie 24h tak "live"
+                # dikhti rehti thi (account chup-chaap fail hota raha).
                 dead += 1
-        if touched:
+                logger.info(
+                    "Cookie dead: %s (http %s)", uid, updated.get("invalid_status")
+                )
+        if changed:
             owo_cookies.save_cookies(base, doc)
         return touched, dead
 
