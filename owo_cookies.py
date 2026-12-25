@@ -184,14 +184,63 @@ def save_cookies(base_dir: Any, doc: Dict[str, Any]) -> None:
 
 
 def cookie_age(entry: Dict[str, Any]) -> float:
+    """Cookie ki "umar". OwO ne reject kiya ho to turant ``inf`` (expired).
+
+    Pehle sirf ``saved_at`` dekha jata tha — 401/403 ke baad bhi cookie
+    24h tak "live" dikhti thi aur account chup-chaap fail karta rehta tha.
+    """
+    if entry.get("invalid_at"):
+        return float("inf")
     try:
         return max(0.0, time.time() - float(entry.get("saved_at") or 0))
     except (TypeError, ValueError):
         return float("inf")
 
 
+#: Probe statuses jinka matlab "cookie mar chuki hai" (OwO ne khud reject kiya).
+COOKIE_DEAD_STATUSES = (401, 403)
+
+
+def apply_probe(
+    entry: Optional[Dict[str, Any]], probe: Dict[str, Any], now: Optional[float] = None
+) -> Dict[str, Any]:
+    """Cookie entry ko ek live probe ke hisaab se update karo (pure function).
+
+    - ``ok`` → sliding TTL: ``saved_at`` aage, invalid marks saaf
+    - ``401/403`` → cookie **dead**, ``invalid_at`` set (turant expired)
+    - network blip → sirf ``last_probe`` me fail likho, TTL mat chhedo
+    """
+    at = float(now or time.time())
+    out = dict(entry or {})
+    probe = dict(probe or {})
+    ok = bool(probe.get("ok"))
+    status = int(probe.get("status") or 0)
+    error = str(probe.get("error") or "")
+    out["last_probe"] = {
+        "at": at,
+        "ok": ok,
+        "status": status,
+        "error": error,
+        "username": str(probe.get("username") or ""),
+    }
+    if ok:
+        out["saved_at"] = at
+        out["last_ok"] = at
+        for key in ("invalid_at", "invalid_status", "invalid_reason"):
+            out.pop(key, None)
+        return out
+    if status in COOKIE_DEAD_STATUSES:
+        out["invalid_at"] = at
+        out["invalid_status"] = status
+        out["invalid_reason"] = error or f"http_{status}"
+    return out
+
+
 def remaining_ttl(entry: Dict[str, Any]) -> int:
-    return max(0, int(cookie_ttl_sec() - cookie_age(entry)))
+    age = cookie_age(entry)
+    if age == float("inf"):  # dead cookie (OwO ne reject kiya)
+        return 0
+    return max(0, int(cookie_ttl_sec() - age))
 
 
 def touch_cookie(base_dir: Any, account: str, at: Optional[float] = None) -> Dict[str, Any]:
@@ -209,8 +258,12 @@ def touch_cookie(base_dir: Any, account: str, at: Optional[float] = None) -> Dic
     entry = doc.get(uid)
     if not isinstance(entry, dict) or not entry.get("cookie"):
         return {"ok": False, "error": "is account ka koi cached cookie nahi hai"}
-    entry["saved_at"] = float(at or time.time())
+    stamp = float(at or time.time())
+    entry["saved_at"] = stamp
     entry["touched_at"] = time.time()
+    entry["last_ok"] = stamp
+    for key in ("invalid_at", "invalid_status", "invalid_reason"):
+        entry.pop(key, None)
     doc[uid] = entry
     save_cookies(base_dir, doc)
     return {
@@ -287,12 +340,28 @@ def status_rows(base_dir: Any) -> List[Dict[str, Any]]:
         name = account_name(row) or "?"
         uid = account_uid(row) or ""
         entry = cookies.get(uid) if uid else None
+        probe: Dict[str, Any] = {}
+        reason = ""
         if entry:
             ttl = remaining_ttl(entry)
-            state = "live" if ttl > 0 else "expired"
+            probe = dict(entry.get("last_probe") or {})
+            if entry.get("invalid_at"):
+                state = "dead"
+                reason = str(entry.get("invalid_reason") or "OwO ne reject kiya")
+            else:
+                state = "live" if ttl > 0 else "expired"
         else:
             ttl, state = 0, "none"
-        out.append({"name": name, "uid": uid or "?", "ttl": ttl, "state": state})
+        out.append(
+            {
+                "name": name,
+                "uid": uid or "?",
+                "ttl": ttl,
+                "state": state,
+                "probe": probe,
+                "reason": reason,
+            }
+        )
     return out
 
 
@@ -301,16 +370,29 @@ def status_text(base_dir: Any) -> Tuple[str, int]:
     rows = status_rows(base_dir)
     if not rows:
         return (f"accounts.json nahi mila: `{accounts_path(base_dir)}`", 0)
-    icons = {"live": "✅", "expired": "❌", "none": "⚪"}
+    icons = {"live": "✅", "expired": "❌", "dead": "💀", "none": "⚪"}
     lines = []
     live = 0
     for row in rows:
         if row["state"] == "live":
             live += 1
             ttl_txt = human_ttl(row["ttl"])
+        elif row["state"] == "none":
+            ttl_txt = "—"
+        elif row["state"] == "dead":
+            ttl_txt = f"dead — {row.get('reason') or 'OwO reject'}"
         else:
-            ttl_txt = "—" if row["state"] == "none" else "expired"
-        lines.append(f"{icons[row['state']]} `{row['name']}` — {ttl_txt}")
+            ttl_txt = "expired"
+        probe = row.get("probe") or {}
+        probe_txt = ""
+        if probe.get("at"):
+            age = human_ttl(time.time() - float(probe["at"]))
+            mark = "✅" if probe.get("ok") else "❌"
+            detail = ""
+            if not probe.get("ok"):
+                detail = f" ({probe.get('status') or probe.get('error') or 'fail'})"
+            probe_txt = f" · probe {mark} {age} pehle{detail}"
+        lines.append(f"{icons[row['state']]} `{row['name']}` — {ttl_txt}{probe_txt}")
     return ("\n".join(lines), live)
 
 
