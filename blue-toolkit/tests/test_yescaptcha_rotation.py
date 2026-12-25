@@ -71,7 +71,7 @@ class RotationTests(unittest.TestCase):
             solver = self._prepare(tmp.name, "dead-key", ["dead-key", "live-key"])
             seen = []
 
-            async def fake_attempt(self, service_name, attempt):
+            async def fake_attempt(self, service_name, attempt, page_url=None):
                 seen.append(self.service.api_key)
                 if self.service.api_key == "dead-key":
                     self.last_solve_error = "insufficient"
@@ -97,7 +97,7 @@ class RotationTests(unittest.TestCase):
         with tmp:
             solver = self._prepare(tmp.name, "k1", ["k1", "k2"])
 
-            async def fake_attempt(self, service_name, attempt):
+            async def fake_attempt(self, service_name, attempt, page_url=None):
                 self.last_solve_error = "insufficient"
                 return False
 
@@ -116,7 +116,7 @@ class RotationTests(unittest.TestCase):
             solver._save_yescaptcha_state({"exhausted": ["k1"]})
             seen = []
 
-            async def fake_attempt(self, service_name, attempt):
+            async def fake_attempt(self, service_name, attempt, page_url=None):
                 seen.append(self.service.api_key)
                 return True
 

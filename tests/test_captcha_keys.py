@@ -160,7 +160,7 @@ class InstantSwitchTests(unittest.TestCase):
 
                 used = []
 
-                async def fake_attempt(service_name, attempt):
+                async def fake_attempt(service_name, attempt, page_url=None):
                     key = solver.service.api_key
                     used.append(key)
                     if key == KEY_A:
@@ -201,7 +201,7 @@ class InstantSwitchTests(unittest.TestCase):
 
                 solver.key_pool.refresh = _no_refresh
 
-                async def fake_attempt(service_name, attempt):
+                async def fake_attempt(service_name, attempt, page_url=None):
                     solver.last_solve_error = "insufficient"
                     return False
 
