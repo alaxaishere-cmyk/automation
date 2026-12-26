@@ -28,6 +28,7 @@ def _bot(tmpdir: str, *, strict: bool = True) -> VPSControllerBot:
     bot._access_denied_log = Path(tmpdir) / "data" / "access_denied.jsonl"
     bot._connection = MagicMock(user=MagicMock(id=999))
     bot.is_owner = AsyncMock(return_value=False)
+    bot.allow_app_owner = False
     bot._record_operator = MagicMock()
     return bot
 
@@ -57,6 +58,27 @@ class OwnerGateTests(unittest.TestCase):
     def test_stranger_denied(self):
         self.assertFalse(self._check(_user(STRANGER)))
 
+    def test_app_owner_denied_by_default(self):
+        """App owner/team member bhi OWNER_IDS me na ho to andar nahi aayega."""
+        self.bot.is_owner = AsyncMock(return_value=True)
+        self.assertFalse(self._check(_user(STRANGER)))
+        self.assertEqual(self.bot._cached_owner_ids, set())
+
+    def test_app_owner_allowed_when_flag_on(self):
+        self.bot.allow_app_owner = True
+        self.bot.is_owner = AsyncMock(return_value=True)
+        self.assertTrue(self._check(_user(STRANGER)))
+        self.assertIn(STRANGER, self.bot._cached_owner_ids)
+
+    def test_grant_via_app_owner_is_audited(self):
+        self.bot.allow_app_owner = True
+        self.bot.is_owner = AsyncMock(return_value=True)
+        self.assertTrue(self._check(_user(STRANGER)))
+        lines = self.bot._access_denied_log.read_text(encoding="utf-8").strip().splitlines()
+        entry = json.loads(lines[-1])
+        self.assertEqual(entry["granted_via"], "app_owner_or_team")
+        self.assertEqual(entry["user_id"], STRANGER)
+
     def test_known_operator_no_longer_grants_access(self):
         self.bot._known_operator_ids.add(STRANGER)
         self.assertFalse(self._check(_user(STRANGER)))
@@ -65,8 +87,11 @@ class OwnerGateTests(unittest.TestCase):
         self.bot.allowed_user_ids.add(STRANGER)
         self.assertTrue(self._check(_user(STRANGER)))
 
-    def test_app_owner_allowed(self):
+    def test_app_owner_allowed_only_with_flag(self):
+        """Purana behaviour (hamesha allow) ab opt-in hai — ALLOW_APP_OWNER=1."""
         self.bot.is_owner = AsyncMock(return_value=True)
+        self.assertFalse(self._check(_user(STRANGER)))
+        self.bot.allow_app_owner = True
         self.assertTrue(self._check(_user(STRANGER)))
 
     def test_denied_attempt_is_logged(self):
