@@ -94,6 +94,8 @@ class WebSolver:
         self.auth_url = OAUTH_URL
         self.key_pool = None
         self.last_solve_error: Optional[str] = None
+        # Kaunsa provider actually try hua — card/log me sahi naam dikhe.
+        self.last_solve_provider: Optional[str] = None
         self.gate = CaptchaGate()
         self._cfg_stamp = 0.0
         self._gate_loop_started = False
@@ -659,6 +661,7 @@ class WebSolver:
         Captchaly wala wahi pattern yahan bhi lagaya gaya hai.
         """
         self.last_solve_error = None
+        self.last_solve_provider = "yescaptcha"
         entries = self._yescaptcha_keys()
         if not entries:
             self.last_solve_error = "no_key"
@@ -715,7 +718,14 @@ class WebSolver:
                         f"Yescaptcha attempt {attempt} failed - retrying in {delay}s...",
                     )
                     await asyncio.sleep(delay)
-        self.last_solve_error = "keys_exhausted"
+        # Purana behaviour: hamesha "keys_exhausted" — key theek hone par bhi
+        # galat wajah dikhti thi. Ab "keys_exhausted" sirf tab jab sach me koi
+        # usable key na bachi ho, warna asli error report hoti hai.
+        remaining = [e for e in self._yescaptcha_keys() if not e["exhausted"]]
+        if not remaining:
+            self.last_solve_error = "keys_exhausted"
+        else:
+            self.last_solve_error = self.last_solve_error or "solve_failed"
         return False
 
     async def _captchaly_token(self, sitekey: str, page_url: str = "") -> Optional[str]:
@@ -851,21 +861,24 @@ class WebSolver:
         except Exception:
             pass
 
-        seen = set()
-        for _ in range(max(1, len(pool.entries) + 2)):
-            entry = pool.current()
-            if entry is None:
-                self.last_solve_error = "keys_exhausted"
-                self._log(
-                    "ERROR",
-                    "Captchaly: saari API keys khatam (balance 0) — panel → API Keys me nayi key add karo.",
-                )
-                return False
+        self.last_solve_provider = "captchaly"
+        # Pehle yahan `pool.current()` loop me call hota tha, jo hamesha wahi
+        # active key deta hai — isliye ek hi key 6 baar try hoti thi aur baaki
+        # 3 funded keys kabhi use hi nahi hoti thi. Ab snapshot par iterate.
+        entries = list(pool.usable())
+        if not entries:
+            self.last_solve_error = "keys_exhausted"
+            self._log(
+                "ERROR",
+                "Captchaly: saari API keys khatam (balance 0) — panel → API Keys me nayi key add karo.",
+            )
+            return False
+
+        last_err = None
+        for entry in entries:
             key = entry["key"]
-            if key in seen and len(seen) >= len(pool.usable()):
-                self.last_solve_error = "keys_exhausted"
-                return False
-            seen.add(key)
+            if not pool.is_usable(entry):
+                continue
 
             self._build_service("captchaly")
             self.service.api_key = key
@@ -885,6 +898,8 @@ class WebSolver:
                     return True
 
                 err = self.last_solve_error
+                if err:
+                    last_err = err
                 if err in ("insufficient", "invalid_key"):
                     pool.mark_exhausted(key, err)
                     left = len(pool.usable())
@@ -902,7 +917,12 @@ class WebSolver:
                     )
                     await asyncio.sleep(delay)
 
-        self.last_solve_error = "keys_exhausted" if pool.exhausted() else self.last_solve_error
+        # Sirf tab "keys_exhausted" bolo jab sach me koi usable key na bachi ho —
+        # warna asli wajah (no_token / http_5xx / rejected) report karo.
+        if pool.exhausted():
+            self.last_solve_error = "keys_exhausted"
+        else:
+            self.last_solve_error = last_err or self.last_solve_error or "solve_failed"
         return False
 
     async def _attempt_solve(self, service_name, attempt, page_url=None):
@@ -913,6 +933,7 @@ class WebSolver:
         crash hota tha aur paid solver tak baat hi nahi pahunchti thi.
         """
         self.last_solve_error = None
+        self.last_solve_provider = service_name
         headers = {
             "Authorization": self.bot.token,
             "Content-Type": "application/json",

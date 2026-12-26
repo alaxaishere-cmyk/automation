@@ -356,7 +356,7 @@ class Security(commands.Cog):
                     else:
                         self._release_solve()
                         reason = str(getattr(self.bot.web_solver, "last_solve_error", "") or "unknown")
-                        self.bot.log("ERROR", f"{service_name} auto-solve failed (DM) — reason: {reason}")
+                        self.bot.log("ERROR", f"{getattr(self.bot.web_solver, 'last_solve_provider', None) or service_name} auto-solve failed (DM) — reason: {reason}")
                         self._show_desktop_notification(f"{service_name} failed ({reason})! Solve manually.")
 
                 if not autosolved:
@@ -473,7 +473,7 @@ class Security(commands.Cog):
                         else:
                             self._release_solve()
                             reason = str(getattr(self.bot.web_solver, "last_solve_error", "") or "unknown")
-                            self.bot.log("ERROR", f"{service_name} auto-solve failed! (reason: {reason})")
+                            self.bot.log("ERROR", f"{getattr(self.bot.web_solver, 'last_solve_provider', None) or service_name} auto-solve failed! (reason: {reason})")
                             self._show_desktop_notification(f"{service_name} failed ({reason})! Solve manually.")
 
                     if not autosolved:
@@ -571,7 +571,7 @@ class Security(commands.Cog):
                 else:
                     self._release_solve()
                     reason = str(getattr(self.bot.web_solver, "last_solve_error", "") or "unknown")
-                    self.bot.log("ERROR", f"{service_name} auto-solve failed! (reason: {reason})")
+                    self.bot.log("ERROR", f"{getattr(self.bot.web_solver, 'last_solve_provider', None) or service_name} auto-solve failed! (reason: {reason})")
                     self._show_desktop_notification(f"{service_name} failed ({reason})! Solve manually.")
 
             if not autosolved:
