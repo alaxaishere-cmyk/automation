@@ -666,6 +666,23 @@ class WebSolver:
         state_doc = self._load_yescaptcha_state()
         exhausted = set(state_doc.get("exhausted") or [])
         usable = [entry for entry in entries if entry["key"] not in exhausted]
+        if not usable:
+            # Purana bug: ek baar "insufficient" milne par key permanently
+            # exhausted mark ho jati thi aur koi code usse clear nahi karta tha.
+            # Top-up ke baad bhi yescaptcha hamesha "keys_exhausted" deta tha,
+            # jabki credits maujood the. Ab stale marks clear karke ek baar
+            # dobara try karte hain (per captcha sirf ek reset — infinite loop
+            # ka risk nahi).
+            self._log(
+                "WARN",
+                "Yescaptcha: saari keys exhausted mark thi — stale ho sakti hain, "
+                "marks clear karke dobara try kar rahe hain.",
+            )
+            state_doc["exhausted"] = []
+            state_doc["updated_at"] = time.time()
+            self._save_yescaptcha_state(state_doc)
+            exhausted = set()
+            usable = list(entries)
         for entry in usable:
             key = entry["key"]
             self._build_service("yescaptcha")
