@@ -2276,6 +2276,10 @@ class VPSControllerBot(commands.Bot):
         raw_owner_ids = _parse_allowed_users(os.getenv("OWNER_IDS", ""))
         self.owner_ids: Set[int] = raw_owner_ids or set(DEFAULT_OWNER_IDS)
         self.strict_owner_only = _parse_bool(os.getenv("STRICT_OWNER_ONLY"), default=True)
+        # Discord application ka owner + uske team members ko bhi andar aane dena
+        # ya nahi. Default OFF: warna app team ka koi bhi member bina OWNER_IDS
+        # me hone ke bawajood poora node chala leta tha (aur cache ho jata tha).
+        self.allow_app_owner = _parse_bool(os.getenv("ALLOW_APP_OWNER"), default=False)
         self.auto_leave_unauthorized = _parse_bool(
             os.getenv("AUTO_LEAVE_UNAUTHORIZED"), default=False
         )
@@ -3710,14 +3714,32 @@ class VPSControllerBot(commands.Bot):
                 self._record_operator(uid)
                 return True
 
-        try:
-            if await self.is_owner(user):
-                self._cached_owner_ids.add(uid)
-                self._record_operator(uid)
-                return True
-        except Exception:
-            pass
+        if getattr(self, "allow_app_owner", False):
+            try:
+                if await self.is_owner(user):
+                    self._cached_owner_ids.add(uid)
+                    self._record_operator(uid)
+                    self._log_granted_via_app_owner(uid)
+                    return True
+            except Exception:
+                pass
         return False
+
+    def _log_granted_via_app_owner(self, uid: int) -> None:
+        """Audit: jab access sirf app-owner/team hone ki wajah se mila."""
+        try:
+            path = self._access_denied_log
+            path.parent.mkdir(parents=True, exist_ok=True)
+            entry = {
+                "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "user_id": int(uid or 0),
+                "granted_via": "app_owner_or_team",
+                "surface": "owner gate",
+            }
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception as exc:
+            logger.debug("grant-audit skipped: %s", exc)
 
     async def ensure_authorized(self, interaction: discord.Interaction) -> bool:
         if await self.is_user_authorized(interaction.user):
