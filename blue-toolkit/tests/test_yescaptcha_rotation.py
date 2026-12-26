@@ -109,6 +109,25 @@ class RotationTests(unittest.TestCase):
                 sorted(solver._load_yescaptcha_state()["exhausted"]), ["k1", "k2"]
             )
 
+    def test_stale_exhausted_marks_are_retried_once(self):
+        """Top-up ke baad bhi keys_exhausted aata tha — ab marks clear hote hain."""
+        tmp = tempfile.TemporaryDirectory()
+        with tmp:
+            solver = self._prepare(tmp.name, "k1", ["k1", "k2"])
+            solver._save_yescaptcha_state({"exhausted": ["k1", "k2"]})
+            seen = []
+
+            async def fake_attempt(self, service_name, attempt, page_url=None):
+                seen.append(self.service.api_key)
+                return True
+
+            solver._attempt_solve = types.MethodType(fake_attempt, solver)
+            ok = asyncio.run(solver._auto_verify_yescaptcha(1))
+
+            self.assertTrue(ok)
+            self.assertTrue(seen, "stale exhausted marks ke baad bhi try hona chahiye")
+            self.assertEqual(solver._load_yescaptcha_state().get("exhausted"), [])
+
     def test_exhausted_keys_are_skipped_on_next_run(self):
         tmp = tempfile.TemporaryDirectory()
         with tmp:
