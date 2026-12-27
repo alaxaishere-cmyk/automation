@@ -777,15 +777,7 @@ def submit_captcha_solution():
     if not bot:
         return jsonify({'success': False, 'error': 'Bot not found'})
     
-    _original_getaddrinfo = socket.getaddrinfo
-    
-    def patched_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-        if host == 'owobot.com':
-
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('104.21.35.189', port))]
-        return _original_getaddrinfo(host, port, family, type, proto, flags)
-    
-    socket.getaddrinfo = patched_getaddrinfo
+    # owobot.com ka DNS override module-level patch (upar) se already ho jata hai.
     
     headers = {
         "Authorization": bot.token,
@@ -798,8 +790,6 @@ def submit_captcha_solution():
         verify_url = "https://owobot.com/api/captcha/verify"
         response = requests.post(verify_url, json=payload, headers=headers, verify=True, timeout=10)
         
-        socket.getaddrinfo = _original_getaddrinfo
-        
         if response.status_code == 200:
             from modules.web_solver import WebSolver
             WebSolver.mark_verification_done(account_id)
@@ -810,7 +800,6 @@ def submit_captcha_solution():
             state.log_command("SEC", f"Captcha verification failed: {response.text}", "error")
             return jsonify({'success': False, 'error': 'Invalid captcha token'})
     except Exception as e:
-        socket.getaddrinfo = _original_getaddrinfo
         state.log_command("SEC", f"Verification error: {e}", "error")
         return jsonify({'success': False, 'error': str(e)})
     
