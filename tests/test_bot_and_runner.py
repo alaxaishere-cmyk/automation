@@ -435,7 +435,11 @@ while True:
                 encoding="utf-8",
             )
 
-            cmd = f"cd {tmpdir} && source {repo_venv_activate} && python3 neura_setup.py"
+            activate = repo_venv_activate
+            if not activate.exists():  # sandbox/CI mein repo .venv nahi hota -> stub activate
+                activate = Path(tmpdir) / "activate"
+                activate.write_text("# stub activate\n", encoding="utf-8")
+            cmd = f"cd {tmpdir} && source {activate} && python3 neura_setup.py"
             manager = VPSProcessManager(command=cmd, auto_confirm=True)
             self.assertEqual(manager.auto_yn_value, "n")
 

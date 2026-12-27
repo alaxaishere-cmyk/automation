@@ -32,6 +32,17 @@ def _make_base(accounts=None) -> Path:
     return base
 
 
+
+def _in_loop(factory):
+    """discord.py>=2.4 ``View`` ko running event loop chahiye; test mein loop ke andar banao."""
+    import asyncio
+
+    async def _build():
+        return factory()
+
+    return asyncio.run(_build())
+
+
 class CookieCleanTests(unittest.TestCase):
     def test_prefix_and_whitespace(self):
         self.assertEqual(vault.clean_cookie("Cookie: a=1; b=2"), "a=1; b=2")
@@ -367,7 +378,7 @@ class DiscordLimitTests(unittest.TestCase):
         self._check("OwOCookieClearModal", {"account": clear_modal.account})
 
     def test_panel_has_cookie_button(self):
-        view = self.bot_module.ControlPanelView(bot=None)
+        view = _in_loop(lambda: self.bot_module.ControlPanelView(bot=None))
         ids = [child.custom_id for child in view.children]
         self.assertIn("vps_panel:cookie", ids)
         labels = [getattr(child, "label", "") for child in view.children]
