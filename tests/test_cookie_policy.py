@@ -52,6 +52,17 @@ def _age_cookie(base: Path, uid: str, age_sec: float) -> None:
     path.write_text(json.dumps(doc), encoding="utf-8")
 
 
+
+def _in_loop(factory):
+    """discord.py>=2.4 ``View`` ko running event loop chahiye; test mein loop ke andar banao."""
+    import asyncio
+
+    async def _build():
+        return factory()
+
+    return asyncio.run(_build())
+
+
 class PolicyStoreTests(unittest.TestCase):
     def test_set_and_read_mode(self):
         base = _make_base()
@@ -352,7 +363,7 @@ class PromptViewTests(unittest.TestCase):
     def test_buttons_are_account_scoped_and_persistent(self):
         import bot as bot_module
 
-        view = bot_module.CookieExpiryPromptView(None, UID, "killer1")
+        view = _in_loop(lambda: bot_module.CookieExpiryPromptView(None, UID, "killer1"))
         self.assertIsNone(view.timeout)  # restart ke baad bhi chalein
         ids = {item.custom_id for item in view.children}
         self.assertEqual(
@@ -368,7 +379,7 @@ class PromptViewTests(unittest.TestCase):
     def test_labels_fit_discords_limit(self):
         import bot as bot_module
 
-        view = bot_module.CookieExpiryPromptView(None, UID, "killer1")
+        view = _in_loop(lambda: bot_module.CookieExpiryPromptView(None, UID, "killer1"))
         for item in view.children:
             self.assertLessEqual(len(item.label or ""), 80)
 

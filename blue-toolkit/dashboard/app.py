@@ -288,6 +288,7 @@ def debug():
     })
 
 @app.route('/api/debug_status')
+@login_required
 def debug_status():
     res = []
     for bot in state.bot_instances:
@@ -795,7 +796,7 @@ def submit_captcha_solution():
     
     try:
         verify_url = "https://owobot.com/api/captcha/verify"
-        response = requests.post(verify_url, json=payload, headers=headers, verify=False, timeout=10)
+        response = requests.post(verify_url, json=payload, headers=headers, verify=True, timeout=10)
         
         socket.getaddrinfo = _original_getaddrinfo
         

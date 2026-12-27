@@ -201,13 +201,14 @@ class TestCaptchalyTokenExtraction(unittest.TestCase):
         except Exception as exc:  # pragma: no cover
             self.skipTest(f"aiohttp missing: {exc}")
         long_token = "P1_" + "a" * 60
-        self.assertEqual(CaptchalyService._extract_token({"token": long_token}), long_token)
-        self.assertEqual(CaptchalyService._extract_token({"solution": long_token}), long_token)
+        svc = CaptchalyService(None, "key", "sitekey")  # _extract_token instance method hai
+        self.assertEqual(svc._extract_token({"token": long_token}), long_token)
+        self.assertEqual(svc._extract_token({"solution": long_token}), long_token)
         self.assertEqual(
-            CaptchalyService._extract_token({"data": 1, "gRecaptchaResponse": long_token}), long_token
+            svc._extract_token({"data": 1, "gRecaptchaResponse": long_token}), long_token
         )
-        self.assertIsNone(CaptchalyService._extract_token({"error": "no funds"}))
-        self.assertIsNone(CaptchalyService._extract_token("nope"))
+        self.assertIsNone(svc._extract_token({"error": "no funds"}))
+        self.assertIsNone(svc._extract_token("nope"))
 
 
 if __name__ == "__main__":
