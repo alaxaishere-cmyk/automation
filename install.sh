@@ -43,18 +43,49 @@ for cand in "/root/neuraself" "/home/noir/neuraself" "/root/neura-self"; do
     fi
 done
 
+FRESH_ENGINE=0
+if [[ -z "${DETECTED_NEURA_DIR}" ]]; then
+    if [[ -d "/home/noir" ]]; then
+        TARGET_NEURA_DIR="/home/noir/neuraself"
+    else
+        TARGET_NEURA_DIR="/root/neuraself"
+    fi
+    if [[ -f "${APP_DIR}/blue-toolkit/neura.py" ]]; then
+        # Is repo ka engine (blue-toolkit) hi use karo - upstream mein captcha fixes nahi hain
+        echo "   -> Fresh VPS: blue-toolkit engine ko ${TARGET_NEURA_DIR} mein copy kar raha hoon..."
+        ${SUDO} mkdir -p "${TARGET_NEURA_DIR}"
+        ${SUDO} cp -a "${APP_DIR}/blue-toolkit/." "${TARGET_NEURA_DIR}/"
+        DETECTED_NEURA_DIR="${TARGET_NEURA_DIR}"
+        FRESH_ENGINE=1
+    fi
+fi
+
 if [[ -z "${DETECTED_NEURA_DIR}" ]]; then
     DETECTED_NEURA_DIR="$(${SUDO} find /root /home -maxdepth 3 \( -name "neura.py" -o -name "neura_setup.py" \) -printf "%h\n" 2>/dev/null | head -n 1 || true)"
 fi
 
 if [[ -z "${DETECTED_NEURA_DIR}" ]]; then
-    if [[ -d "/home/noir" ]]; then
-        DETECTED_NEURA_DIR="/home/noir/neuraself"
-    else
-        DETECTED_NEURA_DIR="/root/neuraself"
-    fi
-    echo "   -> Fresh VPS detected! Auto-cloning NeuraSelf to ${DETECTED_NEURA_DIR}..."
+    DETECTED_NEURA_DIR="${TARGET_NEURA_DIR}"
+    echo "   -> Fresh VPS detected! Auto-cloning NeuraSelf (upstream fallback) to ${DETECTED_NEURA_DIR}..."
     ${SUDO} git clone -q https://github.com/routo-loop/neura-self.git "${DETECTED_NEURA_DIR}" || true
+fi
+
+if [[ "${FRESH_ENGINE}" == "1" && -f "${DETECTED_NEURA_DIR}/config/auth.json" ]]; then
+    DASH_PASS="$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
+    ${SUDO} python3 - "${DETECTED_NEURA_DIR}/config/auth.json" "${DASH_PASS}" <<'PYEOF'
+import json, secrets, sys
+path, pw = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as f:
+    cfg = json.load(f)
+cfg["password"] = pw
+cfg["secret_key"] = secrets.token_hex(32)
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=4)
+PYEOF
+    echo "============================================================"
+    echo " DASHBOARD LOGIN  ->  user: admin   password: ${DASH_PASS}"
+    echo " (ye password ek baar dikhega - abhi save karein)"
+    echo "============================================================"
 fi
 
 if [[ -d "${DETECTED_NEURA_DIR}" ]]; then
@@ -65,7 +96,9 @@ if [[ -d "${DETECTED_NEURA_DIR}" ]]; then
         ${SUDO} "${DETECTED_NEURA_DIR}/venv/bin/pip" install --upgrade pip -q
         ${SUDO} "${DETECTED_NEURA_DIR}/venv/bin/pip" install rich -q
         if [[ -f "${DETECTED_NEURA_DIR}/requirements.txt" ]]; then
-            ${SUDO} "${DETECTED_NEURA_DIR}/venv/bin/pip" install -r "${DETECTED_NEURA_DIR}/requirements.txt" -q || true
+            if ! ${SUDO} "${DETECTED_NEURA_DIR}/venv/bin/pip" install -r "${DETECTED_NEURA_DIR}/requirements.txt" -q; then
+                echo "   [WARN] Engine dependencies poori install nahi hui. Manual: ${DETECTED_NEURA_DIR}/venv/bin/pip install -r ${DETECTED_NEURA_DIR}/requirements.txt"
+            fi
         fi
     fi
 fi
@@ -203,7 +236,6 @@ if [[ -f "${APP_DIR}/bot.pid" ]]; then
         ${SUDO} kill -9 "${OLD_PID}" >/dev/null 2>&1 || true
     fi
 fi
-${SUDO} pkill -9 -f "python.*/[b]ot\.py" >/dev/null 2>&1 || true
 
 if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
     SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
