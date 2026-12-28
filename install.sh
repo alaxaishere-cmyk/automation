@@ -52,7 +52,7 @@ if [[ -z "${DETECTED_NEURA_DIR}" ]]; then
     fi
     if [[ -f "${APP_DIR}/blue-toolkit/neura.py" ]]; then
         # Is repo ka engine (blue-toolkit) hi use karo - upstream mein captcha fixes nahi hain
-        echo "   -> Fresh VPS: blue-toolkit engine ko ${TARGET_NEURA_DIR} mein copy kar raha hoon..."
+        echo "   -> Fresh VPS: copying blue-toolkit engine to ${TARGET_NEURA_DIR} ..."
         ${SUDO} mkdir -p "${TARGET_NEURA_DIR}"
         ${SUDO} cp -a "${APP_DIR}/blue-toolkit/." "${TARGET_NEURA_DIR}/"
         DETECTED_NEURA_DIR="${TARGET_NEURA_DIR}"
@@ -84,7 +84,7 @@ with open(path, "w", encoding="utf-8") as f:
 PYEOF
     echo "============================================================"
     echo " DASHBOARD LOGIN  ->  user: admin   password: ${DASH_PASS}"
-    echo " (ye password ek baar dikhega - abhi save karein)"
+    echo " (This password is shown only once - save it now)"
     echo "============================================================"
 fi
 
@@ -97,7 +97,7 @@ if [[ -d "${DETECTED_NEURA_DIR}" ]]; then
         ${SUDO} "${DETECTED_NEURA_DIR}/venv/bin/pip" install rich -q
         if [[ -f "${DETECTED_NEURA_DIR}/requirements.txt" ]]; then
             if ! ${SUDO} "${DETECTED_NEURA_DIR}/venv/bin/pip" install -r "${DETECTED_NEURA_DIR}/requirements.txt" -q; then
-                echo "   [WARN] Engine dependencies poori install nahi hui. Manual: ${DETECTED_NEURA_DIR}/venv/bin/pip install -r ${DETECTED_NEURA_DIR}/requirements.txt"
+                echo "   [WARN] Engine dependencies did not fully install. Manual: ${DETECTED_NEURA_DIR}/venv/bin/pip install -r ${DETECTED_NEURA_DIR}/requirements.txt"
             fi
         fi
     fi
@@ -153,16 +153,28 @@ else
             read -r -p "👉 Enter your Discord Bot Token: " FINAL_TOKEN
         fi
         if [[ -z "${FINAL_TOKEN}" ]]; then
-            echo "⚠️ Token khali nahi ho sakta! Dubara paste karein."
+            echo "⚠️ Token cannot be empty! Paste it again."
             continue
         fi
         if validate_discord_token "${FINAL_TOKEN}"; then
             break
         else
-            echo "❌ Invalid Discord Bot Token (401 Unauthorized)! Kripya Discord Developer Portal se sahi Bot Token copy karke paste karein."
+            echo "❌ Invalid Discord Bot Token (401 Unauthorized)! Copy the correct Bot Token from the Discord Developer Portal and paste it."
         fi
     done
     echo "------------------------------------------------------------"
+fi
+
+OWNER_ID_INPUT=""
+if [[ -r /dev/tty ]]; then
+    while true; do
+        read -r -p "👉 Paste your Discord User ID (numbers only; the bot takes commands only from this ID): " OWNER_ID_INPUT </dev/tty
+        OWNER_ID_INPUT="$(echo "${OWNER_ID_INPUT}" | tr -d '[:space:]')"
+        if [[ "${OWNER_ID_INPUT}" =~ ^[0-9]{5,25}$ ]]; then
+            break
+        fi
+        echo "❌ Please enter numbers only (your Discord User ID)."
+    done
 fi
 
 if [[ -f "${DETECTED_NEURA_DIR}/neura.py" ]]; then
@@ -227,6 +239,13 @@ if not re.search(r"^NEURASELF_DIR=", txt, flags=re.M) and os.path.isdir(detected
 p.write_text(txt, encoding="utf-8")
 PYEOF
 fi
+if [[ -n "${OWNER_ID_INPUT}" ]]; then
+    if grep -q '^OWNER_IDS=' "${ENV_FILE}"; then
+        sed -i "s/^OWNER_IDS=.*/OWNER_IDS=${OWNER_ID_INPUT}/" "${ENV_FILE}"
+    else
+        echo "OWNER_IDS=${OWNER_ID_INPUT}" >> "${ENV_FILE}"
+    fi
+fi
 chmod 600 "${ENV_FILE}"
 
 echo "[4/4] Stopping any old bot instances & starting fresh in background..."
@@ -263,6 +282,11 @@ EOF
     ${SUDO} systemctl enable "${SERVICE_NAME}" >/dev/null 2>&1 || true
     ${SUDO} systemctl restart "${SERVICE_NAME}"
     sleep 3
+    if systemctl is-active --quiet "${SERVICE_NAME}"; then
+        echo "[OK] Bot service is RUNNING - the bot should now be online on Discord."
+    else
+        echo "[!] Bot service is not running. Check logs: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
+    fi
 
     echo ""
     echo "============================================================"
