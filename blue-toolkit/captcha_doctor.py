@@ -36,6 +36,13 @@ import urllib.request
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
 
+SITEKEY_PATTERNS = (
+    r'data-sitekey=["\']([0-9a-fA-F-]{30,40})["\']',
+    r'sitekey["\']?\s*[:=]\s*["\']([0-9a-fA-F-]{30,40})["\']',
+    r'hcaptcha\.render\([^)]*?["\']([0-9a-fA-F-]{30,40})["\']',
+    r'["\']([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})["\']',
+)
+
 OK = "\033[1;32m[OK]\033[0m"
 WARN = "\033[1;33m[!!]\033[0m"
 FAIL = "\033[1;31m[XX]\033[0m"
@@ -187,8 +194,8 @@ def check_hcaptcha_config(online=False):
 
     print(f"{INFO} checking balance...")
     try:
-        url = f"https://v1.captchaly.com/account?apikey={key}" if service == "captchaly" else None
-        if url:
+        if service == "captchaly":
+            url = f"https://v1.captchaly.com/account?apikey={key}"
             with urllib.request.urlopen(url, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8", "ignore"))
             balance = float(data.get("balance", 0))
@@ -196,6 +203,25 @@ def check_hcaptcha_config(online=False):
                 print(f"{OK} Captchaly balance = ${balance:.2f}")
             else:
                 print(f"{FAIL} Captchaly balance empty (${balance:.2f}) - add funds or add another key")
+        elif service == "yescaptcha":
+            body = json.dumps({"clientKey": key}).encode("utf-8")
+            req = urllib.request.Request(
+                "https://api.yescaptcha.com/getBalance",
+                data=body,
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8", "ignore"))
+            if data.get("errorId") == 0:
+                balance = int(data.get("balance", 0))
+                if balance > 0:
+                    print(f"{OK} YesCaptcha balance = {balance} credits")
+                else:
+                    print(f"{FAIL} YesCaptcha balance empty - add credits or add another key")
+            else:
+                print(f"{FAIL} YesCaptcha key rejected: {data.get('errorDescription')}")
+        else:
+            print(f"{INFO} balance check not implemented for service '{service}'")
     except Exception as exc:
         print(f"{WARN} balance check failed: {exc}")
 
@@ -207,11 +233,15 @@ def check_hcaptcha_config(online=False):
         )
         with urllib.request.urlopen(request, timeout=20) as resp:
             html = resp.read().decode("utf-8", "ignore")
-        match = re.search(r'data-sitekey=["\']([0-9a-fA-F-]{30,40})["\']', html) or re.search(
-            r'["\']([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})["\']', html
-        )
-        if match:
-            print(f"{OK} live sitekey = {match.group(1)} (auto-detected at solve time)")
+        # Same patterns as modules/web_solver.py SITEKEY_PATTERNS (keep in sync)
+        found = None
+        for pattern in SITEKEY_PATTERNS:
+            match = re.search(pattern, html)
+            if match:
+                found = match.group(1)
+                break
+        if found:
+            print(f"{OK} live sitekey = {found} (auto-detected at solve time)")
         else:
             print(f"{WARN} could not read sitekey from the page - fallback key will be used")
     except Exception as exc:
