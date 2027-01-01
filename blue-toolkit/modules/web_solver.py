@@ -86,6 +86,12 @@ class WebSolver:
     _solve_queue = asyncio.Queue()
     _processor_task = None
     _verification_futures = {}
+    # bot_id -> time.time() jab OwO ne verify confirm kiya (DM / auto-verify).
+    # Solve ke beech check hota hai ki verify pehle ho chuka hai ya nahi, taaki
+    # already-verified challenge par extra token submit na ho (401 + credits loss).
+    _verified_at = {}
+    # Verify ke itne seconds baad tak naya paid solve shuru nahi hoga.
+    RECENT_VERIFY_GRACE_SEC = 30
 
     def __init__(self, bot):
         self.bot = bot
@@ -276,6 +282,17 @@ class WebSolver:
             self._log(
                 "SYS",
                 f"Captcha nahi mila ({self.last_solve_error}) — paid solve skip, credits safe.",
+            )
+            return False
+
+        # Verify abhi-abhi hua hai? To ye naya solve shuru karna bekaar hai (paisa waste).
+        verified_recently = self._verified_since(
+            self.bot.user.id, time.time() - self.RECENT_VERIFY_GRACE_SEC
+        )
+        if verified_recently:
+            self._log(
+                "SYS",
+                f"Abhi {self.RECENT_VERIFY_GRACE_SEC}s pehle hi verify hua hai — naya paid solve skip.",
             )
             return False
 
@@ -934,6 +951,7 @@ class WebSolver:
         """
         self.last_solve_error = None
         self.last_solve_provider = service_name
+        attempt_started = time.time()
         headers = {
             "Authorization": self.bot.token,
             "Content-Type": "application/json",
@@ -1008,6 +1026,14 @@ class WebSolver:
                     self.last_solve_error = getattr(self.service, "last_error", None)
                     self._log("ERROR", f"{service_name.capitalize()} returned no token.")
                     return False
+
+                # 5b) solve ke dauraan OwO ne verify kar diya? To token submit mat karo.
+                if self._verified_since(self.bot.user.id, attempt_started):
+                    self._log(
+                        "SUCCESS",
+                        "OwO ne is dauraan hi verify kar diya — extra token submit skip (credits safe).",
+                    )
+                    return True
 
                 # 6) submit it
                 verify_headers = {
@@ -1134,7 +1160,14 @@ class WebSolver:
             return None
 
     @classmethod
+    def _verified_since(cls, bot_id, since):
+        """True agar ``since`` ke baad OwO verify confirm kar chuka hai."""
+        ts = cls._verified_at.get(str(bot_id))
+        return ts is not None and ts >= since
+
+    @classmethod
     def mark_verification_done(cls, bot_id):
+        cls._verified_at[str(bot_id)] = time.time()
         future = cls._verification_futures.get(bot_id)
         if future and not future.done():
             future.set_result(True)
